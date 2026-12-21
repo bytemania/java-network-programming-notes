@@ -113,4 +113,4 @@ This book follows the conventions of volume 1. Read `../java_security/CLAUDE.md`
 
 ## Git
 
-Remote: `origin` (private GitHub repository `bytemania/java-network-protocols-notes`), branch `main`. Commit or push only when asked.
+Remote: `origin` (public GitHub repository `bytemania/java-network-protocols-notes`), branch `main`. Commit or push only when asked.
