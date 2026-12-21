@@ -1,0 +1,70 @@
+% Back cover: the last page of the document. On a printed book it is a left
+% (even) page, so an empty page is added when the next page would be a right
+% (odd) one. Not a titlepage environment: that resets the page number and
+% would give two pages the same name. The colours, fonts and drawings are in
+% preamble/covers.tex.
+\clearpage
+\ifodd\value{page}
+  \null\thispagestyle{empty}\clearpage
+\fi
+\thispagestyle{empty}
+\begin{tikzpicture}[remember picture, overlay]
+\begin{scope}[covercanvas]
+  \coverbackground{(14.5,7.5)}
+  \coverlattice{(17.6,6.8)}{7.5}
+
+  % top line: label and a small padlock
+  \node[anchor=west, text=coveramber, inner sep=0,
+    font=\coversans\fontseries{sb}\selectfont\small] at (2.4,26.2)
+    {\coverspaced{PERSONAL STUDY NOTES}};
+  \coverlock{(18.7,26.25)}{0.22}{}
+
+  % title and description
+  \node[anchor=west, text=white, inner sep=0,
+    font=\coversans\fontsize{32}{32}\selectfont] at (2.35,24.3)
+    {{\fontseries{l}\selectfont Java} {\fontseries{b}\selectfont Network Protocols}};
+  \fill[coveramber] (2.4,23.25) rectangle ++(2.4,0.11);
+  \node[anchor=north west, text=coverpale, inner sep=0, text width=16.8cm,
+    align=left, font=\coversans\fontseries{l}\fontsize{12.5}{18}\selectfont]
+    at (2.4,22.6)
+    {Volume 2 of the study notes on Java security: the protocols that put the
+     building blocks of cryptography to work on a network. Every example is
+     compiled and run on Java 25, and its real output is printed.};
+
+  % chapters
+  \node[anchor=west, text=coveramber, inner sep=0,
+    font=\coversans\fontseries{sb}\selectfont\small] at (2.4,18.75)
+    {\coverspaced{INSIDE THESE NOTES}};
+  \foreach \n/\t [count=\k] in {
+      01/{Network foundations in Java}} {
+    \pgfmathsetmacro\yy{18.0-0.86*(\k-1)}
+    \node[anchor=west, text=coveramber, inner sep=0, font=\covermono\small]
+      at (2.4,\yy) {\n};
+    \node[anchor=west, text=white, inner sep=0,
+      font=\coversans\fontseries{m}\fontsize{12.5}{15}\selectfont]
+      at (3.4,\yy) {\t};
+    \draw[coverpale, opacity=0.12, line width=0.4pt]
+      (2.4,\yy-0.43) -- (14.6,\yy-0.43);
+  }
+
+  % planned note
+  \node[anchor=north west, draw=coveramber, line width=0.6pt, rounded corners=4pt,
+    fill=coveramber, fill opacity=0.07, text opacity=1, text=coverpale,
+    inner sep=9pt, text width=12.6cm, align=left,
+    font=\coversans\fontseries{l}\fontsize{11.5}{16}\selectfont] at (2.4,14.0)
+    {{\color{coveramber}\fontseries{sb}\selectfont Prototype.}
+     This is the structure of the second volume with one example chapter.
+     Planned: CMS, S/MIME and time-stamping, OpenPGP, and TLS with a
+     post-quantum key exchange.};
+
+  % footer
+  \draw[coverpale, opacity=0.25, line width=0.4pt] (2.4,3.0) -- (19.2,3.0);
+  \node[anchor=north west, text=white, inner sep=0,
+    font=\coversans\fontseries{sb}\selectfont] at (2.4,2.55) {Antonio Silva};
+  \node[anchor=north west, text=coverpale, inner sep=0,
+    font=\coversans\fontseries{l}\selectfont\small] at (2.4,1.95) {\today};
+  \node[anchor=north east, text=coverpale, opacity=0.55, inner sep=0,
+    font=\covermono\scriptsize] at (19.2,2.5)
+    {a790ba15371ba15fd4b59dbd8eaa1c43fe1d4f383faee736cfbdcab1a0210ed4};
+\end{scope}
+\end{tikzpicture}

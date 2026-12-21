@@ -1,0 +1,34 @@
+\clearpage
+\phantomsection
+\section*{Introduction}
+\addcontentsline{toc}{section}{Introduction}
+\markboth{Introduction}{Introduction}
+
+\subsection*{Why a Second Volume}
+The first volume of these notes, \emph{Java Security}, covers the building blocks of cryptography in Java: encodings, ciphers, digests, signatures, key exchange, certificates and their management. A building block is not yet a system. Real programs send bytes over a network, and the protocols that carry them, such as \gls{tls}, \gls{cms} and OpenPGP, combine the blocks in precise ways. Most real failures happen in this combination, not in the algorithms.
+
+This volume follows the protocols. Each chapter explains a protocol in plain words, shows how the \gls{jdk} and \gls{bc} implement it, runs real code and prints its real output, and ends with a recommendation.
+
+\subsection*{What Is Planned}
+This document is a prototype: it has the full structure and one example chapter, so that the layout, the conventions and the build can be reviewed before the rest is written. The chapters planned for this volume are:
+\begin{itemize}
+    \item Network foundations in Java: sockets, channels and the \gls{http} client (written, Chapter~\ref{sec:ch1-net}).
+    \item \gls{cms}, \gls{smime} and the \gls{tsp}.
+    \item OpenPGP.
+    \item \gls{tls} and \gls{dtls} with the \gls{jsse} and the \gls{bc} provider, including post-quantum key exchange.
+\end{itemize}
+The list will change as the work goes on. The appendix on installation is a placeholder that points to the first volume.
+
+\subsection*{The Source of the Notes}
+The \LaTeX{} sources of this volume, with the diagrams, are published here:
+\begin{center}
+    \href{https://github.com/bytemania/java-network-protocols-notes}{\texttt{https://github.com/bytemania/java-network-protocols-notes}}
+\end{center}
+
+\subsection*{How These Notes Were Written, and a Warning}
+These notes were written by Claude, an artificial-intelligence model made by Anthropic, following instructions from the author, who chose the topics and the order, set the rules for the text, the code and the layout, and reviewed the result. Programs were compiled and run when the text was written. Even so, a text written this way can contain mistakes, and a standard or a library can change after a chapter was written. Check anything that matters against the primary source, which each chapter lists, before relying on it.
+
+The author cannot guarantee that the text and the listings are free of copyright violations in all the sources that were consulted. \textbf{Please do not sell this content}, and do not include it in anything that is sold.
+
+\subsection*{Licence}
+The notes are published under the MIT licence. You are free to copy them, to fork the project and to change them, and you are invited to submit issues and corrections. The licence file is in the repository, and its terms, including the notice that the work is provided without any warranty, apply to everything in this document.

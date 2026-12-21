@@ -1,0 +1,193 @@
+\usepackage{a4wide}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+
+\usepackage[acronym]{glossaries}
+\makeglossaries
+\input{preamble/acronyms.tex}
+
+
+\usepackage{hyperref}
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    filecolor=magenta,      
+    urlcolor=cyan,
+    pdfpagemode=FullScreen,
+    bookmarksdepth=3
+    }
+\urlstyle{same}
+
+\renewcommand{\contentsname}{Table of Contents}
+
+\usepackage{float}
+% Float placement: floats that cannot stay "here" ([htbp]) may go to the top
+% or bottom of a page or to a page of floats, instead of waiting until the end
+% of the chapter.
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\bottomfraction}{0.8}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.75}
+\setcounter{topnumber}{3}
+\setcounter{bottomnumber}{3}
+\setcounter{totalnumber}{5}
+% \usepackage[style=apa,backend=biber]{biblatex}
+% \addbibresource{sections/back/refs.bib}
+
+\usepackage{graphics}
+\usepackage{graphicx}
+\graphicspath{{./img/}}
+
+\usepackage{caption}
+\usepackage{tabularx}
+\usepackage{subcaption}
+\usepackage{array}
+\usepackage[table]{xcolor}
+\usepackage{longtable}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{multirow}
+\renewcommand{\arraystretch}{1.5} 
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{tablefootnote}
+
+\usepackage{minted}
+% Print listing captions above the code
+\floatstyle{plaintop}
+\restylefloat{listing}
+\usepackage{caption}
+\usepackage{xcolor}
+
+\definecolor{lightgray}{gray}{0.9}
+\definecolor{codebg}{gray}{0.98}
+
+\setminted{
+    linenos, 
+    fontsize=\small, 
+    bgcolor=codebg,
+    style=tango,
+    breaklines=true,
+    tabsize=2
+}
+
+\makeatletter
+\let\l@listing\l@figure
+\makeatother
+
+\setlength{\parskip}{8pt}
+\setlength{\parindent}{0pt}
+% The float package sets \parskip to 0 in the List of Listings; space its
+% entries like the table of contents and the lists of figures and tables
+\AtBeginDocument{\addtocontents{lol}{\protect\setlength{\protect\parskip}{8pt}}}
+% Let lines stretch rather than run into the margin (long acronym expansions)
+\setlength{\emergencystretch}{4em}
+
+% ---- ASN.1 encoding figures: preamble ----
+\usepackage{tikz}
+\usepackage[export]{adjustbox}
+\usepackage[T1]{fontenc}
+\usetikzlibrary{arrows.meta,positioning,decorations.pathreplacing,calc}
+\definecolor{tcol}{HTML}{BCD3EE}\definecolor{lcol}{HTML}{FAD7A0}\definecolor{vcol}{HTML}{C8E6C9}
+\definecolor{idc}{HTML}{BCD3EE}\definecolor{flc}{HTML}{FAD7A0}\definecolor{lnc}{HTML}{E1BEE7}
+\definecolor{chc}{HTML}{C8E6C9}\definecolor{pdc}{HTML}{DDDDDD}
+\tikzset{
+  arr/.style={-{Stealth[length=6pt]},thick},
+  ptr/.style={-{Stealth[length=5pt]},gray,thick},
+  bbyte/.style={draw,minimum width=1cm,minimum height=0.8cm,inner sep=0,font=\ttfamily\large},
+  ebyte/.style={draw,minimum width=1.1cm,minimum height=0.75cm,inner sep=0,font=\ttfamily\large},
+  bit/.style={draw,minimum size=0.42cm,inner sep=0,font=\ttfamily\footnotesize},
+  ovbox/.style={draw,rounded corners=3pt,minimum height=1cm,minimum width=3.6cm,align=center,font=\small,inner sep=5pt},
+  ecnbox/.style={draw,rounded corners=3pt,minimum height=1.3cm,align=center,font=\small,inner sep=6pt},
+}
+\newcommand{\berbyte}[3]{\node[bbyte,fill=#3] (b#1) at (#1*1.0,0) {#2};}
+\newcommand{\bitfield}[4]{\foreach \b [count=\i from 0] in {#3} {\node[bit,fill=#4] at ({0.42*(#2+\i)},#1) {\b};}}
+\newcommand{\fbrace}[4]{\draw[decorate,decoration={brace,mirror,amplitude=3pt}] ({0.42*#2-0.21},#1-0.3) -- ({0.42*(#3+1)-0.21},#1-0.3) node[midway,below=5pt,align=center,font=\scriptsize] {#4};}
+\newcommand{\hexrow}[5]{%
+ \foreach \h [count=\k from 0] in {#2,#3,#4,#5} {\node[font=\ttfamily\small\bfseries] at ({0.42*(8*\k+3.5)},#1+0.45) {\h};}
+ \foreach \k in {0,...,4} {\draw[dashed,gray] ({0.42*(8*\k)-0.21},#1-0.25) -- ({0.42*(8*\k)-0.21},#1+0.25);}}
+\newcommand{\ecnbrace}[3]{\draw[decorate,decoration={brace,mirror,amplitude=3pt}] (0.35+1.1*#1,-5.65) -- (0.35+1.1*#2+1.1,-5.65) node[midway,below=5pt,font=\scriptsize,align=center] {#3};}
+
+\usepackage{needspace}
+% Maths environments and symbols (pmatrix, rotation arrows)
+\usepackage{amsmath,amssymb}
+
+%\usepackage{verbatim}
+
+% \usepackage{calligra}
+
+% Separator pages: a right page with a title and a subtitle, followed by an empty
+% left page when needed, so that the next part starts on a right page.
+% \partseparator{title}{subtitle}; \mainseparator goes between the front matter
+% and the chapters, \appendixseparator (after \appendix) before the appendices.
+\newcommand{\emptydoublepage}{%
+  \clearpage
+  \ifodd\value{page}\else\null\thispagestyle{empty}\clearpage\fi}
+\newcommand{\partseparator}[2]{%
+  \emptydoublepage
+  \thispagestyle{empty}
+  \vspace*{\fill}
+  \begin{center}
+    {\Huge\bfseries #1}\par
+    \vspace{1em}
+    {\large #2}
+  \end{center}
+  \vspace*{\fill}
+  \phantomsection
+  \addcontentsline{toc}{part}{#1}
+  \emptydoublepage}
+\newcommand{\mainseparator}{%
+  \partseparator{Chapters}{Secure network protocols in Java}}
+\newcommand{\appendixseparator}{%
+  \partseparator{Appendices}{Supporting material for the chapters}}
+
+% ---------------------------------------------------------------------------
+% Page numbering and running headers
+%   \frontmatter  roman page numbers (i, ii, ...), number centred in the footer
+%   \mainmatter   arabic page numbers (1, 2, ...), book-like running headers
+%   \backmatter   after \appendix and \appendixseparator: pages A-1, A-2, B-1, ...
+% Every numbering gives different page names, so the hyperref page anchors stay
+% unique and the links and PDF page labels point to the right pages.
+% ---------------------------------------------------------------------------
+\usepackage{fancyhdr}
+\usepackage{etoolbox}
+\setlength{\headheight}{15pt}
+
+% Headers: even (left) pages show the page number and the section (the chapter),
+% odd (right) pages show the subsection and the page number, both with numbers.
+\fancypagestyle{main}{%
+  \fancyhf{}%
+  \fancyhead[LE]{\thepage\qquad\nouppercase{\leftmark}}%
+  \fancyhead[RO]{\nouppercase{\rightmark}\qquad\thepage}%
+  \renewcommand{\headrulewidth}{0.4pt}%
+  \renewcommand{\footrulewidth}{0pt}}
+% Front matter, and pages where a header would be out of place: number in the footer.
+\fancypagestyle{plain}{%
+  \fancyhf{}%
+  \fancyfoot[C]{\thepage}%
+  \renewcommand{\headrulewidth}{0pt}%
+  \renewcommand{\footrulewidth}{0pt}}
+\renewcommand{\sectionmark}[1]{\markboth{\thesection\quad #1}{\thesection\quad #1}}
+\renewcommand{\subsectionmark}[1]{\markright{\thesubsection\quad #1}}
+
+\newcommand{\frontmatter}{%
+  \clearpage
+  \pagenumbering{roman}%
+  \pagestyle{plain}}
+\newcommand{\mainmatter}{%
+  \cleardoublepage
+  \pagenumbering{arabic}%
+  \pagestyle{main}}
+\newcommand{\backmatter}{%
+  \cleardoublepage
+  \pagestyle{main}%
+  \renewcommand{\thepage}{\thesection-\arabic{page}}%
+  % every appendix starts on a right page with page 1 of its own letter
+  \pretocmd{\section}{\cleardoublepage\setcounter{page}{1}}{}{}}
+% Room for page numbers such as "A-12" in the table of contents
+\makeatletter
+\renewcommand{\@pnumwidth}{2.6em}
+\renewcommand{\@tocrmarg}{3.4em}
+\makeatother
