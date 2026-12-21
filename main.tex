@@ -1,4 +1,4 @@
-\documentclass[twoside]{article}
+\documentclass[twoside,openright]{book}
 \usepackage{import}
 
 \subimport{preamble}{draft.tex}  % DRAFT watermark: comment out to hide it
@@ -9,21 +9,63 @@
 \begin{document}
 
 \frontmatter
+\pagestyle{plain}
 \import{sections/front}{cover}
 \maketitle
 \import{sections/front}{acronyms}
 \import{sections/front}{toc}
 \import{sections/front}{lists}
 
-\mainseparator
 \mainmatter
+\pagestyle{main}
 \import{sections/front}{introduction}
+
+\part{Foundations}
 \import{sections/main}{network}
+\import{sections/main}{addressing}
+\import{sections/main}{tcp}
+\import{sections/main}{buffers}
+\import{sections/main}{nio}
+\import{sections/main}{clientserver}
+\import{sections/main}{scalability}
+\import{sections/main}{netdebug}
+\import{sections/main}{interop}
+\import{sections/main}{netsecurity}
+
+\part{Message-Level Security}
+\import{sections/main}{smime}
+\import{sections/main}{openpgp}
+
+\part{Transport Security}
+\import{sections/main}{tls13}
+\import{sections/main}{mtls}
+
+\part{HTTP}
+\import{sections/main}{http}
+\import{sections/main}{https}
+\import{sections/main}{rest}
+
+\part{Mail and Business Messaging}
+\import{sections/main}{smtp}
+\import{sections/main}{as2}
+
+\part{File Transfer}
+\import{sections/main}{ftp}
+\import{sections/main}{ftps}
+\import{sections/main}{sftp}
+
+\part{Cloud Storage}
+\import{sections/main}{s3}
+\import{sections/main}{gcs}
+\import{sections/main}{drive}
+
 \import{sections/end}{conclusion}
 
+\part*{Appendices}
+\phantomsection
+\addcontentsline{toc}{part}{Appendices}
 \appendix
-\appendixseparator
-\backmatter
+\appendixmatter
 \import{sections/back}{installation}
 
 \import{sections/end}{backcover}

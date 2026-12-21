@@ -36,26 +36,50 @@
     font=\coversans\fontseries{sb}\selectfont\small] at (2.4,18.75)
     {\coverspaced{INSIDE THESE NOTES}};
   \foreach \n/\t [count=\k] in {
-      01/{Network foundations in Java}} {
-    \pgfmathsetmacro\yy{18.0-0.86*(\k-1)}
+      01/{Getting started},
+      02/{Network addressing},
+      03/{TCP sockets in depth},
+      04/{Buffers, streams and framing},
+      05/{NIO for networking},
+      06/{Client/server and pools},
+      07/{Network scalability},
+      08/{Debugging and observing},
+      09/{Interoperability},
+      10/{Security with Bouncy Castle},
+      11/{CMS and S/MIME},
+      12/{OpenPGP v4 and v6},
+      13/{TLS 1.3}} {
+    \pgfmathsetmacro\yy{18.0-0.62*(\k-1)}
     \node[anchor=west, text=coveramber, inner sep=0, font=\covermono\small]
       at (2.4,\yy) {\n};
     \node[anchor=west, text=white, inner sep=0,
-      font=\coversans\fontseries{m}\fontsize{12.5}{15}\selectfont]
-      at (3.4,\yy) {\t};
+      font=\coversans\fontseries{m}\fontsize{11.5}{14}\selectfont]
+      at (3.3,\yy) {\t};
     \draw[coverpale, opacity=0.12, line width=0.4pt]
-      (2.4,\yy-0.43) -- (14.6,\yy-0.43);
+      (2.4,\yy-0.31) -- (10.0,\yy-0.31);
   }
-
-  % planned note
-  \node[anchor=north west, draw=coveramber, line width=0.6pt, rounded corners=4pt,
-    fill=coveramber, fill opacity=0.07, text opacity=1, text=coverpale,
-    inner sep=9pt, text width=12.6cm, align=left,
-    font=\coversans\fontseries{l}\fontsize{11.5}{16}\selectfont] at (2.4,14.0)
-    {{\color{coveramber}\fontseries{sb}\selectfont Prototype.}
-     This is the structure of the second volume with one example chapter.
-     Planned: CMS, S/MIME and time-stamping, OpenPGP, and TLS with a
-     post-quantum key exchange.};
+  \foreach \n/\t [count=\k] in {
+      14/{Mutual TLS (mTLS)},
+      15/{HTTP},
+      16/{HTTPS},
+      17/{REST over HTTPS},
+      18/{SMTP},
+      19/{AS2},
+      20/{FTP},
+      21/{FTPS},
+      22/{SFTP},
+      23/{Amazon S3},
+      24/{Google Cloud Storage},
+      25/{Google Drive}} {
+    \pgfmathsetmacro\yy{18.0-0.62*(\k-1)}
+    \node[anchor=west, text=coveramber, inner sep=0, font=\covermono\small]
+      at (11.2,\yy) {\n};
+    \node[anchor=west, text=white, inner sep=0,
+      font=\coversans\fontseries{m}\fontsize{11.5}{14}\selectfont]
+      at (12.1,\yy) {\t};
+    \draw[coverpale, opacity=0.12, line width=0.4pt]
+      (11.2,\yy-0.31) -- (18.8,\yy-0.31);
+  }
 
   % footer
   \draw[coverpale, opacity=0.25, line width=0.4pt] (2.4,3.0) -- (19.2,3.0);

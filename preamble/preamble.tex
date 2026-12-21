@@ -118,74 +118,51 @@
 
 % \usepackage{calligra}
 
-% Separator pages: a right page with a title and a subtitle, followed by an empty
-% left page when needed, so that the next part starts on a right page.
-% \partseparator{title}{subtitle}; \mainseparator goes between the front matter
-% and the chapters, \appendixseparator (after \appendix) before the appendices.
-\newcommand{\emptydoublepage}{%
-  \clearpage
-  \ifodd\value{page}\else\null\thispagestyle{empty}\clearpage\fi}
-\newcommand{\partseparator}[2]{%
-  \emptydoublepage
-  \thispagestyle{empty}
-  \vspace*{\fill}
-  \begin{center}
-    {\Huge\bfseries #1}\par
-    \vspace{1em}
-    {\large #2}
-  \end{center}
-  \vspace*{\fill}
-  \phantomsection
-  \addcontentsline{toc}{part}{#1}
-  \emptydoublepage}
-\newcommand{\mainseparator}{%
-  \partseparator{Chapters}{Secure network protocols in Java}}
-\newcommand{\appendixseparator}{%
-  \partseparator{Appendices}{Supporting material for the chapters}}
-
 % ---------------------------------------------------------------------------
+% Document class: book. Parts (\part) group the chapters (\chapter).
 % Page numbering and running headers
 %   \frontmatter  roman page numbers (i, ii, ...), number centred in the footer
 %   \mainmatter   arabic page numbers (1, 2, ...), book-like running headers
-%   \backmatter   after \appendix and \appendixseparator: pages A-1, A-2, B-1, ...
+%   \appendixmatter  after \appendix: every appendix (a \chapter) starts on a
+%                 right page with pages A-1, A-2, B-1, ...
 % Every numbering gives different page names, so the hyperref page anchors stay
 % unique and the links and PDF page labels point to the right pages.
 % ---------------------------------------------------------------------------
 \usepackage{fancyhdr}
 \usepackage{etoolbox}
+\usepackage{chngcntr}
 \setlength{\headheight}{15pt}
+% Listings are numbered inside each chapter, like figures and tables
+\counterwithin{listing}{chapter}
 
-% Headers: even (left) pages show the page number and the section (the chapter),
-% odd (right) pages show the subsection and the page number, both with numbers.
+% The title page must not reset the page number (the book class does, which
+% gives the cover and the title page the same name and breaks hyperref anchors)
+\renewenvironment{titlepage}{\clearpage\thispagestyle{empty}}{\clearpage}
+
+% Headers: even (left) pages show the page number and the chapter, odd (right)
+% pages show the section and the page number.
 \fancypagestyle{main}{%
   \fancyhf{}%
   \fancyhead[LE]{\thepage\qquad\nouppercase{\leftmark}}%
   \fancyhead[RO]{\nouppercase{\rightmark}\qquad\thepage}%
   \renewcommand{\headrulewidth}{0.4pt}%
   \renewcommand{\footrulewidth}{0pt}}
-% Front matter, and pages where a header would be out of place: number in the footer.
+% Front matter, chapter and part first pages: number in the footer.
 \fancypagestyle{plain}{%
   \fancyhf{}%
   \fancyfoot[C]{\thepage}%
   \renewcommand{\headrulewidth}{0pt}%
   \renewcommand{\footrulewidth}{0pt}}
-\renewcommand{\sectionmark}[1]{\markboth{\thesection\quad #1}{\thesection\quad #1}}
-\renewcommand{\subsectionmark}[1]{\markright{\thesubsection\quad #1}}
-
-\newcommand{\frontmatter}{%
-  \clearpage
-  \pagenumbering{roman}%
-  \pagestyle{plain}}
-\newcommand{\mainmatter}{%
-  \cleardoublepage
-  \pagenumbering{arabic}%
-  \pagestyle{main}}
-\newcommand{\backmatter}{%
+\renewcommand{\chaptermark}[1]{\markboth{\thechapter\quad #1}{}}
+\renewcommand{\sectionmark}[1]{\markright{\thesection\quad #1}}
+% main.tex sets \pagestyle{plain} after \frontmatter and \pagestyle{main} after
+% \mainmatter: the book class does not do it
+\newcommand{\appendixmatter}{%
   \cleardoublepage
   \pagestyle{main}%
-  \renewcommand{\thepage}{\thesection-\arabic{page}}%
+  \renewcommand{\thepage}{\thechapter-\arabic{page}}%
   % every appendix starts on a right page with page 1 of its own letter
-  \pretocmd{\section}{\cleardoublepage\setcounter{page}{1}}{}{}}
+  \pretocmd{\chapter}{\cleardoublepage\setcounter{page}{1}}{}{}}
 % Room for page numbers such as "A-12" in the table of contents
 \makeatletter
 \renewcommand{\@pnumwidth}{2.6em}
