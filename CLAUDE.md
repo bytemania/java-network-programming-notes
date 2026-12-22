@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-LaTeX study notes: **Java Network Protocols**, volume 2 of the series. Volume 1 is `../java_security` (Java Security: cryptography with the JCA, JCE and Bouncy Castle). This volume is about the protocols that use those building blocks. It is currently a **prototype**: the full structure and one example chapter.
+LaTeX study notes: **Java Network Protocols**, volume 2 of the series. Volume 1 is `../java_security` (Java Security: cryptography with the JCA, JCE and Bouncy Castle). This volume is about the protocols that use those building blocks. It is currently a **draft**: the full structure, with chapters 1 and 2 written.
 
 ## Commands
 
@@ -21,7 +21,7 @@ LaTeX study notes: **Java Network Protocols**, volume 2 of the series. Volume 1 
 
 ## Chapter order (approved)
 
-Chapter 1 is written; the other chapters are empty files with only `\chapter` and `\label`. Fill them in this order. Each depends only on earlier ones.
+Chapters 1 and 2 are written; the other chapters are empty files with only `\chapter` and `\label`. Fill them in this order. Each depends only on earlier ones.
 
 | Part | Ch | Title | File | Label |
 |---|---|---|---|---|
@@ -63,7 +63,7 @@ The user wants Part I to be a deep course in network programming with Java: sock
 
 **Exclusion rule.** Anything that belongs to a protocol of Parts II-VII stays out of Part I: HTTP (keep-alive, `HttpClient`, `URLConnection`), TLS (`SSLSocket`, `SSLEngine`, `javax.net.debug`), DNS protocol internals (only Java name resolution and caching), FTP/SFTP, SSH, SMTP, STUN/TURN internals. At most name them once with a forward `\ref`.
 
-Planned content (to be refined with the user, chapter 1 first):
+Planned content (chapters 1 and 2 are written; refine each next chapter with the user):
 
 1. **Getting Started**: layers and encapsulation, map of `java.net` and `java.nio.channels`, first TCP echo, how Part I is organised.
 2. **Network Addressing**: IPv4/IPv6, CIDR, `InetAddress`, `Inet6Address` scopes, `NetworkInterface`, loopback/wildcard/link-local, `java.net.preferIPv4Stack`/`preferIPv6Addresses`, name resolution and the JVM cache (`networkaddress.cache.ttl`, `InetAddressResolver` SPI, JEP 418), ports and the ephemeral range, NAT.
