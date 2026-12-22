@@ -1,2 +1,1934 @@
 \chapter{TCP Sockets in Depth}
 \label{sec:ch3-tcp}
+
+% ---- Styles for the diagrams of this chapter ----
+\tikzset{
+  dbox/.style={draw,rounded corners=2pt,minimum height=0.75cm,minimum width=1.9cm,align=center,font=\small},
+  ddata/.style={dbox,fill=green!15},
+  dkey/.style={dbox,fill=yellow!30},
+  dfn/.style={dbox,fill=blue!15,thick},
+  dout/.style={dbox,fill=orange!20},
+  dgray/.style={dbox,fill=gray!15},
+  field/.style={draw,minimum height=0.7cm,inner sep=1pt,font=\scriptsize,align=center},
+  state/.style={draw,rounded corners=2pt,minimum height=0.6cm,minimum width=2.1cm,font=\scriptsize\ttfamily,fill=blue!10},
+  tr/.style={font=\tiny,align=center,fill=white,inner sep=1pt},
+}
+
+Every protocol of this volume runs over \gls{tcp}. A \gls{tls} handshake, an \gls{smtp} dialogue, an \gls{http} request and an \gls{sftp} file transfer are all bytes written into one \gls{tcp} connection and read out of it, in order and without loss. Chapter~\ref{sec:ch1-net} opened such connections and Chapter~\ref{sec:ch2-addr} looked at their addresses and ports. This chapter looks at the connection itself. It reads the protocol from its specification, \gls{rfc}~9293, builds the segments of a connection by hand, watches the kernel move a real connection through its states, and then turns to what a Java program controls: the life of a socket, its timeouts, its options, keep-alive and the file descriptors behind every socket. It ends with the attacks on \gls{tcp} itself and the defences that kernels build into it, two of which are computed here with \gls{bc}.
+
+\gls{tcp} was first specified in \gls{rfc}~793 (1981). In August 2022, \gls{rfc}~9293 replaced it and folded in four decades of corrections, among them the host requirements of \gls{rfc}~1122 for \gls{tcp}, the generation of initial sequence numbers of \gls{rfc}~6528 and the handling of the urgent pointer of \gls{rfc}~6093. The section numbers in this chapter refer to \gls{rfc}~9293 unless another document is named.
+
+The chapter covers:
+\begin{itemize}
+    \item the \gls{tcp} header field by field, and a connection built by hand (Section~\ref{sec:ch3-header});
+    \item sequence numbers, the three-way handshake and the options negotiated in it (Section~\ref{sec:ch3-handshake});
+    \item the state machine, observed in the kernel, and \texttt{TIME\_WAIT} (Section~\ref{sec:ch3-states});
+    \item closing: \texttt{FIN} and \texttt{RST}, half-close and the exceptions they cause in Java (Section~\ref{sec:ch3-close});
+    \item the life of \texttt{Socket} and \texttt{ServerSocket}, and the accept queue (Section~\ref{sec:ch3-lifecycle});
+    \item connect timeouts, read timeouts and deadlines (Section~\ref{sec:ch3-timeouts});
+    \item socket options, with Nagle's algorithm measured (Section~\ref{sec:ch3-options});
+    \item keep-alive and application heartbeats (Section~\ref{sec:ch3-keepalive});
+    \item file descriptors and their limits (Section~\ref{sec:ch3-fd});
+    \item attacks on \gls{tcp}, initial sequence numbers and SYN cookies with \gls{bc} (Section~\ref{sec:ch3-security}).
+\end{itemize}
+
+The programs are in package \texttt{com.net.ch3} and use only the loopback interface or documentation addresses. One of them runs \texttt{netstat} to read the connection states; the last one needs \gls{bc} (\texttt{bcprov-jdk18on} 1.87). Window sizes, buffer sizes and timers in the outputs are those of macOS 26.6.2; Table~\ref{tab:ch3-timers} gives the Linux values next to them. How data flows through the kernel buffers and the receive window is the subject of Chapter~\ref{sec:ch4-buffers}; congestion control is outside the scope of Part~I.
+
+\section{The TCP Header}
+\label{sec:ch3-header}
+
+\subsection{Field by Field}
+
+A \gls{tcp} segment is a header followed by data, carried as the payload of an \gls{ip} packet. Figure~\ref{fig:ch3-header} draws the header as \gls{rfc}~9293 does in Section~3.1, 32 bits to a row. The fixed part is 20 bytes; options can add up to 40 more.
+
+\begin{figure}[H]
+\caption{The TCP header (RFC 9293, Section 3.1), 32 bits per row}
+\label{fig:ch3-header}
+\centering
+\begin{tikzpicture}[x=0.42cm,y=1cm,font=\scriptsize]
+  \foreach \b in {0,...,31}
+    \node[font=\tiny] at (\b+0.5,0.22) {\b};
+  \draw[fill=green!15] (0,0) rectangle (16,-0.6) node[midway] {Source Port (16)};
+  \draw[fill=green!15] (16,0) rectangle (32,-0.6) node[midway] {Destination Port (16)};
+  \draw[fill=yellow!30] (0,-0.6) rectangle (32,-1.2) node[midway] {Sequence Number (32)};
+  \draw[fill=yellow!30] (0,-1.2) rectangle (32,-1.8) node[midway] {Acknowledgment Number (32)};
+  \draw[fill=blue!15] (0,-1.8) rectangle (4,-2.9);
+  \node[align=center] at (2,-2.35) {Data\\Offset (4)};
+  \draw[fill=gray!15] (4,-1.8) rectangle (8,-2.9);
+  \node[align=center] at (6,-2.35) {Rsrvd\\(4)};
+  \foreach \f [count=\i from 0] in {CWR,ECE,URG,ACK,PSH,RST,SYN,FIN} {
+    \draw[fill=orange!20] (8+\i,-1.8) rectangle (9+\i,-2.9);
+    \node[rotate=90,font=\tiny\ttfamily] at (8.5+\i,-2.35) {\f};
+  }
+  \draw[fill=blue!15] (16,-1.8) rectangle (32,-2.9) node[midway] {Window (16)};
+  \draw[fill=gray!15] (0,-2.9) rectangle (16,-3.5) node[midway] {Checksum (16)};
+  \draw[fill=gray!15] (16,-2.9) rectangle (32,-3.5) node[midway] {Urgent Pointer (16)};
+  \draw[dashed] (0,-3.5) rectangle (32,-4.1) node[midway] {Options (0 to 40 bytes, padded to a multiple of 4 bytes)};
+  \draw[fill=green!8] (0,-4.1) rectangle (32,-4.7) node[midway] {Data};
+  \foreach \o/\y in {0/-0.3,4/-0.9,8/-1.5,12/-2.35,16/-3.2,20/-3.8}
+    \node[font=\tiny,anchor=east] at (-0.2,\y) {\o};
+  \node[font=\tiny,anchor=east,align=right] at (-0.2,0.22) {byte};
+\end{tikzpicture}
+\end{figure}
+
+The fields are:
+\begin{itemize}
+    \item \textbf{Source and destination port} (16 bits each). With the two addresses of the \gls{ip} header, they form the 4-tuple that names the connection (Section~\ref{sec:ch2-ports}). The header carries no address: \gls{tcp} relies on \gls{ip} for that.
+    \item \textbf{Sequence number} (32 bits). \gls{tcp} numbers every byte it sends. The field holds the number of the first data byte in the segment; in a segment with \texttt{SYN} it holds the \gls{isn}, the starting number that the sender has chosen for its direction of the stream (each direction has its own), so the first data byte is \gls{isn}+1 (Section~\ref{sec:ch3-handshake}).
+    \item \textbf{Acknowledgment number} (32 bits). When \texttt{ACK} is set, the next sequence number the sender expects to receive: every byte before it has arrived. After the handshake, every segment carries it.
+    \item \textbf{Data offset} (4 bits). The length of the header in 32-bit words, from 5 (20 bytes) to 15 (60 bytes). It tells the receiver where the data begins.
+    \item \textbf{Reserved} (4 bits). Sent as zero and ignored on receipt.
+    \item \textbf{Control bits} (8 bits), also called flags, listed in Table~\ref{tab:ch3-flags}.
+    \item \textbf{Window} (16 bits). How many bytes, counted from the acknowledgment number, the sender of the segment is willing to receive. It is shifted left by the window scale factor if the handshake negotiated one. Chapter~\ref{sec:ch4-buffers} follows it as the receive buffer fills.
+    \item \textbf{Checksum} (16 bits). The Internet checksum (\gls{rfc}~1071) over a pseudo-header, the \gls{tcp} header and the data. The pseudo-header holds the source and destination addresses, the protocol number 6 and the \gls{tcp} length, so a segment delivered to the wrong host fails the check. The checksum is mandatory (MUST-2, MUST-3). It detects accidents, not attacks: anyone who changes a segment can compute a new checksum.
+    \item \textbf{Urgent pointer} (16 bits). An offset to the end of urgent data when \texttt{URG} is set. \gls{rfc}~9293 discourages its use by new applications, and none of the protocols in this volume uses it.
+    \item \textbf{Options}. A list of entries, each one byte of kind, then for most kinds one byte of length and the data (Table~\ref{tab:ch3-options}).
+\end{itemize}
+
+\begin{table}[H]
+\caption{The control bits of the TCP header, from the most significant}
+\label{tab:ch3-flags}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{1.3cm}>{\raggedright\arraybackslash}p{1.1cm}>{\raggedright\arraybackslash}p{8.6cm}>{\raggedright\arraybackslash}p{2.0cm}}
+\hline
+\textbf{Flag} & \textbf{Mask} & \textbf{Meaning} & \textbf{Defined in} \\ \hline\hline
+\texttt{CWR} & \texttt{0x80} & Congestion Window Reduced: the sender has reacted to an \texttt{ECE} & RFC~3168 \\ \hline
+\texttt{ECE} & \texttt{0x40} & ECN-Echo: a router on the path marked a packet as congested; in a \texttt{SYN}, the sender supports explicit congestion notification & RFC~3168 \\ \hline
+\texttt{URG} & \texttt{0x20} & The urgent pointer is significant & RFC~9293 \\ \hline
+\texttt{ACK} & \texttt{0x10} & The acknowledgment number is significant; set in every segment after the first & RFC~9293 \\ \hline
+\texttt{PSH} & \texttt{0x08} & Push: deliver the data to the application without waiting for more & RFC~9293 \\ \hline
+\texttt{RST} & \texttt{0x04} & Reset: abort the connection & RFC~9293 \\ \hline
+\texttt{SYN} & \texttt{0x02} & Synchronise sequence numbers: the first segment in each direction & RFC~9293 \\ \hline
+\texttt{FIN} & \texttt{0x01} & No more data from the sender & RFC~9293 \\ \hline
+\end{tabular}
+\end{table}
+
+\subsection{Options}
+
+\gls{rfc}~9293 requires every implementation to support only three options: End of Option List, No-Operation and Maximum Segment Size (Section~3.2, MUST-4). The others come from later documents and are listed in the \gls{iana} \gls{tcp} Option Kind Numbers registry. Table~\ref{tab:ch3-options} shows those that a program meets today. Most of them may appear only in a \texttt{SYN}, because they are negotiated: each side announces what it supports, and an option is used only if both announced it.
+
+Parsing options is where implementations have gone wrong, so Section~3.1 sets rules for it. Every option except End of Option List and No-Operation has a length byte, which counts the kind and length bytes too, so that a receiver can skip an option it does not know; it must skip it without error (MUST-6, MUST-68). An option may begin at any byte, and a receiver must not assume that options are aligned (MUST-64). A length of zero or one would make a parser loop for ever or read past the header, and an implementation must be prepared for such illegal lengths; the suggested reaction is to reset the connection and log the cause (MUST-7). The decoder of Listing~\ref{lst:ch3-segment} trusts the lengths, which is acceptable only because it reads segments that it built itself: a parser of segments from the network must check that each length is at least 2 and that the option ends inside the header. Space is also scarce. The 40 bytes must hold all the options of a segment, and the \texttt{SYN} of a current system already uses 20 of them, which is why new options are hard to add.
+
+\begin{table}[H]
+\caption{TCP options in use (IANA TCP Option Kind Numbers)}
+\label{tab:ch3-options}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{0.9cm}>{\raggedright\arraybackslash}p{1.3cm}>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}p{5.6cm}>{\raggedright\arraybackslash}p{1.6cm}}
+\hline
+\textbf{Kind} & \textbf{Length} & \textbf{Option} & \textbf{Purpose} & \textbf{Defined in} \\ \hline\hline
+0 & 1 & End of Option List & Marks the end of the options & RFC~9293 \\ \hline
+1 & 1 & No-Operation & Padding, to align the next option & RFC~9293 \\ \hline
+2 & 4 & Maximum Segment Size & The largest segment the sender can receive; \texttt{SYN} only & RFC~9293 \\ \hline
+3 & 3 & Window Scale & Shift count (0 to 14) for the window field, so that windows can exceed 64~KiB; \texttt{SYN} only & RFC~7323 \\ \hline
+4 & 2 & SACK Permitted & The sender understands selective acknowledgments; \texttt{SYN} only & RFC~2018 \\ \hline
+5 & variable & SACK & Blocks of data received beyond a gap & RFC~2018 \\ \hline
+8 & 10 & Timestamps & A clock value and the echo of the peer's: round-trip measurement and protection against wrapped sequence numbers & RFC~7323 \\ \hline
+29 & variable & TCP Authentication Option & A \gls{mac} over each segment with a shared key; replaces the deprecated MD5 option, kind 19 & RFC~5925 \\ \hline
+30 & variable & Multipath TCP & One connection over several paths & RFC~8684 \\ \hline
+34 & variable & TCP Fast Open Cookie & Data in the \texttt{SYN} of a repeated connection & RFC~7413 \\ \hline
+\end{tabular}
+\end{table}
+
+\subsection{A Connection Built by Hand}
+
+A capture of real traffic needs administrator rights (Chapter~\ref{sec:ch8-debug}), so this section builds the segments of a connection instead, as a kernel does, and lets \texttt{tcpdump} decode them. Listing~\ref{lst:ch3-segment} writes every field with a \texttt{ByteBuffer}, which uses network byte order by default. The \texttt{SYN} carries the options a current client sends: \gls{mss} 1460, window scale 6, timestamps and \gls{sack} permitted. The checksum is computed over the pseudo-header of Figure~2 of \gls{rfc}~9293 and the segment. The eight segments, wrapped in \gls{ip} headers, go into a file in the pcap format with link type 101 (raw \gls{ip}), which \texttt{tcpdump -r} reads without special rights. The method \texttt{decode} then reads the \texttt{SYN} back field by field, as a receiver would. The addresses are documentation addresses (\gls{rfc}~5737); the two \glspl{isn} are fixed so that the figures of this chapter can refer to them.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The segments of a connection, built field by field, decoded and saved as pcap}
+\label{lst:ch3-segment}
+\begin{minted}{java}
+package com.net.ch3;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+
+/** Builds a TCP connection segment by segment, decodes it, and saves it as pcap. */
+public class TcpSegment {
+
+    static final int FIN = 0x01, SYN = 0x02, RST = 0x04, PSH = 0x08, ACK = 0x10;
+    static final byte[] CLIENT = {(byte) 192, 0, 2, 10};      // RFC 5737 addresses
+    static final byte[] SERVER = {(byte) 198, 51, 100, 20};
+
+    public static void main(String[] args) throws IOException {
+        long c = 0x1f3a2b4cL, s = 0x9b0e7d11L;            // the two ISNs
+        byte[] data = "hello\n".getBytes(StandardCharsets.US_ASCII);
+        List<byte[]> packets = new ArrayList<>();
+        packets.add(ip(CLIENT, SERVER, tcp(CLIENT, SERVER, 49194, 7070, c, 0,
+                SYN, 65535, synOptions(12345, 0), new byte[0])));
+        packets.add(ip(SERVER, CLIENT, tcp(SERVER, CLIENT, 7070, 49194, s, c + 1,
+                SYN | ACK, 65535, synOptions(67890, 12345), new byte[0])));
+        packets.add(ip(CLIENT, SERVER, tcp(CLIENT, SERVER, 49194, 7070, c + 1, s + 1,
+                ACK, 2058, timestamps(12346, 67890), new byte[0])));
+        packets.add(ip(CLIENT, SERVER, tcp(CLIENT, SERVER, 49194, 7070, c + 1, s + 1,
+                PSH | ACK, 2058, timestamps(12346, 67890), data)));
+        packets.add(ip(SERVER, CLIENT, tcp(SERVER, CLIENT, 7070, 49194, s + 1, c + 7,
+                ACK, 2058, timestamps(67891, 12346), new byte[0])));
+        packets.add(ip(CLIENT, SERVER, tcp(CLIENT, SERVER, 49194, 7070, c + 7, s + 1,
+                FIN | ACK, 2058, timestamps(12347, 67891), new byte[0])));
+        packets.add(ip(SERVER, CLIENT, tcp(SERVER, CLIENT, 7070, 49194, s + 1, c + 8,
+                FIN | ACK, 2058, timestamps(67892, 12347), new byte[0])));
+        packets.add(ip(CLIENT, SERVER, tcp(CLIENT, SERVER, 49194, 7070, c + 8, s + 2,
+                ACK, 2058, timestamps(12348, 67892), new byte[0])));
+
+        byte[] syn = packets.get(0);
+        System.out.println("SYN segment (" + (syn.length - 20) + " bytes after the "
+                + "20-byte IPv4 header):");
+        for (int i = 20; i < syn.length; i += 16) {
+            System.out.println("  " + HexFormat.ofDelimiter(" ")
+                    .formatHex(syn, i, Math.min(i + 16, syn.length)));
+        }
+        decode(ByteBuffer.wrap(syn, 20, syn.length - 20).slice());
+        writePcap(Path.of(args.length > 0 ? args[0] : "handshake.pcap"), packets);
+    }
+
+    /** The options of a SYN: MSS, window scale, timestamps, SACK permitted. */
+    static byte[] synOptions(int tsval, int tsecr) {
+        ByteBuffer b = ByteBuffer.allocate(24);
+        b.put(new byte[] {2, 4, 0x05, (byte) 0xb4});       // MSS 1460
+        b.put(new byte[] {1, 3, 3, 6});                    // NOP, window scale 6
+        b.put(timestamps(tsval, tsecr));                   // NOP, NOP, timestamps
+        b.put(new byte[] {4, 2, 0, 0});                    // SACK permitted, EOL
+        return b.array();
+    }
+
+    /** NOP, NOP and the timestamps option, which every later segment carries. */
+    static byte[] timestamps(int tsval, int tsecr) {
+        return ByteBuffer.allocate(12).put((byte) 1).put((byte) 1).put((byte) 8)
+                .put((byte) 10).putInt(tsval).putInt(tsecr).array();
+    }
+
+    /** Builds a TCP header with options, followed by the data. */
+    static byte[] tcp(byte[] src, byte[] dst, int sport, int dport, long seq,
+            long ack, int flags, int window, byte[] options, byte[] data) {
+        int headerLength = 20 + options.length;           // a multiple of 4
+        ByteBuffer b = ByteBuffer.allocate(headerLength + data.length);
+        b.putShort((short) sport).putShort((short) dport);
+        b.putInt((int) seq).putInt((int) ack);
+        b.put((byte) (headerLength / 4 << 4));             // data offset, reserved
+        b.put((byte) flags).putShort((short) window);
+        b.putShort((short) 0).putShort((short) 0);         // checksum, urgent ptr
+        b.put(options).put(data);
+        ByteBuffer pseudo = ByteBuffer.allocate(12 + b.capacity());
+        pseudo.put(src).put(dst).put((byte) 0).put((byte) 6)    // zero, PTCL
+                .putShort((short) b.capacity()).put(b.array());  // TCP length
+        b.putShort(16, checksum(pseudo.array()));
+        return b.array();
+    }
+
+    /** Puts a TCP segment in a 20-byte IPv4 header. */
+    static byte[] ip(byte[] src, byte[] dst, byte[] segment) {
+        ByteBuffer b = ByteBuffer.allocate(20 + segment.length);
+        b.put((byte) 0x45).put((byte) 0).putShort((short) b.capacity());
+        b.putShort((short) 0).putShort((short) 0x4000);    // id; flag DF
+        b.put((byte) 64).put((byte) 6).putShort((short) 0).put(src).put(dst);
+        b.putShort(10, checksum(java.util.Arrays.copyOf(b.array(), 20)));
+        return b.put(segment).array();
+    }
+
+    /** Reads every field of a TCP header, as a receiver does. */
+    static void decode(ByteBuffer b) {
+        System.out.println("source port      " + (b.getShort(0) & 0xffff));
+        System.out.println("destination port " + (b.getShort(2) & 0xffff));
+        System.out.println("sequence number  " + Integer.toUnsignedLong(b.getInt(4)));
+        System.out.println("ack number       " + Integer.toUnsignedLong(b.getInt(8)));
+        int offset = (b.get(12) >> 4 & 0x0f) * 4;
+        System.out.println("data offset      " + offset / 4 + " words = " + offset
+                + " bytes");
+        int flags = b.get(13) & 0xff;
+        String[] names = {"FIN", "SYN", "RST", "PSH", "ACK", "URG", "ECE", "CWR"};
+        StringBuilder set = new StringBuilder();
+        for (int i = 7; i >= 0; i--) {
+            if ((flags & 1 << i) != 0) {
+                set.append(' ').append(names[i]);
+            }
+        }
+        System.out.printf("flags            0x%02x%s%n", flags, set);
+        System.out.println("window           " + (b.getShort(14) & 0xffff));
+        System.out.printf("checksum         0x%04x%n", b.getShort(16));
+        System.out.println("urgent pointer   " + (b.getShort(18) & 0xffff));
+        int i = 20;
+        while (i < offset) {
+            int kind = b.get(i) & 0xff;
+            if (kind == 0) {
+                System.out.println("option EOL       end of the option list");
+                break;
+            }
+            if (kind == 1) {
+                System.out.println("option NOP       padding");
+                i++;
+                continue;
+            }
+            int length = b.get(i + 1) & 0xff;
+            String value = switch (kind) {
+                case 2 -> "MSS " + (b.getShort(i + 2) & 0xffff);
+                case 3 -> "window scale " + b.get(i + 2) + " (multiply by "
+                        + (1 << b.get(i + 2)) + ")";
+                case 4 -> "SACK permitted";
+                case 8 -> "timestamps TSval "
+                        + Integer.toUnsignedLong(b.getInt(i + 2))
+                        + " TSecr " + Integer.toUnsignedLong(b.getInt(i + 6));
+                default -> "kind " + kind;
+            };
+            System.out.printf("option kind %-4d length %-2d %s%n", kind, length,
+                    value);
+            i += length;
+        }
+    }
+
+    /** The Internet checksum (RFC 1071). */
+    static short checksum(byte[] bytes) {
+        long sum = 0;
+        for (int i = 0; i < bytes.length; i += 2) {
+            int hi = bytes[i] & 0xff;
+            int lo = i + 1 < bytes.length ? bytes[i + 1] & 0xff : 0;
+            sum += (hi << 8) | lo;
+        }
+        while ((sum >> 16) != 0) {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        return (short) ~sum;
+    }
+
+    /** Writes the packets as a pcap file of raw IPv4 (link type 101). */
+    static void writePcap(Path file, List<byte[]> packets) throws IOException {
+        int size = 24 + packets.stream().mapToInt(p -> 16 + p.length).sum();
+        ByteBuffer pcap = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN);
+        pcap.putInt(0xa1b2c3d4).putShort((short) 2).putShort((short) 4);
+        pcap.putInt(0).putInt(0).putInt(65535).putInt(101);
+        int micros = 0;
+        for (byte[] p : packets) {
+            pcap.putInt(0).putInt(micros += 150).putInt(p.length).putInt(p.length);
+            pcap.put(p);
+        }
+        Files.write(file, pcap.array());
+    }
+}
+\end{minted}
+
+Listing~\ref{lst:ch3-segment-output} shows the \texttt{SYN}. The data offset is 11 words: 20 bytes of fixed header and 24 bytes of options. The flags byte, \texttt{0x02}, has only \texttt{SYN} set. The window, 65535, is not scaled, because scaling applies only after both sides have agreed to it in the handshake. The options show why No-Operation exists: two NOPs put the 10-byte timestamps option on a 4-byte boundary, and the End of Option List with one zero byte fill the last word.
+
+\begin{listing}[H]
+\caption{Output of TcpSegment (Java 25.0.5.1, macOS)}
+\label{lst:ch3-segment-output}
+\begin{minted}[linenos=false]{text}
+SYN segment (44 bytes after the 20-byte IPv4 header):
+  c0 2a 1b 9e 1f 3a 2b 4c 00 00 00 00 b0 02 ff ff
+  f4 21 00 00 02 04 05 b4 01 03 03 06 01 01 08 0a
+  00 00 30 39 00 00 00 00 04 02 00 00
+source port      49194
+destination port 7070
+sequence number  523905868
+ack number       0
+data offset      11 words = 44 bytes
+flags            0x02 SYN
+window           65535
+checksum         0xf421
+urgent pointer   0
+option kind 2    length 4  MSS 1460
+option NOP       padding
+option kind 3    length 3  window scale 6 (multiply by 64)
+option NOP       padding
+option NOP       padding
+option kind 8    length 10 timestamps TSval 12345 TSecr 0
+option kind 4    length 2  SACK permitted
+option EOL       end of the option list
+\end{minted}
+\end{listing}
+
+The \texttt{tcpdump} decoding of the whole file follows in Listing~\ref{lst:ch3-tcpdump}, with the two endpoints shortened to \texttt{C} (client, \texttt{192.0.2.10.49194}) and \texttt{S} (server, \texttt{198.51.100.20.7070}) and each line folded after the window. With \texttt{-vv}, \texttt{tcpdump} also checks every \gls{tcp} checksum and reports all eight as correct. As Wireshark does, \texttt{tcpdump} prints sequence numbers relative to the \gls{isn} after the first two segments: \texttt{seq 1:7} is bytes 1 to 6 counted from the client's \gls{isn}, and \texttt{ack 7} acknowledges them.
+
+\Needspace{8\baselineskip}
+\captionof{listing}{The connection of Listing~\ref{lst:ch3-segment} decoded by tcpdump (macOS)}
+\label{lst:ch3-tcpdump}
+\begin{minted}[linenos=false]{text}
+$ tcpdump -r handshake.pcap -n
+IP C > S: Flags [S], seq 523905868, win 65535
+  options [mss 1460,nop,wscale 6,nop,nop,TS val 12345 ecr 0,sackOK,eol], length 0
+IP S > C: Flags [S.], seq 2601418001, ack 523905869, win 65535
+  options [mss 1460,nop,wscale 6,nop,nop,TS val 67890 ecr 12345,sackOK,eol], length 0
+IP C > S: Flags [.], ack 1, win 2058
+  options [nop,nop,TS val 12346 ecr 67890], length 0
+IP C > S: Flags [P.], seq 1:7, ack 1, win 2058
+  options [nop,nop,TS val 12346 ecr 67890], length 6
+IP S > C: Flags [.], ack 7, win 2058
+  options [nop,nop,TS val 67891 ecr 12346], length 0
+IP C > S: Flags [F.], seq 7, ack 1, win 2058
+  options [nop,nop,TS val 12347 ecr 67891], length 0
+IP S > C: Flags [F.], seq 1, ack 8, win 2058
+  options [nop,nop,TS val 67892 ecr 12347], length 0
+IP C > S: Flags [.], ack 2, win 2058
+  options [nop,nop,TS val 12348 ecr 67892], length 0
+\end{minted}
+
+Table~\ref{tab:ch3-segments} sums up the eight segments of Listing~\ref{lst:ch3-tcpdump}: three open the connection, two carry and acknowledge the data, and three close it. The client's \gls{isn}, $c = 523905868$, is the base of the client's numbers: the data takes $c+1$ to $c+6$, so the server acknowledges it with $c + 7$.
+
+\begin{table}[H]
+\caption{The segments of the connection built by hand}
+\label{tab:ch3-segments}
+\centering
+\begin{tabular}{llll>{\raggedright\arraybackslash}p{5.9cm}}
+\hline
+\textbf{\#} & \textbf{Direction} & \textbf{Flags} & \textbf{Payload} & \textbf{Phase} \\ \hline\hline
+1 & Client $\rightarrow$ Server & \texttt{SYN} & 0 B & Three-way handshake (1/3) \\ \hline
+2 & Server $\rightarrow$ Client & \texttt{SYN, ACK} & 0 B & Three-way handshake (2/3) \\ \hline
+3 & Client $\rightarrow$ Server & \texttt{ACK} & 0 B & Three-way handshake (3/3) \\ \hline
+4 & Client $\rightarrow$ Server & \texttt{PSH, ACK} & 6 B (\texttt{"hello\textbackslash n"}) & Data transfer \\ \hline
+5 & Server $\rightarrow$ Client & \texttt{ACK} & 0 B & Data acknowledged ($\mathit{ack} = c + 7$) \\ \hline
+6 & Client $\rightarrow$ Server & \texttt{FIN, ACK} & 0 B & Close (client finishes) \\ \hline
+7 & Server $\rightarrow$ Client & \texttt{FIN, ACK} & 0 B & Close (server ACKs and finishes) \\ \hline
+8 & Client $\rightarrow$ Server & \texttt{ACK} & 0 B & Close (client ACKs the server's FIN) \\ \hline
+\end{tabular}
+\end{table}
+
+\section{Sequence Numbers and the Handshake}
+\label{sec:ch3-handshake}
+
+\subsection{Numbering the Bytes}
+
+\gls{tcp} gives each byte of the stream a 32-bit sequence number, and acknowledgments are cumulative: an acknowledgment number of $n$ says that every byte before $n$ has arrived (Section~3.4). Two flags also take one number each, although they carry no data: \texttt{SYN} and \texttt{FIN}. That is how they are acknowledged like data, and retransmitted if the acknowledgment does not come. An \texttt{ACK} without data takes no number, ``if it did, we would wind up ACKing ACKs''.
+
+The number space is finite, so all arithmetic on sequence numbers is modulo $2^{32}$. After $2^{32}-1$ comes 0, and ``$a$ is before $b$'' means that $b - a$, computed modulo $2^{32}$, is less than $2^{31}$. In Java, this is \texttt{(int) (b - a) > 0} on two \texttt{int} values, which uses the overflow of \texttt{int} arithmetic exactly as \gls{tcp} needs. At 10~Gbit/s, the space wraps in less than four seconds; the timestamps option of \gls{rfc}~7323 lets a receiver tell an old segment from a new one with the same number (protection against wrapped sequences, PAWS).
+
+\subsection{The Three-Way Handshake}
+
+Each side chooses its own \gls{isn}, and each side must learn the other's and confirm it. The confirmation of the server's \gls{isn} and the server's \texttt{SYN} travel in one segment, which gives the three segments of Figure~\ref{fig:ch3-handshake}. The numbers are those of Listing~\ref{lst:ch3-tcpdump}, with $x = 523905868$ the client's \gls{isn} and $y = 2601418001$ the server's. \gls{rfc}~9293 names the two numbers from the point of view of each end (Section~3.4.1): the \gls{iss} is the \gls{isn} an end chooses for the bytes it sends, and the \gls{irs} is the one it learns from the peer's \texttt{SYN}. For the client, $x$ is its \gls{iss} and $y$ its \gls{irs}; for the server, it is the other way round.
+
+Three segments are needed, not two, because the receiver of a \texttt{SYN} cannot know whether it is new or an old duplicate still wandering in the network; it asks the sender to confirm by acknowledging the \gls{isn} it sent back. When the server has sent its \texttt{SYN,ACK}, it holds the connection in \texttt{SYN-RECEIVED} until the third segment arrives; SYN flooding (Section~\ref{sec:ch3-security}) attacks exactly this state. Section~3.5 of \gls{rfc}~9293 also describes the \emph{simultaneous open}, in which both sides send a \texttt{SYN} at the same time and each answers with a \texttt{SYN,ACK}. It is legal and rare, and no protocol of this volume relies on it.
+
+\begin{figure}[H]
+\caption{The connection of Listing~\ref{lst:ch3-tcpdump}: handshake, data and close, with the state of each side after each segment}
+\label{fig:ch3-handshake}
+\centering
+\begin{tikzpicture}[y=0.78cm]
+  \node[dfn,minimum width=2.4cm] (c) at (0,0.9) {client};
+  \node[dout,minimum width=2.4cm] (s) at (8,0.9) {server};
+  \draw[gray] (0,0.45) -- (0,-8.6);
+  \draw[gray] (8,0.45) -- (8,-8.6);
+  \foreach \i/\dir/\lab/\cs/\ss in {
+      0/r/{\texttt{SYN} seq=$x$ \quad MSS 1460, WS 6, TS, SACK-perm}/SYN-SENT/SYN-RECEIVED,
+      1/l/{\texttt{SYN,ACK} seq=$y$ ack=$x$+1 \quad same options}/ESTABLISHED/,
+      2/r/{\texttt{ACK} seq=$x$+1 ack=$y$+1}//ESTABLISHED,
+      3/r/{\texttt{PSH,ACK} seq=$x$+1 ack=$y$+1, 6 bytes ``hello\textbackslash n''}//,
+      4/l/{\texttt{ACK} seq=$y$+1 ack=$x$+7}//,
+      5/r/{\texttt{FIN,ACK} seq=$x$+7 ack=$y$+1}/FIN-WAIT-1/CLOSE-WAIT,
+      6/l/{\texttt{FIN,ACK} seq=$y$+1 ack=$x$+8}/TIME-WAIT/LAST-ACK,
+      7/r/{\texttt{ACK} seq=$x$+8 ack=$y$+2}//CLOSED} {
+    \pgfmathsetmacro{\ya}{-\i-0.15}
+    \pgfmathsetmacro{\yb}{-\i-0.85}
+    \if r\dir
+      \draw[->,thick,blue!70!black] (0,\ya) -- (8,\yb) node[midway,above,sloped,font=\scriptsize] {\lab};
+      \node[font=\tiny\ttfamily,anchor=east] at (-0.1,\ya) {\cs};
+      \node[font=\tiny\ttfamily,anchor=west] at (8.1,\yb) {\ss};
+    \else
+      \draw[->,thick,orange!80!black] (8,\ya) -- (0,\yb) node[midway,above,sloped,font=\scriptsize] {\lab};
+      \node[font=\tiny\ttfamily,anchor=west] at (8.1,\ya) {\ss};
+      \node[font=\tiny\ttfamily,anchor=east] at (-0.1,\yb) {\cs};
+    \fi
+  }
+  \node[font=\tiny\ttfamily,anchor=east] at (-0.1,-8.5) {CLOSED after 2 MSL};
+\end{tikzpicture}
+\end{figure}
+
+The figure shows what the numbers mean:
+\begin{itemize}
+    \item The \texttt{SYN} takes number $x$, so the server acknowledges $x+1$ and the client's first data byte is $x+1$.
+    \item The third segment is an \texttt{ACK} without data, so the data segment that follows has the same sequence number, $x+1$.
+    \item Six bytes of data take $x+1$ to $x+6$; the server acknowledges $x+7$.
+    \item The client's \texttt{FIN} takes $x+7$, the server's \texttt{FIN} takes $y+1$, and the last \texttt{ACK} acknowledges $y+2$.
+    \item In this connection, the server answers the client's \texttt{FIN} with its own \texttt{FIN} and the acknowledgment together. The client therefore moves from \texttt{FIN-WAIT-1} straight to \texttt{TIME-WAIT} (Note~2 of Figure~5 of \gls{rfc}~9293), and the server from \texttt{CLOSE-WAIT} to \texttt{LAST-ACK} at once. When the server's application closes later, the server first sends a separate \texttt{ACK}, as in the real connection of Section~\ref{sec:ch3-states}.
+\end{itemize}
+
+\subsection{Choosing the Initial Sequence Number}
+
+An \gls{isn} must not be predictable. If an attacker who cannot see the traffic can guess the next \gls{isn} of a server, it can complete a handshake with a forged source address and inject data that seems to come from a trusted host. R.~Morris of AT\&T Bell Laboratories described this attack against 4.2~\gls{bsd} in 1985, and its exploitation was widely publicised about ten years later (\gls{rfc}~6528, Section~2). \gls{rfc}~9293 therefore says that the \gls{isn} SHOULD be
+\[
+\mathit{ISN} = M + F(\mathit{localip}, \mathit{localport}, \mathit{remoteip}, \mathit{remoteport}, \mathit{secretkey})
+\]
+where $M$ is a clock that ticks every 4 microseconds and $F$ is a pseudorandom function that MUST NOT be computable from outside (Section~3.4.1, SHLD-1, MUST-9). The clock keeps successive \glspl{isn} of the same connection increasing, so that old duplicates fall outside the window; the keyed function makes the \glspl{isn} of different connections unrelated. The Linux kernel computes $F$ with SipHash and a secret chosen at boot, and uses a 64-nanosecond clock. Section~\ref{sec:ch3-security} computes this formula with \gls{bc}.
+
+\subsection{What the Handshake Negotiates}
+
+The \texttt{SYN} and the \texttt{SYN,ACK} carry the options of Table~\ref{tab:ch3-options}, and the connection uses what both sides offered:
+\begin{itemize}
+    \item \textbf{\gls{mss}}. Each side announces the largest amount of data, headers not included, that it is willing to receive in one segment. The value is the \gls{mtu} of its interface minus the fixed headers: 1460 on Ethernet with IPv4 (20 bytes of \gls{ip} header and 20 of \gls{tcp} header) and 1440 with IPv6, whose header is 40 bytes. A side that receives no \gls{mss} option must assume 536 bytes for IPv4 and 1220 for IPv6 (MUST-15). The two values are independent: each one limits what the \emph{other} side sends, so the two directions may use different sizes. The \gls{mss} does not count \gls{tcp} or \gls{ip} options, and the sender must take them off the data it puts in a segment (\gls{rfc}~9293, Section~3.7.1; \gls{rfc}~6691). The connection of Listing~\ref{lst:ch3-tcpdump} announces 1460 but carries timestamps, 12 bytes with their padding, in every segment, so a full segment would hold 1448 bytes of data. Path \gls{mtu} discovery (Section~3.7.2 of \gls{rfc}~9293) lowers the size further when a link on the way has a smaller \gls{mtu}.
+    \item \textbf{Window scale}. A shift count that multiplies the 16-bit window by $2^{s}$, up to $2^{14}$, so windows up to 1~GiB are possible. In Listing~\ref{lst:ch3-tcpdump}, the window 2058 after the handshake means $2058 \times 64 = 131\,712$ bytes. A side that sends no window scale option disables scaling in both directions.
+    \item \textbf{Timestamps}. Each segment carries a timestamp value (TSval) and the echo of the last value received (TSecr), for round-trip measurement and PAWS. Once negotiated, they are sent in every segment except resets (\gls{rfc}~7323, Section~3.2), as the listing shows.
+    \item \textbf{\gls{sack} permitted}. An acknowledgment is cumulative, so when a segment is lost the receiver can only repeat the number of its first byte, and the sender cannot tell which later segments arrived. The SACK Permitted option (kind 4, two bytes) says that the sender of the \texttt{SYN} understands selective acknowledgments. It MUST NOT appear in any other segment, and \gls{sack} is used only if both \texttt{SYN}s carry it (\gls{rfc}~2018, Section~2). From then on, an \texttt{ACK} can carry a \gls{sack} option (kind 5, $8n+2$ bytes) that lists $n$ blocks received beyond the gap. Each block is a pair of 32-bit numbers: the left edge is the first byte received, and the right edge is the byte after the last one, as in an acknowledgment number. The 40 bytes of option space hold four blocks, or three when timestamps are on, as they almost always are. If segments 1 to 5 are sent and segment 2 is lost, the acknowledgment number still names the first byte of segment 2, a \gls{sack} block covers segments 3 to 5, and the sender resends only segment 2.
+\end{itemize}
+
+A \gls{sack} block is advisory. The receiver may later discard data it has reported, which \gls{rfc}~2018 calls reneging (Section~8), so the sender keeps every byte in its buffer until a cumulative acknowledgment covers it. \gls{rfc}~2883 extends the option to report a block that arrived twice (D-SACK), which tells the sender that a retransmission was not needed, and \gls{rfc}~6675 specifies the loss recovery that uses the blocks. Linux enables both by default (\texttt{net.ipv4.tcp\_sack} and \texttt{tcp\_dsack}), and \texttt{net.inet.tcp.sack} is 1 on this Mac. The code that processes the blocks is complex and any peer can reach it; Section~\ref{sec:ch3-sackpanic} shows what a bug in it cost.
+
+Java cannot set or read these options: the kernel chooses them, and the only influence a program has is the size of its receive buffer, which decides the window scale (Section~\ref{sec:ch3-options}). The combination of options and their order is characteristic of each operating system, so a passive observer can often tell which system sent a \texttt{SYN}; Section~7 of \gls{rfc}~9293 calls this fingerprinting.
+
+\section{The State Machine}
+\label{sec:ch3-states}
+
+\subsection{Eleven States}
+
+A connection is a record in the kernel of each side, the transmission control block, and the record is always in one of eleven states. Figure~\ref{fig:ch3-states} redraws the state diagram of Figure~5 of \gls{rfc}~9293 with its main transitions; each arrow is labelled with the event and, after the slash, the segment sent in response. The blue path is the one a client usually takes, the orange path a server's, and the thick arrows show the side that closes first.
+
+The states fall into three groups. \texttt{LISTEN}, \texttt{SYN-SENT} and \texttt{SYN-RECEIVED} belong to opening, before the two sides have synchronised their sequence numbers; \texttt{ESTABLISHED} is the state in which data flows; the other six belong to closing. \texttt{CLOSED} is fictional, as Section~3.3.2 says: it stands for the absence of a record. Only the side that closes first passes through \texttt{FIN-WAIT-1}, \texttt{FIN-WAIT-2} and \texttt{TIME-WAIT}; the other side passes through \texttt{CLOSE-WAIT} and \texttt{LAST-ACK}, and the client and the server can play either role.
+
+The diagram leaves out the resets. A connection that receives a valid \texttt{RST} goes to \texttt{CLOSED} from any state (or back to \texttt{LISTEN} from \texttt{SYN-RECEIVED}), and a program that aborts a connection sends one; Section~\ref{sec:ch3-close} returns to them. The states \texttt{CLOSING} (both sides close at the same moment) and the path through \texttt{LAST-ACK} (the side that closes second) complete the picture.
+
+\begin{figure}[H]
+\caption{The TCP state machine, simplified from RFC 9293, Figure 5 (event / segment sent)}
+\label{fig:ch3-states}
+\centering
+\begin{tikzpicture}[>=stealth]
+  \node[state,fill=gray!15] (closed) at (5,0) {CLOSED};
+  \node[state] (listen) at (2,-1.6) {LISTEN};
+  \node[state] (synrcvd) at (2,-3.2) {SYN-RECEIVED};
+  \node[state] (synsent) at (8,-3.2) {SYN-SENT};
+  \node[state,fill=green!20] (estab) at (5,-4.8) {ESTABLISHED};
+  \node[state] (fw1) at (1.5,-6.4) {FIN-WAIT-1};
+  \node[state] (cw) at (8.5,-6.4) {CLOSE-WAIT};
+  \node[state] (fw2) at (0,-8.2) {FIN-WAIT-2};
+  \node[state] (closing) at (3,-8.2) {CLOSING};
+  \node[state] (la) at (8.5,-8.2) {LAST-ACK};
+  \node[state,fill=yellow!30] (tw) at (1.5,-10) {TIME-WAIT};
+  \node[state,fill=gray!15] (closed2) at (8.5,-10) {CLOSED};
+
+  \draw[->,orange!80!black,thick] (closed) -| node[tr,pos=0.75,left=2pt,align=right] {passive open\\(\texttt{bind}, \texttt{listen})} (listen);
+  \draw[->,orange!80!black,thick] (listen) -- node[tr] {rcv SYN / SYN,ACK} (synrcvd);
+  \draw[->,orange!80!black,thick] (synrcvd) -- node[tr,pos=0.4] {rcv ACK of SYN} (estab);
+  \draw[->,blue!70!black,thick] (closed) -- node[tr,pos=0.45] {active open\\(\texttt{connect}) / SYN} (synsent);
+  \draw[->,blue!70!black,thick] (synsent) -- node[tr,pos=0.4] {rcv SYN,ACK / ACK} (estab);
+  \draw[->] (synsent) -- node[tr] {rcv SYN / SYN,ACK\\(simultaneous open)} (synrcvd);
+  \draw[->,line width=1.2pt] (estab) -- node[tr] {close / FIN} (fw1);
+  \draw[->] (estab) -- node[tr] {rcv FIN / ACK} (cw);
+  \draw[->,line width=1.2pt] (fw1) -- node[tr,pos=0.45] {rcv ACK\\of FIN} (fw2);
+  \draw[->] (fw1) -- node[tr,pos=0.45] {rcv FIN\\/ ACK} (closing);
+  \draw[->,line width=1.2pt] (fw2) -- node[tr,left=2pt,pos=0.45] {rcv FIN / ACK} (tw);
+  \draw[->] (closing) -- node[tr,right=2pt,pos=0.45] {rcv ACK of FIN} (tw);
+  \draw[->] (cw) -- node[tr] {close / FIN} (la);
+  \draw[->] (la) -- node[tr] {rcv ACK of FIN} (closed2);
+  \draw[->,line width=1.2pt] (tw) -- node[tr] {timeout 2 MSL} (closed2);
+\end{tikzpicture}
+\end{figure}
+
+
+
+\subsection{Watching the States}
+
+\texttt{netstat} on macOS and \texttt{ss} on Linux print the state of each connection, with underscores instead of hyphens. Listing~\ref{lst:ch3-states} opens a connection on the loopback interface and asks for the states at each step. The client sends a request and then calls \texttt{shutdownOutput}, which sends a \texttt{FIN} but keeps the socket open for reading: the request is complete when the server reads the end of the stream. The server replies and closes, and the client reads the reply and closes. The program then polls until the \texttt{TIME\_WAIT} entry disappears, and measures how long it stayed.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{One connection walked through its states, observed with netstat}
+\label{lst:ch3-states}
+\begin{minted}{java}
+package com.net.ch3;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+
+/** Walks one connection through its states and asks the kernel for each of them. */
+public class TcpStates {
+
+    public static void main(String[] args) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket listener = new ServerSocket(0, 50, loopback)) {
+            int port = listener.getLocalPort();
+            show("1. server listening", port);
+
+            Socket client = new Socket();
+            client.connect(new InetSocketAddress(loopback, port), 2_000);
+            Socket server = listener.accept();
+            show("2. connected", port);
+
+            OutputStream out = client.getOutputStream();
+            out.write("request\n".getBytes(StandardCharsets.US_ASCII));
+            client.shutdownOutput();                     // send FIN, keep reading
+            InputStream in = server.getInputStream();
+            byte[] request = in.readAllBytes();          // returns at the FIN
+            Thread.sleep(100);
+            show("3. client sent FIN, server read " + request.length
+                    + " bytes and end of stream", port);
+
+            byte[] answer = "reply\n".getBytes(StandardCharsets.US_ASCII);
+            server.getOutputStream().write(answer);
+            server.close();                              // the server's FIN
+            byte[] reply = client.getInputStream().readAllBytes();
+            client.close();
+            Thread.sleep(100);
+            show("4. server replied " + reply.length + " bytes and closed, client"
+                    + " closed", port);
+
+            long start = System.nanoTime();
+            while (states(port).stream().anyMatch(l -> l.endsWith("TIME_WAIT"))) {
+                Thread.sleep(250);
+            }
+            System.out.printf("5. TIME_WAIT gone after %.1f s%n",
+                    (System.nanoTime() - start) / 1e9);
+        }
+    }
+
+    static void show(String step, int port) throws IOException {
+        System.out.println(step);
+        for (String line : states(port)) {
+            System.out.println("   " + line);
+        }
+    }
+
+    /** The connections of a port, as netstat (macOS) or ss (Linux) prints them. */
+    static List<String> states(int port) throws IOException {
+        boolean mac = System.getProperty("os.name").startsWith("Mac");
+        List<String> command = mac ? List.of("netstat", "-an", "-p", "tcp")
+                : List.of("ss", "-tan");
+        Process p = new ProcessBuilder(command).redirectErrorStream(true).start();
+        String suffix = (mac ? "." : ":") + port;
+        try (var reader = p.inputReader()) {
+            return reader.lines()
+                    .filter(l -> l.matches(".*\\Q" + suffix + "\\E\\s.*"))
+                    .map(l -> l.trim().replaceAll("\\s+", " "))
+                    .toList();
+        }
+    }
+}
+\end{minted}
+
+Listing~\ref{lst:ch3-states-output} shows the kernel's view. Each \texttt{netstat} line gives the protocol, the bytes waiting in the receive and the send queue, the local and the remote end, and the state. In step~2, the connection appears twice, once for each end, because both ends live in the same kernel. In step~3, the client's \texttt{FIN} has been acknowledged, so the client is in \texttt{FIN\_WAIT\_2} and the server in \texttt{CLOSE\_WAIT}: the server knows that no more data will come, but it can still send. In step~4, the server's end has gone, and the client, which closed first, is in \texttt{TIME\_WAIT}.
+
+\begin{listing}[H]
+\caption{Output of TcpStates (Java 25.0.5.1, macOS 26.6.2)}
+\label{lst:ch3-states-output}
+\begin{minted}[linenos=false]{text}
+1. server listening
+   tcp4 0 0 127.0.0.1.58118 *.* LISTEN
+2. connected
+   tcp4 0 0 127.0.0.1.58118 127.0.0.1.58119 ESTABLISHED
+   tcp4 0 0 127.0.0.1.58119 127.0.0.1.58118 ESTABLISHED
+   tcp4 0 0 127.0.0.1.58118 *.* LISTEN
+3. client sent FIN, server read 8 bytes and end of stream
+   tcp4 0 0 127.0.0.1.58118 127.0.0.1.58119 CLOSE_WAIT
+   tcp4 0 0 127.0.0.1.58119 127.0.0.1.58118 FIN_WAIT_2
+   tcp4 0 0 127.0.0.1.58118 *.* LISTEN
+4. server replied 6 bytes and closed, client closed
+   tcp4 0 0 127.0.0.1.58118 *.* LISTEN
+   tcp4 0 0 127.0.0.1.58119 127.0.0.1.58118 TIME_WAIT
+5. TIME_WAIT gone after 33.8 s
+\end{minted}
+\end{listing}
+
+\subsection{TIME-WAIT}
+
+The side that closes first stays in \texttt{TIME\_WAIT} for twice the \gls{msl}, the longest time a segment is assumed to survive in the network (MUST-13). The state has two purposes. First, the final \texttt{ACK} may be lost; the other side will then send its \texttt{FIN} again, and the side in \texttt{TIME\_WAIT} can still answer it, instead of answering with a reset. Second, it keeps a new connection with the same 4-tuple from starting while segments of the old one may still arrive and be taken for new data.
+
+\gls{rfc}~9293 takes the \gls{msl} to be two minutes, which gives four minutes of \texttt{TIME\_WAIT}; no current system waits that long. macOS uses an \gls{msl} of 15 seconds (\texttt{sysctl net.inet.tcp.msl} prints 15000 milliseconds), and the run in Listing~\ref{lst:ch3-states-output} measured 33.8 seconds; five runs gave between 30.2 and 33.8 seconds, slightly more than the 30 seconds of $2 \times \mathit{MSL}$. Linux uses a fixed 60 seconds (\texttt{TCP\_TIMEWAIT\_LEN} in the kernel source). With timestamps, a host may accept a new \texttt{SYN} for a 4-tuple that is still in \texttt{TIME\_WAIT}, which \gls{rfc}~6191 describes and Section~3.6.1 recommends (SHLD-4).
+
+\texttt{TIME\_WAIT} costs a little memory and, more importantly, keeps the 4-tuple busy. A client that opens and closes thousands of short connections to one server can run out of ephemeral ports, as Chapter~\ref{sec:ch7-scale} measures; a server that closes first holds the \texttt{TIME\_WAIT} entries itself, which matters when it restarts (Section~\ref{sec:ch3-options}). Closing with a reset avoids the state, but loses the guarantees above. \gls{rfc}~1337 describes how a reset that arrives during \texttt{TIME\_WAIT} can end the state too early (``TIME-WAIT assassination'').
+
+A long list of \texttt{CLOSE\_WAIT} entries means something different: the peer has closed, and the local program has not. Each such entry is a socket that the program forgot to close, and a file descriptor with it (Section~\ref{sec:ch3-fd}).
+
+\section{Closing: FIN, RST and Half-Close}
+\label{sec:ch3-close}
+
+\subsection{Two Ways to End}
+
+A connection ends in one of two ways (Section~3.6). The orderly way is a \texttt{FIN} in each direction: each \texttt{FIN} says ``no more data from me'', is acknowledged like data, and comes after all the data sent before it. The abrupt way is a reset: one \texttt{RST} segment, after which both sides discard the connection and any data still queued. \gls{rfc}~9293 requires that the application learns which of the two happened (MUST-12), and Java reports them differently: a \texttt{FIN} as the end of the stream, a reset as an exception. Table~\ref{tab:ch3-endings} collects how Java reports the endings and failures of a \gls{tcp} connection; Listing~\ref{lst:ch3-reset} below produces four of them. The exact messages come from the operating system and differ between systems; programs should test the exception type and the state of the socket, not the message. Chapter~\ref{sec:ch8-debug} reproduces the full catalogue.
+
+\begin{table}[H]
+\caption{How Java reports the end of a TCP connection}
+\label{tab:ch3-endings}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{4.0cm}>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}p{4.6cm}}
+\hline
+\textbf{What happened} & \textbf{What Java reports} & \textbf{Notes} \\ \hline\hline
+Peer sent \texttt{FIN} & \texttt{read} returns $-1$ & Normal; the peer may still read \\ \hline
+Peer sent \texttt{RST} & \texttt{SocketException: Connection reset} on read & Data not yet read may be lost \\ \hline
+Write after the peer's \texttt{RST} & \texttt{SocketException: Broken pipe} (macOS, Linux) & The write before it usually succeeds \\ \hline
+\texttt{RST} in answer to \texttt{SYN} & \texttt{ConnectException: Connection refused} & Nothing listens on the port \\ \hline
+No answer to \texttt{SYN} & \texttt{SocketTimeoutException}, or \texttt{ConnectException} after the system's limit & Section~\ref{sec:ch3-timeouts} \\ \hline
+No data within \texttt{SO\_TIMEOUT} & \texttt{SocketTimeoutException: Read timed out} & The socket remains usable \\ \hline
+Local socket closed & \texttt{SocketException: Socket closed} & Also in a thread blocked in \texttt{read} \\ \hline
+\end{tabular}
+\end{table}
+
+The two directions close independently. After \texttt{shutdownOutput}, a socket has sent its \texttt{FIN} but can still read, which is a \emph{half-close} (Section~3.6.1). A protocol can use it to mark the end of a request without a length prefix, as Listing~\ref{lst:ch3-states} did. Most protocols of this volume mark their messages themselves (Chapter~\ref{sec:ch4-buffers}), and \gls{tls} has its own closing message, but half-close is still how a client of a plain \gls{tcp} service tells the server that no more data will follow.
+
+\subsection{When a Reset Is Sent}
+
+A kernel sends a reset whenever a segment arrives that does not belong to a connection (Section~3.5.2):
+\begin{itemize}
+    \item a \texttt{SYN} to a port where nothing listens, which the client sees as \texttt{ConnectException: Connection refused} (Chapter~\ref{sec:ch1-net});
+    \item any segment for a connection that no longer exists, for example data sent to a peer whose process has exited;
+    \item a close while received data is still unread, ``to show that data was lost'' (SHLD-3);
+    \item a close with \texttt{SO\_LINGER} set to zero, which aborts the connection on purpose.
+\end{itemize}
+
+
+Listing~\ref{lst:ch3-reset} produces four endings and reports what the client's next \texttt{read} or \texttt{write} sees. The helper \texttt{report} reads until the end of the stream or an exception.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Four endings of a connection and how the peer sees them}
+\label{lst:ch3-reset}
+\begin{minted}{java}
+package com.net.ch3;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+
+/** Four ways to end a connection, and what the peer's read or write then sees. */
+public class ResetCases {
+
+    public static void main(String[] args) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket listener = new ServerSocket(0, 50, loopback)) {
+            InetSocketAddress at = new InetSocketAddress(loopback,
+                    listener.getLocalPort());
+
+            // 1. close(): FIN, the peer reads end of stream
+            try (Socket client = connect(at)) {
+                Socket server = listener.accept();
+                server.close();
+                report("1. close             ", client.getInputStream());
+            }
+
+            // 2. SO_LINGER 0, then close(): RST, the data in flight is lost
+            try (Socket client = connect(at)) {
+                Socket server = listener.accept();
+                server.getOutputStream().write(new byte[100]);
+                server.setSoLinger(true, 0);
+                server.close();
+                Thread.sleep(100);
+                report("2. linger 0 + close  ", client.getInputStream());
+            }
+
+            // 3. close() with unread data in the receive buffer: RST (RFC 9293)
+            try (Socket client = connect(at)) {
+                Socket server = listener.accept();
+                byte[] unread = "not read".getBytes(StandardCharsets.US_ASCII);
+                client.getOutputStream().write(unread);
+                Thread.sleep(100);
+                server.close();
+                Thread.sleep(100);
+                report("3. close, unread data", client.getInputStream());
+            }
+
+            // 4. writing to a peer that has gone: the first write succeeds
+            try (Socket client = connect(at)) {
+                Socket server = listener.accept();
+                server.close();
+                Thread.sleep(100);
+                OutputStream out = client.getOutputStream();
+                for (int i = 1; i <= 3; i++) {
+                    try {
+                        out.write(new byte[10]);
+                        System.out.println("4. write " + i + " to a closed peer: ok");
+                        Thread.sleep(100);
+                    } catch (IOException e) {
+                        System.out.println("4. write " + i + " to a closed peer: "
+                                + e.getClass().getSimpleName() + ": "
+                                + e.getMessage());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    static Socket connect(InetSocketAddress at) throws IOException {
+        Socket s = new Socket();
+        s.connect(at, 2_000);
+        s.setSoTimeout(2_000);
+        return s;
+    }
+
+    /** Reads until end of stream or an exception, and prints what each read gave. */
+    static void report(String label, InputStream in) {
+        StringBuilder seen = new StringBuilder(label + " -> read");
+        try {
+            int n;
+            do {
+                n = in.read(new byte[200]);
+                seen.append(' ').append(n);
+            } while (n > 0);
+        } catch (IOException e) {
+            seen.append(' ').append(e.getClass().getSimpleName()).append(": ")
+                    .append(e.getMessage());
+        }
+        System.out.println(seen);
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of ResetCases (Java 25.0.5.1, macOS)}
+\label{lst:ch3-reset-output}
+\begin{minted}[linenos=false]{text}
+1. close              -> read -1
+2. linger 0 + close   -> read 100 SocketException: Connection reset
+3. close, unread data -> read SocketException: Connection reset
+4. write 1 to a closed peer: ok
+4. write 2 to a closed peer: SocketException: Broken pipe
+\end{minted}
+\end{listing}
+
+The output in Listing~\ref{lst:ch3-reset-output} shows the four cases:
+\begin{enumerate}
+    \item A plain \texttt{close} sends a \texttt{FIN}; the peer's \texttt{read} returns $-1$.
+    \item With \texttt{setSoLinger(true, 0)}, \texttt{close} sends a reset. On the loopback interface the 100 bytes had already arrived, so the client reads them first and then gets \texttt{Connection reset}; on a real network, data still in the sender's buffer is discarded. The output shows that the order in which data and reset are reported depends on timing and on the system, so a program must not rely on reading the data before a reset.
+    \item The server closes without reading the 8 bytes the client sent. Its kernel sends a reset, not a \texttt{FIN}, and the client's read fails at once.
+    \item The server has closed and the client writes. The first write succeeds: the bytes reach the kernel, which sends them, and the server's kernel answers with a reset. The second write fails with \texttt{Broken pipe}. A successful \texttt{write} therefore proves only that the local kernel accepted the bytes, never that the peer received them.
+\end{enumerate}
+
+
+\subsection{SO\_LINGER}
+
+\texttt{SO\_LINGER} decides what \texttt{close} does with data still in the send buffer. It is disabled by default ($-1$): \texttt{close} returns at once and the kernel sends the remaining data and the \texttt{FIN} in the background. With a positive value, \texttt{close} blocks up to that many seconds until the data has been sent. With zero, \texttt{close} discards the data and sends a reset. The zero setting is sometimes recommended to avoid \texttt{TIME\_WAIT}; it trades a small cost for the loss of data and of the protection that \texttt{TIME\_WAIT} gives, and belongs only in programs that abort connections on purpose, such as a test that simulates a crash.
+
+\section{The Java Socket Lifecycle}
+\label{sec:ch3-lifecycle}
+
+\subsection{Socket and ServerSocket}
+
+Since Java~13, \texttt{java.net.Socket} and \texttt{ServerSocket} are implemented on top of the same code as the \gls{nio} channels (\gls{jep}~353), so their behaviour matches \texttt{SocketChannel} closely. A \texttt{Socket} is created unconnected, connected once, and closed once; it cannot be reused after \texttt{close}. Listing~\ref{lst:ch3-lifecycle} prints the state methods of a socket at each step, and shows two behaviours that surprise most programmers.
+
+\Needspace{6\baselineskip}
+\captionof{listing}{The states of a Socket from creation to close}
+\label{lst:ch3-lifecycle}
+\begin{minted}{java}
+package com.net.ch3;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+
+/** The states of a java.net.Socket, from creation to close, and two surprises. */
+public class SocketLifecycle {
+
+    public static void main(String[] args) throws IOException {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket listener = new ServerSocket()) {
+            System.out.printf("%-20s %-6s %-10s %-7s %-8s %-9s %s%n", "", "bound",
+                    "connected", "closed", "in shut", "out shut", "local port");
+            show("server created", listener);
+            listener.bind(new InetSocketAddress(loopback, 0), 50);
+            show("server bound", listener);
+            InetSocketAddress at = new InetSocketAddress(loopback,
+                    listener.getLocalPort());
+
+            Socket s = new Socket();
+            show("created", s);
+            s.connect(at, 2_000);
+            Socket peer = listener.accept();
+            show("connected", s);
+            s.shutdownOutput();
+            show("output shut down", s);
+            s.close();
+            show("closed", s);
+            try {
+                s.getInputStream();
+            } catch (IOException e) {
+                System.out.println("  getInputStream after close: " + e.getMessage());
+            }
+            peer.close();
+
+            // Closing one of the streams closes the whole socket
+            Socket t = new Socket();
+            t.connect(at, 2_000);
+            Socket peer2 = listener.accept();
+            t.getInputStream().close();
+            show("input stream closed", t);
+            peer2.close();
+        }
+    }
+
+    static void show(String step, Socket s) {
+        System.out.printf("%-20s %-6s %-10s %-7s %-8s %-9s %d%n", step, s.isBound(),
+                s.isConnected(), s.isClosed(), s.isInputShutdown(),
+                s.isOutputShutdown(), s.getLocalPort());
+    }
+
+    static void show(String step, ServerSocket s) {
+        System.out.printf("%-20s %-6s %-10s %-7s %-8s %-9s %d%n", step, s.isBound(),
+                "", s.isClosed(), "", "", s.getLocalPort());
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of SocketLifecycle (Java 25.0.5.1, macOS)}
+\label{lst:ch3-lifecycle-output}
+\begin{minted}[linenos=false]{text}
+                     bound  connected  closed  in shut  out shut  local port
+server created       false             false                      -1
+server bound         true              false                      62797
+created              false  false      false   false    false     -1
+connected            true   true       false   false    false     62798
+output shut down     true   true       false   false    true      62798
+closed               true   true       true    false    true      62798
+  getInputStream after close: Socket is closed
+input stream closed  true   true       true    false    false     62799
+\end{minted}
+\end{listing}
+
+Listing~\ref{lst:ch3-lifecycle-output} shows that the state methods record history, not the present:
+\begin{itemize}
+    \item \texttt{isConnected} stays \texttt{true} after \texttt{close}; the \gls{api} documentation says so explicitly. To know whether a socket can be used, test \texttt{isClosed}, and to know whether the peer is still there, read from it.
+    \item No method tells whether the peer has closed. Only a \texttt{read} that returns $-1$ or a failed \texttt{write} does.
+    \item Closing the stream from \texttt{getInputStream} or \texttt{getOutputStream} closes the whole socket. A program that wraps the input stream in a reader and closes the reader closes the connection too; use \texttt{shutdownInput} or \texttt{shutdownOutput} to close one direction.
+    \item After \texttt{close}, every operation throws \texttt{SocketException: Socket is closed}.
+\end{itemize}
+
+\subsection{The Accept Queue}
+
+A listening socket does not wait for \texttt{accept} to complete handshakes. The kernel answers each \texttt{SYN}, completes the handshake on its own, and puts the established connection in a queue from which \texttt{accept} takes it, as Figure~\ref{fig:ch3-queues} shows. The \emph{backlog} argument of the \texttt{ServerSocket} constructor or of \texttt{bind} limits the length of that queue. Connections still in \texttt{SYN-RECEIVED} are kept separately, in what Linux calls the SYN queue (\texttt{tcp\_max\_syn\_backlog}).
+
+\begin{figure}[H]
+\caption{The two queues of a listening socket}
+\label{fig:ch3-queues}
+\centering
+\begin{tikzpicture}[node distance=0.6cm]
+  \node[dgray] (cl) {clients};
+  \node[dkey,right=1.1cm of cl,minimum width=3.0cm] (synq) {SYN queue\\\scriptsize\texttt{SYN-RECEIVED}};
+  \node[ddata,right=1.1cm of synq,minimum width=3.0cm] (accq) {accept queue\\\scriptsize\texttt{ESTABLISHED}, $\le$ backlog};
+  \node[dfn,right=1.1cm of accq] (app) {\texttt{accept()}};
+  \draw[->] (cl) -- node[above,font=\scriptsize] {SYN} (synq);
+  \draw[->] (synq) -- node[above,font=\scriptsize] {ACK} (accq);
+  \draw[->] (accq) -- (app);
+  \draw[->] (synq.south) to[bend left=25] node[below,font=\scriptsize] {SYN,ACK} (cl.south);
+\end{tikzpicture}
+\end{figure}
+
+The consequence is that \texttt{connect} succeeds as soon as the kernel has queued the connection, even if the application never calls \texttt{accept}. Listing~\ref{lst:ch3-backlog} opens connections to a server that never accepts, until one fails, for three values of the backlog.
+
+\Needspace{8\baselineskip}
+\captionof{listing}{Filling the accept queue of a server that never accepts}
+\label{lst:ch3-backlog}
+\begin{minted}{java}
+package com.net.ch3;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.ArrayList;
+import java.util.List;
+
+/** Fills the accept queue of a server that never calls accept. */
+public class BacklogFill {
+
+    public static void main(String[] args) throws IOException {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        for (int backlog : new int[] {1, 4, 16}) {
+            try (ServerSocket listener = new ServerSocket(0, backlog, loopback)) {
+                InetSocketAddress at = new InetSocketAddress(loopback,
+                        listener.getLocalPort());
+                List<Socket> clients = new ArrayList<>();
+                String outcome = "";
+                while (clients.size() < 100) {
+                    Socket s = new Socket();
+                    long start = System.nanoTime();
+                    try {
+                        s.connect(at, 500);
+                        clients.add(s);
+                    } catch (IOException e) {
+                        outcome = String.format("%s after %d ms",
+                                e.getClass().getSimpleName(),
+                                (System.nanoTime() - start) / 1_000_000);
+                        s.close();
+                        break;
+                    }
+                }
+                System.out.printf("backlog %2d: %2d connections completed, then %s%n",
+                        backlog, clients.size(), outcome);
+
+                listener.accept().close();                  // make room for one
+                try (Socket s = new Socket()) {
+                    s.connect(at, 500);
+                    System.out.println("            after one accept: connect ok");
+                } catch (IOException e) {
+                    System.out.println("            after one accept: " + e);
+                }
+                for (Socket s : clients) {
+                    s.close();
+                }
+            }
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of BacklogFill (Java 25.0.5.1, macOS 26.6.2)}
+\label{lst:ch3-backlog-output}
+\begin{minted}[linenos=false]{text}
+backlog  1:  1 connections completed, then SocketTimeoutException after 503 ms
+            after one accept: connect ok
+backlog  4:  4 connections completed, then SocketTimeoutException after 502 ms
+            after one accept: connect ok
+backlog 16: 16 connections completed, then SocketTimeoutException after 500 ms
+            after one accept: connect ok
+\end{minted}
+\end{listing}
+
+On macOS, exactly \emph{backlog} connections complete (Listing~\ref{lst:ch3-backlog-output}). The next \texttt{connect} does not fail with a reset: the kernel drops the \texttt{SYN}, the client retransmits it, and only the 500-millisecond timeout ends the attempt. As soon as the server accepts one connection, there is room again. The \texttt{ServerSocket} documentation says that a connection is ``refused'' when the queue is full, but the systems of this volume drop the \texttt{SYN} instead, so that the client tries again; Linux sends a reset only if \texttt{tcp\_abort\_on\_overflow} is set. The kernel also caps the backlog: \texttt{kern.ipc.somaxconn} is 128 on this Mac, and \texttt{net.core.somaxconn} defaults to 4096 on Linux since kernel~5.4.
+
+Two lessons follow. First, a slow server makes its clients wait on connect timeouts, not on errors, so clients need a connect timeout and servers need to call \texttt{accept} promptly, the subject of Chapter~\ref{sec:ch6-cs}. Second, a connection that succeeded is not yet served: a client that sends a request into a full accept queue waits for its read timeout.
+
+\section{Timeouts}
+\label{sec:ch3-timeouts}
+
+\subsection{Three Different Clocks}
+
+A blocking socket call can wait for three different things, and each has its own timeout. Table~\ref{tab:ch3-timers} gathers the timers of the kernel that lie behind them, with the values of the specification, of Linux and of this Mac. The Linux values come from the kernel source and the \texttt{ip-sysctl} documentation; the macOS values from \texttt{sysctl} and from the measurements of this chapter.
+
+\begin{table}[H]
+\caption{TCP timers: specification, Linux and macOS}
+\label{tab:ch3-timers}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.1cm}>{\raggedright\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{3.3cm}}
+\hline
+\textbf{Timer} & \textbf{RFC 9293} & \textbf{Linux} & \textbf{macOS 26.6.2} \\ \hline\hline
+\texttt{TIME\_WAIT} & $2 \times$ MSL, MSL = 2~min & 60~s, fixed & 30~s (MSL 15~s), measured 30.2 to 33.8~s \\ \hline
+Connect without timeout & at least 3~min (MUST-23) & 6 \texttt{SYN} retransmissions, about 2~min & 75~s (\texttt{keepinit}), measured 75.0~s \\ \hline
+Data not acknowledged & at least 100~s (SHLD-11) & \texttt{tcp\_retries2} = 15, about 15~min & system default \\ \hline
+Keep-alive idle time & at least 2~h (MUST-28) & 7200~s & 7200~s \\ \hline
+Keep-alive interval & not specified & 75~s & 75~s \\ \hline
+Keep-alive probes & not specified & 9 & 8 \\ \hline
+Delayed \texttt{ACK} & less than 0.5~s (MUST-40) & 40 to 200~ms & on, mode 3 (\texttt{delayed\_ack}) \\ \hline
+Listen backlog cap & not specified & 4096 (\texttt{somaxconn}) & 128 (\texttt{somaxconn}) \\ \hline
+\end{tabular}
+\end{table}
+
+The three timeouts are:
+\begin{itemize}
+    \item \textbf{Connect.} \texttt{connect(address, millis)} limits the handshake. Without a timeout, the operating system decides: \gls{rfc}~9293 requires that a \texttt{SYN} be retransmitted for at least three minutes (MUST-23), but systems give up sooner. On this Mac, a \texttt{connect} without timeout to the documentation address \texttt{192.0.2.1} failed after 75.0 seconds with \texttt{ConnectException: Operation timed out}, the value of \texttt{net.inet.tcp.keepinit}. Linux retransmits the \texttt{SYN} six times and gives up after about two minutes.
+    \item \textbf{Read.} \texttt{setSoTimeout(millis)} limits each \texttt{read}. When it expires, \texttt{read} throws a \texttt{SocketTimeoutException}, but, as the documentation says, ``the Socket is still valid'', and the program may read again. The timeout applies to one call, not to a message.
+    \item \textbf{Write.} \texttt{java.net.Socket} has no write timeout. A \texttt{write} blocks while the send buffer is full, which happens when the peer stops reading, and only the kernel's retransmission limit ends it: \gls{rfc}~9293 asks for at least 100 seconds (R2, SHLD-11), and Linux waits about 15 minutes by default (\texttt{tcp\_retries2}). Chapter~\ref{sec:ch4-buffers} shows the blocked writer, and Chapter~\ref{sec:ch5-nio} the non-blocking channels that avoid it.
+\end{itemize}
+
+\subsection{A Deadline for the Whole Message}
+
+A read timeout protects against a peer that stops sending, but not against one that sends slowly. A server that sends one byte every 400 milliseconds never lets a one-second read timeout expire, and a client that expects a 10-byte message waits four seconds; with a 10-megabyte message it would wait for months. This is the client side of the \emph{slowloris} attack, which Chapter~\ref{sec:ch10-sec} examines from the server side. The defence is a deadline: compute when the whole operation must end, and before each \texttt{read}, set the timeout to the time that is left. Listing~\ref{lst:ch3-deadline} compares the two.
+
+\Needspace{8\baselineskip}
+\captionof{listing}{A read timeout and a deadline against a server that sends one byte at a time}
+\label{lst:ch3-deadline}
+\begin{minted}{java}
+package com.net.ch3;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+
+/** A per-read timeout does not stop a slow sender; a message deadline does. */
+public class Deadline {
+
+    static final int MESSAGE = 10;                 // bytes the client expects
+
+    public static void main(String[] args) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket listener = new ServerSocket(0, 50, loopback)) {
+            Thread.ofVirtual().start(() -> drip(listener));
+            InetSocketAddress at = new InetSocketAddress(loopback,
+                    listener.getLocalPort());
+
+            try (Socket s = new Socket()) {
+                s.connect(at, 2_000);
+                s.setSoTimeout(1_000);                     // one second per read
+                long start = System.nanoTime();
+                byte[] m = s.getInputStream().readNBytes(MESSAGE);
+                System.out.printf("read timeout 1 s:  got %d bytes after %.1f s%n",
+                        m.length, (System.nanoTime() - start) / 1e9);
+            }
+
+            try (Socket s = new Socket()) {
+                s.connect(at, 2_000);
+                long start = System.nanoTime();
+                try {
+                    readWithDeadline(s, MESSAGE, 2_000);
+                } catch (SocketTimeoutException e) {
+                    System.out.printf("deadline 2 s:      %s: %s after %.1f s%n",
+                            e.getClass().getSimpleName(), e.getMessage(),
+                            (System.nanoTime() - start) / 1e9);
+                }
+            }
+        }
+    }
+
+    /** Reads n bytes, failing when the whole message takes more than the budget. */
+    static byte[] readWithDeadline(Socket s, int n, long budgetMillis)
+            throws IOException {
+        long deadline = System.nanoTime() + budgetMillis * 1_000_000;
+        InputStream in = s.getInputStream();
+        byte[] buffer = new byte[n];
+        int done = 0;
+        while (done < n) {
+            long left = (deadline - System.nanoTime()) / 1_000_000;
+            if (left <= 0) {
+                throw new SocketTimeoutException("deadline passed, " + done + " of "
+                        + n + " bytes");
+            }
+            s.setSoTimeout((int) left);                    // what is left, not more
+            int r = in.read(buffer, done, n - done);
+            if (r < 0) {
+                throw new IOException("end of stream after " + done + " bytes");
+            }
+            done += r;
+        }
+        return buffer;
+    }
+
+    /** A server that sends one byte every 400 ms: each read waits less than 1 s. */
+    static void drip(ServerSocket listener) {
+        while (true) {
+            try (Socket c = listener.accept()) {
+                OutputStream out = c.getOutputStream();
+                for (int i = 0; i < MESSAGE; i++) {
+                    Thread.sleep(400);
+                    out.write('x');
+                }
+            } catch (IOException | InterruptedException e) {
+                if (listener.isClosed()) {
+                    return;
+                }
+            }
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of Deadline (Java 25.0.5.1, macOS)}
+\label{lst:ch3-deadline-output}
+\begin{minted}[linenos=false]{text}
+read timeout 1 s:  got 10 bytes after 4.1 s
+deadline 2 s:      SocketTimeoutException: Read timed out after 2.0 s
+\end{minted}
+\end{listing}
+
+With the read timeout alone, every read returns within 400 milliseconds, and the client waits 4.1 seconds for its 10 bytes. With the deadline, the last read is given only what remains of the two seconds, and the client gives up at 2.0 seconds (Listing~\ref{lst:ch3-deadline-output}). The deadline belongs to the operation, so it works the same with framing, \gls{tls} and every protocol of this volume; \texttt{HttpClient} has a request timeout for the same reason (Chapter~\ref{sec:ch15-http}).
+
+
+\section{Socket Options}
+\label{sec:ch3-options}
+
+\subsection{What Can Be Set}
+
+\gls{tcp} behaviour that a program may change is exposed as socket options, set with \texttt{setOption} and read with \texttt{getOption}. The portable options are constants of \texttt{java.net.StandardSocketOptions}; \texttt{jdk.net.ExtendedSocketOptions} adds options that only some systems support, such as the keep-alive timers. \texttt{supportedOptions} returns the options of the current system, and Listing~\ref{lst:ch3-defaults} prints them with their default values.
+
+\Needspace{8\baselineskip}
+\captionof{listing}{The options of a connected Socket and of a ServerSocket, with their defaults}
+\label{lst:ch3-defaults}
+\begin{minted}{java}
+package com.net.ch3;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketOption;
+import java.net.StandardSocketOptions;
+import java.util.Comparator;
+
+/** Prints every option a connected socket supports, with its default value. */
+public class SocketDefaults {
+
+    public static void main(String[] args) throws IOException {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket listener = new ServerSocket(0, 50, loopback);
+                Socket s = new Socket()) {
+            int port = listener.getLocalPort();
+            s.connect(new InetSocketAddress(loopback, port), 2_000);
+            System.out.println("Socket options (" + System.getProperty("os.name")
+                    + "):");
+            s.supportedOptions().stream()
+                    .sorted(Comparator.comparing(SocketOption::name))
+                    .forEach(o -> System.out.printf("  %-24s %-16s %s%n", o.name(),
+                            value(s, o), o.getClass().getPackageName()));
+            System.out.println("ServerSocket options:");
+            listener.supportedOptions().stream()
+                    .sorted(Comparator.comparing(SocketOption::name))
+                    .forEach(o -> System.out.printf("  %-24s %s%n", o.name(),
+                            value(listener, o)));
+
+            // A buffer size is a request: the kernel decides what it grants
+            for (int asked : new int[] {1, 4096, 1 << 20, 64 << 20}) {
+                s.setOption(StandardSocketOptions.SO_RCVBUF, asked);
+                System.out.printf("SO_RCVBUF asked %-9d granted %d%n", asked,
+                        s.getOption(StandardSocketOptions.SO_RCVBUF));
+            }
+        }
+    }
+
+    static Object value(Socket s, SocketOption<?> o) {
+        try {
+            return s.getOption(o);
+        } catch (IOException | UnsupportedOperationException e) {
+            return "(" + e.getClass().getSimpleName() + ")";
+        }
+    }
+
+    static Object value(ServerSocket s, SocketOption<?> o) {
+        try {
+            return s.getOption(o);
+        } catch (IOException | UnsupportedOperationException e) {
+            return "(" + e.getClass().getSimpleName() + ")";
+        }
+    }
+}
+\end{minted}
+
+\Needspace{8\baselineskip}
+\captionof{listing}{Output of SocketDefaults (Java 25.0.5.1, macOS 26.6.2)}
+\label{lst:ch3-defaults-output}
+\begin{minted}[linenos=false]{text}
+Socket options (Mac OS X):
+  IP_TOS                   0                java.net
+  SO_KEEPALIVE             false            java.net
+  SO_LINGER                -1               java.net
+  SO_RCVBUF                408300           java.net
+  SO_REUSEADDR             false            java.net
+  SO_REUSEPORT             false            java.net
+  SO_SNDBUF                146988           java.net
+  TCP_KEEPCOUNT            8                jdk.net
+  TCP_KEEPIDLE             7200             jdk.net
+  TCP_KEEPINTERVAL         75               jdk.net
+  TCP_NODELAY              false            java.net
+ServerSocket options:
+  IP_TOS                   0
+  SO_RCVBUF                131072
+  SO_REUSEADDR             true
+  SO_REUSEPORT             false
+  TCP_KEEPCOUNT            8
+  TCP_KEEPIDLE             7200
+  TCP_KEEPINTERVAL         75
+SO_RCVBUF asked 1         granted 1024
+SO_RCVBUF asked 4096      granted 4096
+SO_RCVBUF asked 1048576   granted 1048576
+SO_RCVBUF asked 67108864  granted 6710884
+\end{minted}
+
+Table~\ref{tab:ch3-sockopts} explains the options that Listing~\ref{lst:ch3-defaults-output} lists, and when to change them. Options that change the handshake, such as the receive buffer, must be set before \texttt{connect} or \texttt{bind}; options that change sending, such as \texttt{TCP\_NODELAY}, can be set at any time.
+
+The last four lines of Listing~\ref{lst:ch3-defaults-output} show that a buffer size is a request. A request for one byte gives 1024, the smallest buffer the kernel allows; 4~KiB and 1~MiB are granted as asked; 64~MiB is cut to the system maximum, derived from \texttt{kern.ipc.maxsockbuf} (8~MiB on this Mac). Linux doubles the value it is given, to leave room for its own bookkeeping, and caps it at \texttt{net.core.rmem\_max}. A program that sets a buffer size should read it back. The kernel also grows the buffers of a connection automatically while it runs. On Linux, the \texttt{ip-sysctl} documentation says that setting \texttt{SO\_RCVBUF} or \texttt{SO\_SNDBUF} disables this autotuning for the socket, so a fixed size is often slower than none.
+
+The methods \texttt{setOption} and \texttt{getOption} came to \texttt{Socket} and \texttt{ServerSocket} in Java~9; the channels of Chapter~\ref{sec:ch5-nio} have had them since Java~7. Older code uses the setters that came before them, such as \texttt{setTcpNoDelay}, \texttt{setSoLinger} and \texttt{setReceiveBufferSize}, which change the same options. \texttt{setOption} throws \texttt{UnsupportedOperationException} for an option the socket does not support, \texttt{IllegalArgumentException} for a value the option does not accept, and \texttt{IOException} once the socket is closed. A program that uses an extended option should check \texttt{supportedOptions} first, as Listing~\ref{lst:ch3-defaults} does, or catch the exception.
+
+\begin{table}[H]
+\caption{TCP socket options in Java}
+\label{tab:ch3-sockopts}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.3cm}>{\raggedright\arraybackslash}p{5.2cm}>{\raggedright\arraybackslash}p{4.9cm}}
+\hline
+\textbf{Option} & \textbf{Effect} & \textbf{When to change it} \\ \hline\hline
+\texttt{TCP\_NODELAY} & Disables Nagle's algorithm & Request/response protocols that write a message in several pieces \\ \hline
+\texttt{SO\_RCVBUF}, \texttt{SO\_SNDBUF} & Kernel buffer sizes; the receive buffer decides the window scale & Long fat paths; set before \texttt{connect} or \texttt{bind} (Chapter~\ref{sec:ch4-buffers}) \\ \hline
+\texttt{SO\_KEEPALIVE} & Probes idle connections & Long-lived idle connections (Section~\ref{sec:ch3-keepalive}) \\ \hline
+\texttt{TCP\_KEEPIDLE}, \texttt{TCP\_KEEPINTERVAL}, \texttt{TCP\_KEEPCOUNT} & Keep-alive timers, in seconds and probes (\texttt{jdk.net}, since Java~11) & With \texttt{SO\_KEEPALIVE}, to detect a dead peer in minutes \\ \hline
+\texttt{SO\_LINGER} & What \texttt{close} does with unsent data & Rarely; zero aborts with a reset \\ \hline
+\texttt{SO\_REUSEADDR} & Bind to a port held by \texttt{TIME\_WAIT} & Servers that restart; Java enables it for \texttt{ServerSocket} on this system \\ \hline
+\texttt{SO\_REUSEPORT} & Several listening sockets on one port (since Java~9) & Spreading \texttt{accept} over processes; system dependent \\ \hline
+\texttt{IP\_TOS} & The DS field of the \gls{ip} header (\gls{rfc}~2474) & Traffic classes on managed networks; often ignored on the Internet \\ \hline
+\end{tabular}
+\end{table}
+
+\subsection{Nagle's Algorithm and Delayed Acknowledgments}
+
+A program that writes one byte at a time would send one segment, with 40 bytes of headers, for every byte. Nagle's algorithm, from \gls{rfc}~896 (1984), avoids this: while some data has been sent and not yet acknowledged, the sender keeps new small writes in its buffer until the acknowledgment arrives or a full segment can be sent (Section~3.7.4). The receiver, for its part, delays acknowledgments, in the hope of sending them together with data (Section~3.8.6.3).
+
+Each mechanism is sensible, and together they can stall a request/response protocol. A client writes a request in two pieces, a header and a body. The header goes out at once; the body waits for the acknowledgment of the header; the server waits for the body before it answers, and so it has no data to carry the acknowledgment and delays it until its timer fires, up to 200 milliseconds on Linux. \gls{rfc}~9293 recommends the algorithm (SHLD-7) and requires a way to disable it for each connection (MUST-17): \texttt{TCP\_NODELAY}. Listing~\ref{lst:ch3-nagle} measures 200 round trips of a 110-byte request and a one-byte answer, written either as two pieces or as one.
+
+\Needspace{8\baselineskip}
+\captionof{listing}{Round trips with and without Nagle's algorithm}
+\label{lst:ch3-nagle}
+\begin{minted}{java}
+package com.net.ch3;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.Arrays;
+
+/** Measures write-write-read round trips with and without the Nagle algorithm. */
+public class NagleDelay {
+
+    static final int ROUNDS = 200;
+
+    public static void main(String[] args) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket listener = new ServerSocket(0, 50, loopback)) {
+            Thread.ofVirtual().start(() -> answer(listener));
+            InetSocketAddress at = new InetSocketAddress(loopback,
+                    listener.getLocalPort());
+            for (boolean noDelay : new boolean[] {false, true}) {
+                for (boolean split : new boolean[] {true, false}) {
+                    measure(at, noDelay, split);
+                }
+            }
+        }
+    }
+
+    /** Sends a 10-byte header and a 100-byte body, then waits for a 1-byte reply. */
+    static void measure(InetSocketAddress at, boolean noDelay, boolean split)
+            throws IOException {
+        try (Socket s = new Socket()) {
+            s.connect(at, 2_000);
+            s.setSoTimeout(5_000);
+            s.setTcpNoDelay(noDelay);
+            OutputStream out = s.getOutputStream();
+            InputStream in = s.getInputStream();
+            byte[] header = new byte[10], body = new byte[100];
+            byte[] whole = new byte[110];
+            long[] micros = new long[ROUNDS];
+            for (int i = 0; i < ROUNDS; i++) {
+                long start = System.nanoTime();
+                if (split) {
+                    out.write(header);                     // two small writes
+                    out.write(body);
+                } else {
+                    out.write(whole);                      // one write
+                }
+                if (in.read() < 0) {
+                    throw new IOException("server closed");
+                }
+                micros[i] = (System.nanoTime() - start) / 1_000;
+            }
+            Arrays.sort(micros);
+            System.out.printf("TCP_NODELAY=%-5b %-11s median %6.3f ms  p90 %6.3f ms"
+                    + "%n", noDelay, split ? "two writes" : "one write",
+                    micros[ROUNDS / 2] / 1000.0, micros[ROUNDS * 9 / 10] / 1000.0);
+        }
+    }
+
+    /** Reads 110 bytes, then answers with one byte, for every connection. */
+    static void answer(ServerSocket listener) {
+        while (!listener.isClosed()) {
+            try (Socket c = listener.accept()) {
+                InputStream in = c.getInputStream();
+                OutputStream out = c.getOutputStream();
+                while (in.readNBytes(110).length == 110) {
+                    out.write(1);
+                }
+            } catch (IOException e) {
+                // the listener was closed
+            }
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of NagleDelay (Java 25.0.5.1, macOS 26.6.2, loopback)}
+\label{lst:ch3-nagle-output}
+\begin{minted}[linenos=false]{text}
+TCP_NODELAY=false two writes  median  0.191 ms  p90  0.284 ms
+TCP_NODELAY=false one write   median  0.069 ms  p90  0.129 ms
+TCP_NODELAY=true  two writes  median  0.049 ms  p90  0.079 ms
+TCP_NODELAY=true  one write   median  0.049 ms  p90  0.071 ms
+\end{minted}
+\end{listing}
+
+On this Mac the stall does not appear (Listing~\ref{lst:ch3-nagle-output}): the receiver acknowledged the first piece at once, so Nagle's algorithm cost one extra round trip on loopback, about 0.1 milliseconds, and the median of the two-write case is about three times that of the others. On a path with a 50-millisecond round trip, the same extra round trip costs 50 milliseconds per request, and where the receiver does delay its acknowledgment, the request waits for the timer instead. Two rules follow from the four lines of the output. Writing a message in one call is as fast as disabling Nagle's algorithm, and it also sends fewer segments, so the best fix is to assemble a message in a buffer and write it once (Chapter~\ref{sec:ch4-buffers}). For interactive protocols, set \texttt{TCP\_NODELAY} as well, so that a message that must be written in pieces is not held back.
+
+\subsection{Reusing Addresses and Ports}
+
+A server that closed its connections first keeps their \texttt{TIME\_WAIT} entries after it stops. When it is started again on the same port, the operating system may refuse the \texttt{bind}, because the port is still in use by those entries. \texttt{SO\_REUSEADDR} allows the \texttt{bind} anyway; it does not allow two programs to listen on the same port. Listing~\ref{lst:ch3-reuse} creates such an entry and binds the port again with and without the option, then binds two listening sockets to one port with \texttt{SO\_REUSEPORT}.
+
+\Needspace{8\baselineskip}
+\captionof{listing}{Binding a port that is held by TIME\_WAIT, and two listeners on one port}
+\label{lst:ch3-reuse}
+\begin{minted}{java}
+package com.net.ch3;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.StandardSocketOptions;
+
+/** Restarting a server while its old connection is in TIME_WAIT. */
+public class ReuseAddress {
+
+    public static void main(String[] args) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        InetSocketAddress at;
+        try (ServerSocket first = new ServerSocket(0, 50, loopback)) {
+            at = new InetSocketAddress(loopback, first.getLocalPort());
+            Socket client = new Socket();
+            client.connect(at, 2_000);
+            Socket server = first.accept();
+            server.close();                       // the server closes first ...
+            Thread.sleep(100);
+            client.close();                       // ... so it holds the TIME_WAIT
+        }
+        Thread.sleep(100);
+        Process netstat = new ProcessBuilder("netstat", "-an", "-p", "tcp").start();
+        String suffix = "." + at.getPort() + " ";
+        netstat.inputReader().lines().filter(l -> l.contains(suffix))
+                .forEach(l -> System.out.println(l.replaceAll("\\s+", " ").trim()));
+
+        for (boolean reuse : new boolean[] {false, true}) {
+            try (ServerSocket again = new ServerSocket()) {
+                again.setReuseAddress(reuse);     // must be set before bind
+                again.bind(at, 50);
+                System.out.println("SO_REUSEADDR=" + reuse + ": bound to port "
+                        + at.getPort());
+            } catch (IOException e) {
+                System.out.println("SO_REUSEADDR=" + reuse + ": " + e);
+            }
+        }
+
+        // SO_REUSEPORT: two listening sockets on the same address and port
+        try (ServerSocket a = new ServerSocket();
+                ServerSocket b = new ServerSocket()) {
+            a.setOption(StandardSocketOptions.SO_REUSEPORT, true);
+            b.setOption(StandardSocketOptions.SO_REUSEPORT, true);
+            a.bind(new InetSocketAddress(loopback, 0), 50);
+            b.bind(new InetSocketAddress(loopback, a.getLocalPort()), 50);
+            System.out.println("SO_REUSEPORT=true: two listeners, ports "
+                    + a.getLocalPort() + " and " + b.getLocalPort());
+        }
+    }
+}
+\end{minted}
+
+\Needspace{6\baselineskip}
+\captionof{listing}{Output of ReuseAddress (Java 25.0.5.1, macOS 26.6.2)}
+\label{lst:ch3-reuse-output}
+\begin{minted}[linenos=false]{text}
+tcp4 0 0 127.0.0.1.62898 127.0.0.1.62899 TIME_WAIT
+SO_REUSEADDR=false: java.net.BindException: Address already in use
+SO_REUSEADDR=true: bound to port 62898
+SO_REUSEPORT=true: two listeners, ports 62903 and 62903
+\end{minted}
+
+Without the option, the \texttt{bind} fails with \texttt{Address already in use} while the old connection is in \texttt{TIME\_WAIT}; with it, the \texttt{bind} succeeds (Listing~\ref{lst:ch3-reuse-output}). The \texttt{ServerSocket} documentation leaves the default undefined, and on this system it is \texttt{true} (Listing~\ref{lst:ch3-defaults-output}), so the problem appears only when a program turns the option off. \texttt{SO\_REUSEPORT} goes further and lets several sockets listen on the same address and port. On Linux, the kernel then spreads incoming connections over the listeners, which some servers use to run one accept loop per process; on macOS, the semantics differ, and the option is best left to programs written for one system.
+
+\section{Keep-Alive and Heartbeats}
+\label{sec:ch3-keepalive}
+
+\subsection{TCP Keep-Alive}
+
+An idle \gls{tcp} connection sends nothing. If the peer's machine crashes, or a \gls{nat} device on the path forgets the connection, the local side notices only when it next sends data, which may be never. Keep-alive probes solve this for idle connections: after a period without traffic, the kernel sends a segment with a sequence number the peer has already acknowledged, and the peer must answer with an \texttt{ACK}. If several probes go unanswered, the kernel ends the connection, and the next \texttt{read} fails.
+
+\gls{rfc}~9293 is cautious about keep-alive (Section~3.8.4). It is optional (MAY-5), it must be off by default (MUST-25), and the idle period must default to no less than two hours (MUST-28). Those two hours are far longer than the idle timeouts of \gls{nat} devices and firewalls, which Section~\ref{sec:ch2-nat} put at minutes, and longer than most programs can wait to learn that a peer has gone. The timers can be set for one socket with the options of \texttt{jdk.net.ExtendedSocketOptions}: the idle time before the first probe, the interval between probes, and the number of unanswered probes. A dead peer is then detected after $\mathit{idle} + \mathit{interval} \times \mathit{count}$ seconds.
+
+\subsection{What Keep-Alive Cannot See}
+
+Keep-alive is answered by the peer's kernel, not by the peer's program. A process that is stuck in an endless loop, waiting for a lock or paused by a debugger still has a kernel that answers every probe, so the connection looks healthy for ever. Only the application can test the application, with a \emph{heartbeat}: a small message that the peer's program must answer within a time limit. Listing~\ref{lst:ch3-keepalive} sets the keep-alive timers and reads them back, then sends a heartbeat every 500 milliseconds to a server that answers three of them and then hangs, with its socket still open.
+
+\Needspace{8\baselineskip}
+\captionof{listing}{Keep-alive settings, and a heartbeat that detects a hung peer}
+\label{lst:ch3-keepalive}
+\begin{minted}{java}
+package com.net.ch3;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.PrintWriter;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.net.StandardSocketOptions;
+import java.nio.charset.StandardCharsets;
+import jdk.net.ExtendedSocketOptions;
+
+/** TCP keep-alive settings, and a heartbeat that finds a peer that hangs. */
+public class KeepAliveHeartbeat {
+
+    public static void main(String[] args) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket listener = new ServerSocket(0, 50, loopback);
+                Socket s = new Socket()) {
+            Thread.ofVirtual().start(() -> hangAfterThree(listener));
+            int port = listener.getLocalPort();
+            s.connect(new InetSocketAddress(loopback, port), 2_000);
+
+            // Keep-alive: probe after 60 s of silence, every 5 s, give up after 4
+            s.setOption(StandardSocketOptions.SO_KEEPALIVE, true);
+            s.setOption(ExtendedSocketOptions.TCP_KEEPIDLE, 60);
+            s.setOption(ExtendedSocketOptions.TCP_KEEPINTERVAL, 5);
+            s.setOption(ExtendedSocketOptions.TCP_KEEPCOUNT, 4);
+            int idle = s.getOption(ExtendedSocketOptions.TCP_KEEPIDLE);
+            int interval = s.getOption(ExtendedSocketOptions.TCP_KEEPINTERVAL);
+            int count = s.getOption(ExtendedSocketOptions.TCP_KEEPCOUNT);
+            System.out.printf("keep-alive on: idle %d s, interval %d s, count %d;"
+                    + " a dead peer is found after %d s%n", idle, interval, count,
+                    idle + interval * count);
+
+            // Heartbeat: one PING every 500 ms, a PONG must come within 1 s
+            s.setSoTimeout(1_000);
+            PrintWriter out = new PrintWriter(s.getOutputStream(), true,
+                    StandardCharsets.US_ASCII);
+            BufferedReader in = new BufferedReader(new InputStreamReader(
+                    s.getInputStream(), StandardCharsets.US_ASCII));
+            long start = System.nanoTime();
+            for (int i = 1; ; i++) {
+                out.println("PING " + i);
+                try {
+                    String answer = in.readLine();
+                    System.out.printf("%5.1f s  sent PING %d, got %s%n",
+                            (System.nanoTime() - start) / 1e9, i, answer);
+                } catch (SocketTimeoutException e) {
+                    System.out.printf("%5.1f s  sent PING %d, no PONG within 1 s:"
+                            + " peer declared dead, connection closed%n",
+                            (System.nanoTime() - start) / 1e9, i);
+                    break;
+                }
+                Thread.sleep(500);
+            }
+        }
+    }
+
+    /** Answers three pings, then stops reading and writing without closing. */
+    static void hangAfterThree(ServerSocket listener) {
+        try (Socket c = listener.accept()) {
+            BufferedReader in = new BufferedReader(new InputStreamReader(
+                    c.getInputStream(), StandardCharsets.US_ASCII));
+            PrintWriter out = new PrintWriter(c.getOutputStream(), true,
+                    StandardCharsets.US_ASCII);
+            for (int i = 0; i < 3; i++) {
+                out.println(in.readLine().replace("PING", "PONG"));
+            }
+            Thread.sleep(60_000);           // hung: the kernel still answers for it
+        } catch (IOException | InterruptedException e) {
+            // the program ended
+        }
+    }
+}
+\end{minted}
+
+\Needspace{7\baselineskip}
+\captionof{listing}{Output of KeepAliveHeartbeat (Java 25.0.5.1, macOS)}
+\label{lst:ch3-keepalive-output}
+\begin{minted}[linenos=false]{text}
+keep-alive on: idle 60 s, interval 5 s, count 4; a dead peer is found after 80 s
+  0.0 s  sent PING 1, got PONG 1
+  0.5 s  sent PING 2, got PONG 2
+  1.0 s  sent PING 3, got PONG 3
+  2.5 s  sent PING 4, no PONG within 1 s: peer declared dead, connection closed
+\end{minted}
+
+The keep-alive settings were accepted as given, and would detect a vanished peer after 80 seconds (Listing~\ref{lst:ch3-keepalive-output}). They would never detect this server: its kernel acknowledges the probes and even the fourth \texttt{PING}. The heartbeat detects it at once, when the fourth answer does not come within one second. The two mechanisms complement each other:
+\begin{itemize}
+    \item \textbf{Keep-alive} costs no application code, keeps \gls{nat} mappings alive if the idle time is shorter than their timeout, and detects crashed hosts and broken paths. It cannot detect a hung program, and some systems ignore the per-socket timers.
+    \item \textbf{Heartbeats} need a message in the protocol, but test the whole path up to the peer's program and work through proxies, which answer keep-alive probes themselves. Several protocols of this volume have one: \gls{ssh} has keep-alive requests (Chapter~\ref{sec:ch22-sftp}) and \gls{smtp} has the \texttt{NOOP} command (Chapter~\ref{sec:ch18-smtp}).
+\end{itemize}
+
+The connection pools of Chapter~\ref{sec:ch6-cs} combine both: keep-alive or periodic validation to drop dead connections, and a maximum idle time shorter than any timeout on the path.
+
+\section{File Descriptors}
+\label{sec:ch3-fd}
+
+\subsection{One Socket, One Descriptor}
+
+On Unix systems, every open socket is a file descriptor, an entry in the table of open files of the process, like an open file or a pipe. The table has a limit for each process, which the shell shows with \texttt{ulimit -n} (the soft limit) and \texttt{ulimit -Hn} (the hard limit), and the system has limits of its own (\texttt{kern.maxfilesperproc} and \texttt{kern.maxfiles} on macOS, \texttt{fs.nr\_open} and \texttt{fs.file-max} on Linux). A server holds one descriptor for its listening socket and one for each accepted connection, and a program that forgets to close sockets loses one descriptor each time until \texttt{accept} and \texttt{connect} fail.
+
+Monitoring tools read the number of open descriptors of a \gls{jvm}, and its limit, from an interface in package \texttt{com.sun.management}: \texttt{UnixOperatingSystemMXBean}. \texttt{lsof -p} with the process identifier lists them one by one, with the address and state of each socket. Listing~\ref{lst:ch3-fd} leaks connections on purpose and prints the count as it grows.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Counting file descriptors, leaking sockets and running out of descriptors}
+\label{lst:ch3-fd}
+\begin{minted}{java}
+package com.net.ch3;
+
+import com.sun.management.UnixOperatingSystemMXBean;
+import java.io.IOException;
+import java.lang.management.ManagementFactory;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.ArrayList;
+import java.util.List;
+
+/** Every socket is a file descriptor: count them, leak them, run out of them. */
+public class FileDescriptors {
+
+    static final UnixOperatingSystemMXBean OS = (UnixOperatingSystemMXBean)
+            ManagementFactory.getOperatingSystemMXBean();
+
+    public static void main(String[] args) throws IOException {
+        System.out.println("limit " + OS.getMaxFileDescriptorCount()
+                + ", open at start " + OS.getOpenFileDescriptorCount());
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket listener = new ServerSocket(0, 200, loopback)) {
+            System.out.println("after the ServerSocket   " + count());
+            InetSocketAddress at = new InetSocketAddress(loopback,
+                    listener.getLocalPort());
+
+            List<Socket> leaked = new ArrayList<>();       // never closed
+            try {
+                while (true) {
+                    Socket client = new Socket();
+                    client.connect(at, 2_000);
+                    leaked.add(client);
+                    leaked.add(listener.accept());         // two descriptors each
+                    if (leaked.size() % 100 == 0) {
+                        System.out.printf("after %3d connections   %s%n",
+                                leaked.size() / 2, count());
+                    }
+                }
+            } catch (IOException e) {
+                System.out.printf("after %3d connections   %s%n", leaked.size() / 2,
+                        e);
+            }
+            for (Socket s : leaked) {
+                s.close();
+            }
+            System.out.println("after closing them all   " + count());
+        }
+    }
+
+    static String count() {
+        return OS.getOpenFileDescriptorCount() + " open";
+    }
+}
+\end{minted}
+
+\Needspace{10\baselineskip}
+\captionof{listing}{Output of FileDescriptors with a limit of 256 (Java 25.0.5.1, macOS 26.6.2)}
+\label{lst:ch3-fd-output}
+\begin{minted}[linenos=false]{text}
+$ ulimit -n 256
+$ java -XX:-MaxFDLimit com.net.ch3.FileDescriptors
+limit 256, open at start 4
+after the ServerSocket   6 open
+after  50 connections   106 open
+after 100 connections   206 open
+after 125 connections   java.net.SocketException: Too many open files
+after closing them all   6 open
+\end{minted}
+
+Each connection costs two descriptors here, because both ends are in the same process (Listing~\ref{lst:ch3-fd-output}). With a limit of 256, the program fails after 125 connections; the exception is a \texttt{SocketException} with the message \texttt{Too many open files}. Closing the sockets returns the descriptors. The run needs \texttt{-XX:-MaxFDLimit}, because by default the HotSpot \gls{jvm} raises its soft limit to the hard limit at startup. Without the flag, the same program started under \texttt{ulimit -n 256} reported a limit of 1\,048\,576 and ran on until it had used up the ephemeral ports, after 16\,322 connections. The \texttt{java} manual page says that on macOS the raised limit stops at 10\,240; this run did not show that cap. In a container or a \texttt{systemd} service, the limit is set by the service definition (\texttt{LimitNOFILE}) and may be much lower than on a developer's machine.
+
+Three habits keep descriptors under control:
+\begin{itemize}
+    \item \textbf{Close in \texttt{finally}.} Open every socket in a \texttt{try}-with-resources statement, or close it in a \texttt{finally} block. A \texttt{CLOSE\_WAIT} entry in \texttt{netstat} is a socket that the peer closed and the program did not.
+    \item \textbf{Limit connections.} A server must refuse connections before it reaches the limit, not at it, or it will fail to open the files it needs for its own work. Chapter~\ref{sec:ch6-cs} bounds them with pools and Chapter~\ref{sec:ch10-sec} with connection limits.
+    \item \textbf{Monitor the count.} Export \texttt{getOpenFileDescriptorCount} and alarm on its growth; a slow leak shows as a line that never comes down.
+\end{itemize}
+
+\section{Security: Attacks on TCP}
+\label{sec:ch3-security}
+
+\subsection{What TCP Protects}
+
+\gls{tcp} has no cryptography. Section~7 of \gls{rfc}~9293 states that it ``includes only rudimentary security features''. An attacker on the path, who sees the segments, can read every byte, change data and fix the checksum, insert segments with the right sequence numbers, or reset the connection at any moment; only cryptography above \gls{tcp} (\gls{tls}, Part~III) or below it (IPsec) prevents this. What \gls{tcp} can do is make life hard for an attacker who is \emph{not} on the path and cannot see the sequence numbers. Table~\ref{tab:ch3-attacks} lists the main attacks and the defences that kernels have adopted.
+
+\subsection{Blind Resets}
+
+An off-path attacker who knows the 4-tuple of a connection, which is easy for a long-lived connection to a known server port, can send forged resets with random sequence numbers. \gls{rfc}~793 accepted a reset whose sequence number fell anywhere in the receive window, so an attacker needed on average $2^{31}/\mathit{window}$ attempts rather than $2^{31}$: with a window of 65\,535 bytes, about 32\,768 packets (\gls{rfc}~5961, Section~1.3), a few seconds of traffic. \gls{rfc}~5961 changed the rule: a reset is accepted only if its sequence number is exactly the next expected one; a reset elsewhere in the window gets a \emph{challenge} \texttt{ACK}, which a genuine peer answers with a reset that matches exactly. The same treatment applies to an unexpected \texttt{SYN} and to data with an implausible acknowledgment number. The attacker is back to $2^{31}$ tries on average, though large windows still help it inject data.
+
+\begin{table}[H]
+\caption{Attacks on TCP and their defences}
+\label{tab:ch3-attacks}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}p{4.9cm}>{\raggedright\arraybackslash}p{5.3cm}}
+\hline
+\textbf{Attack} & \textbf{How it works} & \textbf{Defence} \\ \hline\hline
+Sequence number prediction & Guess the server's \gls{isn}, complete a handshake with a forged address & Keyed \glspl{isn}: \gls{rfc}~6528, now Section~3.4.1 of \gls{rfc}~9293 \\ \hline
+Blind reset or data injection & Send \texttt{RST}, \texttt{SYN} or data with a sequence number that falls in the window & Exact match for resets, challenge \texttt{ACK} (\gls{rfc}~5961) \\ \hline
+SYN flood & Many \texttt{SYN}s from forged addresses fill the SYN queue & SYN cookies, larger queues (\gls{rfc}~4987) \\ \hline
+Connection exhaustion & Real connections that never send, or send slowly & Timeouts, deadlines, limits (Sections~\ref{sec:ch3-timeouts}, \ref{sec:ch3-fd}; Chapter~\ref{sec:ch10-sec}) \\ \hline
+TIME-WAIT assassination & A reset ends \texttt{TIME\_WAIT} early & Ignore resets in \texttt{TIME\_WAIT} (\gls{rfc}~1337) \\ \hline
+Option abuse (SACK Panic) & A connected peer sends a tiny MSS and crafted SACK blocks that crash or slow the kernel & Patched kernels, a minimum MSS (Section~\ref{sec:ch3-sackpanic}) \\ \hline
+On-path tampering & Read, change, inject or reset at will & Cryptography: \gls{tls} (Part~III), TCP-AO for routers (\gls{rfc}~5925) \\ \hline
+\end{tabular}
+\end{table}
+
+\subsection{SYN Flooding and SYN Cookies}
+
+A server that receives a \texttt{SYN} keeps the half-open connection in \texttt{SYN-RECEIVED} until the third segment arrives or a timer expires. A SYN flood sends \texttt{SYN}s from forged source addresses, which never complete the handshake, until the SYN queue is full and real clients are dropped (\gls{rfc}~4987). The attacker needs no connection and receives no answer, so the attack is cheap.
+
+SYN cookies remove the state. Daniel J.~Bernstein proposed them in September 1996, after a SYN flood had shut down the mail service of a New York provider, and worked out the details with Eric Schenk; Appendix~A of \gls{rfc}~4987 describes them. When the queue is full, the server encodes what it needs to remember in its own \gls{isn}, sends the \texttt{SYN,ACK} and forgets the connection. A real client answers with an \texttt{ACK} whose acknowledgment number is that \gls{isn} plus one; the server checks it, recovers the state and creates the connection only then. Figure~\ref{fig:ch3-cookie} shows the layout that Linux uses (\texttt{net/ipv4/syncookies.c}): the top 8 bits are a counter that increases every minute, the bottom 24 bits a keyed hash of the 4-tuple and the counter plus the index of the \gls{mss} in a table of four values, and the whole is offset by a second keyed hash and the client's \gls{isn}.
+
+Listing~\ref{lst:ch3-cookies} computes both keyed values of this chapter with \gls{bc}: the \gls{isn} of \gls{rfc}~6528 and the SYN cookie of Figure~\ref{fig:ch3-cookie}. Like Linux, it uses SipHash-2-4, a fast pseudorandom function with a 128-bit key and a 64-bit output, designed for short inputs such as a 4-tuple. The \gls{jdk} has no SipHash: asking \texttt{Mac.getInstance} for \texttt{SipHash-2-4} throws \texttt{NoSuchAlgorithmException}. \gls{bc} provides it as the lightweight class \texttt{org.bouncycastle.crypto.macs.SipHash} in \texttt{bcprov-jdk18on}, and its provider registers the same function as \texttt{SipHash-2-4} for the \gls{jca}. The program first checks the class against the test vector of the reference implementation (a key of bytes \texttt{00} to \texttt{0f} and a message of bytes \texttt{00} to \texttt{0e}), then computes \glspl{isn} and cookies, and finally tries ten million random acknowledgment numbers, as a blind attacker would.
+
+\begin{figure}[H]
+\caption{The SYN cookie: the server's ISN as Linux builds it, with h1 and h2 two keyed hashes of the 4-tuple}
+\label{fig:ch3-cookie}
+\centering
+\begin{tikzpicture}[x=0.42cm,y=1cm]
+  \node[field,minimum width=3.36cm,fill=yellow!30] at (4,0) {minute counter mod 256};
+  \node[field,minimum width=10.08cm,fill=blue!15] at (20,0) {h2(4-tuple, counter) + MSS index, mod $2^{24}$};
+  \node[font=\tiny] at (0.5,0.5) {31};
+  \node[font=\tiny] at (7.5,0.5) {24};
+  \node[font=\tiny] at (8.5,0.5) {23};
+  \node[font=\tiny] at (31.5,0.5) {0};
+  \node[font=\small] at (16,-0.85) {cookie $=$ h1(4-tuple) $+$ client ISN $+$ (the 32 bits above), mod $2^{32}$};
+\end{tikzpicture}
+\end{figure}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{RFC 6528 initial sequence numbers and SYN cookies with SipHash-2-4 from Bouncy Castle}
+\label{lst:ch3-cookies}
+\begin{minted}{java}
+package com.net.ch3;
+
+import java.nio.ByteBuffer;
+import java.security.SecureRandom;
+import java.util.HexFormat;
+import org.bouncycastle.crypto.macs.SipHash;
+import org.bouncycastle.crypto.params.KeyParameter;
+
+/** RFC 6528 initial sequence numbers and SYN cookies, keyed with SipHash-2-4. */
+public class SynCookies {
+
+    static final int[] MSS_TABLE = {536, 1300, 1440, 1460};   // as in Linux
+    static final int MAX_AGE = 2;                              // minutes
+
+    final byte[] isnKey = new byte[16], key1 = new byte[16], key2 = new byte[16];
+
+    SynCookies(SecureRandom random) {
+        random.nextBytes(isnKey);
+        random.nextBytes(key1);
+        random.nextBytes(key2);
+    }
+
+    public static void main(String[] args) {
+        // SipHash-2-4 test vector: key 00..0f, message 00..0e (15 bytes)
+        byte[] k = new byte[16], m = new byte[15], out = new byte[8];
+        for (int i = 0; i < 16; i++) {
+            k[i] = (byte) i;
+        }
+        System.arraycopy(k, 0, m, 0, 15);
+        SipHash test = new SipHash();
+        test.init(new KeyParameter(k));
+        test.update(m, 0, m.length);
+        test.doFinal(out, 0);
+        System.out.println("SipHash-2-4 vector: " + HexFormat.of().formatHex(out)
+                + (HexFormat.of().formatHex(out).equals("e545be4961ca29a1")
+                        ? " (matches)" : " (WRONG)"));
+
+        SynCookies s = new SynCookies(new SecureRandom());
+        int server = 0xc6336414, client = 0xc000020a;  // 198.51.100.20, 192.0.2.10
+        long t = System.nanoTime() / 4_000;          // the 4-microsecond clock
+        System.out.printf("ISN for client port 49194:           %08x%n",
+                s.isn(server, 7070, client, 49194, t));
+        System.out.printf("ISN for client port 49195:           %08x%n",
+                s.isn(server, 7070, client, 49195, t));
+        System.out.printf("ISN for client port 49194, 1 ms on:  %08x%n",
+                s.isn(server, 7070, client, 49194, t + 250));
+
+        int x = 0x1f3a2b4c;                          // the client's ISN
+        int now = (int) (System.currentTimeMillis() / 60_000);
+        int cookie = s.cookie(client, 49194, server, 7070, x, 1460, now);
+        System.out.printf("SYN-ACK cookie for MSS 1460: %08x%n", cookie);
+        show("ACK at once", s.check(cookie, client, 49194, server, 7070, x, now));
+        show("ACK 1 minute later",
+                s.check(cookie, client, 49194, server, 7070, x, now + 1));
+        show("ACK 2 minutes later",
+                s.check(cookie, client, 49194, server, 7070, x, now + 2));
+        show("ACK from port 49195",
+                s.check(cookie, client, 49195, server, 7070, x, now));
+        int c1400 = s.cookie(client, 49194, server, 7070, x, 1400, now);
+        show("SYN with MSS 1400, its ACK",
+                s.check(c1400, client, 49194, server, 7070, x, now));
+
+        SecureRandom attacker = new SecureRandom();
+        int accepted = 0, guesses = 10_000_000;
+        for (int i = 0; i < guesses; i++) {
+            int guess = attacker.nextInt();
+            if (s.check(guess, client, 49194, server, 7070, x, now) > 0) {
+                accepted++;
+            }
+        }
+        System.out.printf("random ACKs accepted: %d of %d%n", accepted, guesses);
+    }
+
+    static void show(String ack, int mss) {
+        System.out.printf("%-27s %s%n", ack + ":",
+                mss > 0 ? "accepted, MSS " + mss : "rejected");
+    }
+
+    /** RFC 6528: ISN = M + F(localip, localport, remoteip, remoteport, secretkey). */
+    int isn(int localIp, int localPort, int remoteIp, int remotePort, long clock) {
+        return (int) clock + (int) hash(isnKey, localIp, localPort, remoteIp,
+                remotePort, 0);
+    }
+
+    /** The server's ISN in the SYN-ACK: it holds the time and the MSS, no state. */
+    int cookie(int saddr, int sport, int daddr, int dport, int clientIsn, int mss,
+            int minute) {
+        int index = 0;
+        for (int i = MSS_TABLE.length - 1; i > 0; i--) {
+            if (mss >= MSS_TABLE[i]) {
+                index = i;
+                break;
+            }
+        }
+        return (int) hash(key1, saddr, sport, daddr, dport, 0) + clientIsn
+                + (minute << 24)
+                + (((int) hash(key2, saddr, sport, daddr, dport, minute) + index)
+                        & 0xffffff);
+    }
+
+    /** Checks the cookie (the ACK number minus 1); returns the MSS, or 0. */
+    int check(int cookie, int saddr, int sport, int daddr, int dport, int clientIsn,
+            int minute) {
+        cookie -= (int) hash(key1, saddr, sport, daddr, dport, 0) + clientIsn;
+        int age = (minute - (cookie >>> 24)) & 0xff;
+        if (age >= MAX_AGE) {
+            return 0;                                         // too old, or forged
+        }
+        int index = (cookie - (int) hash(key2, saddr, sport, daddr, dport,
+                minute - age)) & 0xffffff;
+        return index < MSS_TABLE.length ? MSS_TABLE[index] : 0;
+    }
+
+    /** SipHash-2-4 of the two addresses, the two ports and a counter. */
+    static long hash(byte[] key, int a1, int p1, int a2, int p2, int count) {
+        byte[] in = ByteBuffer.allocate(16).putInt(a1).putInt(a2)
+                .putInt(p1 << 16 | p2).putInt(count).array();
+        SipHash mac = new SipHash();
+        mac.init(new KeyParameter(key));
+        mac.update(in, 0, in.length);
+        return mac.doFinal();
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of SynCookies (Java 25.0.5.1, Bouncy Castle 1.87, macOS)}
+\label{lst:ch3-cookies-output}
+\begin{minted}[linenos=false]{text}
+SipHash-2-4 vector: e545be4961ca29a1 (matches)
+ISN for client port 49194:           52c65e6e
+ISN for client port 49195:           0578b565
+ISN for client port 49194, 1 ms on:  52c65f68
+SYN-ACK cookie for MSS 1460: 5961149c
+ACK at once:                accepted, MSS 1460
+ACK 1 minute later:         accepted, MSS 1460
+ACK 2 minutes later:        rejected
+ACK from port 49195:        rejected
+SYN with MSS 1400, its ACK: accepted, MSS 1300
+random ACKs accepted: 0 of 10000000
+\end{minted}
+\end{listing}
+
+Listing~\ref{lst:ch3-cookies-output} shows the properties that the kernel relies on:
+\begin{itemize}
+    \item The test vector matches, so the \gls{bc} class computes SipHash-2-4 as specified.
+    \item Two connections that differ only in the client port get unrelated \glspl{isn}, so an attacker who opens a connection of its own learns nothing about the \gls{isn} of another. The same connection one millisecond later gets an \gls{isn} larger by exactly 250, the ticks of the 4-microsecond clock.
+    \item A cookie is accepted in the minute it was issued and in the next, and rejected after that (\texttt{MAX\_SYNCOOKIE\_AGE} is 2 in Linux). It is rejected for another 4-tuple. An \gls{mss} of 1400 comes back as 1300, the largest table entry that does not exceed it.
+    \item None of ten million random guesses passed. A guess must match the counter (2 of 256 values) and land on one of 4 of the $2^{24}$ values of the low part, so the chance is $2^{-29}$ per guess, and the expected number of successes in ten million guesses is 0.02.
+\end{itemize}
+
+Cookies have a price, which is why kernels use them only when the queue overflows (Linux \texttt{tcp\_syncookies} = 1): the cookie has no room for the window scale and \gls{sack} options, unless the timestamps carry them, and the server cannot retransmit a \texttt{SYN,ACK} it has forgotten. This Mac reports \texttt{net.inet.tcp.syncookie} as 0. A Java program cannot choose any of this; the code is here to show what the kernel does on its behalf, and why a listening socket survives a flood that should fill its queue.
+
+\subsection{Malicious Peers: SACK Panic}
+\label{sec:ch3-sackpanic}
+
+The defences above are against attackers who cannot see the connection. A peer that opens one can attack instead the code that processes its options, and the \gls{sack} code of Linux showed in June 2019 how much that code exposes. Jonathan Looney of Netflix found three flaws, published on 17 June 2019 (CERT/CC note VU\#905115):
+\begin{itemize}
+    \item \textbf{CVE-2019-11477, SACK Panic} (Linux 2.6.29 and later). The peer announces an \gls{mss} of 48 bytes, the lowest that Linux accepts, so the server cuts its data into tiny segments. A crafted series of \gls{sack} blocks then makes the kernel merge them into one buffer whose segment count overflows a 16-bit field (\texttt{tcp\_gso\_segs}), and a consistency check in \texttt{tcp\_shifted\_skb} stops the kernel. One connection, with no forged address, crashes the machine.
+    \item \textbf{CVE-2019-11478, SACK Slowness}. Crafted blocks fragment the retransmission queue, so that each later block costs a long walk through a list.
+    \item \textbf{CVE-2019-11479, low \gls{mss}}. An \gls{mss} of 48 leaves 8 bytes of data per segment once the options are counted, so a server that sends a large response spends its processor and network on headers.
+\end{itemize}
+The fix added a check to the merge and a setting, \texttt{net.ipv4.tcp\_min\_snd\_mss}, that raises any smaller announced \gls{mss}; its default stayed at 48 for compatibility, so it helps only when an administrator raises it. Until the kernels were patched, the advisories suggested turning \gls{sack} off, which covers the first two flaws and slows recovery from losses, or dropping \texttt{SYN}s that announce an \gls{mss} from 1 to 500 with \texttt{iptables}, which covers all three and may refuse some legitimate clients. A Java server can do nothing here: the flaw is in the kernel, below the socket, and the defence is a kernel that is kept up to date.
+
+\subsection{Authenticating Segments}
+
+Keyed \glspl{isn}, exact resets and cookies are defences against off-path attackers only. To authenticate each segment, two peers need a shared key. The \gls{tcp} Authentication Option (\gls{tcpao}, \gls{rfc}~5925) adds a \gls{mac} to every segment, and replaces the MD5 signature option of \gls{rfc}~2385, now deprecated. It protects the headers, not the confidentiality of the data, and is used between routers, for example for BGP sessions; Java has no access to it. For applications, the answer is \gls{tls} (Chapter~\ref{sec:ch13-tls}), which authenticates and encrypts the data but leaves the \gls{tcp} header in the clear, so an on-path attacker can still reset a \gls{tls} connection. Chapter~\ref{sec:ch10-sec} shows, with a hand-built secure channel, which information an encrypted \gls{tcp} connection still reveals.
+
+\section{Choosing}
+\label{sec:ch3-choosing}
+
+\begin{itemize}
+    \item \textbf{Set every timeout.} A connect timeout on every \texttt{connect}, a read timeout on every socket, and a deadline for every operation that reads a whole message.
+    \item \textbf{Close every socket.} Use \texttt{try}-with-resources, close the socket rather than a stream when a direction must stay open, and treat \texttt{CLOSE\_WAIT} entries as leaks.
+    \item \textbf{Mark the end of a request.} Use the framing of the protocol or \texttt{shutdownOutput}; do not rely on the timing of \texttt{close}.
+    \item \textbf{Treat resets as normal.} Expect \texttt{Connection reset} and \texttt{Broken pipe} on any connection, and never assume a successful \texttt{write} reached the peer.
+    \item \textbf{Write a message in one call.} Assemble it in a buffer; set \texttt{TCP\_NODELAY} for interactive protocols.
+    \item \textbf{Leave buffers alone} unless a measurement shows a need; read back what you set.
+    \item \textbf{Detect dead peers.} Use keep-alive with short timers for idle connections through \gls{nat}, and an application heartbeat where a hung peer matters.
+    \item \textbf{Watch descriptors.} Raise the limit to what the service needs, refuse connections before reaching it, and monitor the count.
+    \item \textbf{Do not rely on \gls{tcp} for security.} It resists blind attackers only; use \gls{tls} for everything else.
+\end{itemize}
+
+\section{Summary}
+\begin{itemize}
+    \item \gls{rfc}~9293 is the current specification of \gls{tcp}. A segment has a 20-byte header with ports, sequence and acknowledgment numbers, flags, window and checksum, and up to 40 bytes of options, most of them negotiated in the \texttt{SYN}.
+    \item Every byte, every \texttt{SYN} and every \texttt{FIN} has a sequence number, compared modulo $2^{32}$. The handshake exchanges two \glspl{isn}, which must be unpredictable: a 4-microsecond clock plus a keyed function.
+    \item The state machine has eleven states. The side that closes first stays in \texttt{TIME\_WAIT}, 30 seconds on macOS and 60 on Linux; \texttt{CLOSE\_WAIT} means the local program has not closed.
+    \item A \texttt{FIN} appears in Java as the end of the stream, a reset as an exception. A close with unread data, or with \texttt{SO\_LINGER} zero, sends a reset.
+    \item \texttt{isConnected} records history; closing a socket's stream closes the socket. The kernel completes handshakes into an accept queue limited by the backlog, and drops \texttt{SYN}s when it is full.
+    \item Connect and read have separate timeouts, write has none; a deadline bounds a whole message against slow senders.
+    \item Options such as \texttt{TCP\_NODELAY}, the buffer sizes, \texttt{SO\_LINGER} and \texttt{SO\_REUSEADDR} change how the kernel handles a connection; Nagle's algorithm costs a round trip when a message is written in pieces.
+    \item Keep-alive detects dead hosts and paths after minutes if configured; only an application heartbeat detects a hung program.
+    \item Every socket is a file descriptor, limited per process; leaks end in \texttt{Too many open files}.
+    \item \gls{tcp} resists off-path attackers with keyed \glspl{isn}, exact resets and SYN cookies, which \gls{bc}'s SipHash computes here; against on-path attackers only cryptography helps.
+\end{itemize}
+
+\section{Further Reading}
+\begingroup\raggedright
+\begin{itemize}
+    \item \href{https://www.rfc-editor.org/rfc/rfc9293}{\gls{rfc}~9293}, Transmission Control Protocol (\gls{tcp}); \href{https://www.rfc-editor.org/rfc/rfc7414}{\gls{rfc}~7414}, A Roadmap for Transmission Control Protocol (\gls{tcp}) Specification Documents.
+    \item \href{https://www.rfc-editor.org/rfc/rfc7323}{\gls{rfc}~7323}, \gls{tcp} Extensions for High Performance; \href{https://www.rfc-editor.org/rfc/rfc2018}{\gls{rfc}~2018}, \gls{tcp} Selective Acknowledgment Options; \href{https://www.rfc-editor.org/rfc/rfc2883}{\gls{rfc}~2883}, An Extension to the Selective Acknowledgement (SACK) Option for TCP; \href{https://www.rfc-editor.org/rfc/rfc6675}{\gls{rfc}~6675}, A Conservative Loss Recovery Algorithm Based on Selective Acknowledgment (SACK) for TCP; \href{https://www.iana.org/assignments/tcp-parameters/}{\gls{tcp} Parameters}, \gls{iana} registry.
+    \item \href{https://www.rfc-editor.org/rfc/rfc1122}{\gls{rfc}~1122}, Requirements for Internet Hosts -- Communication Layers; \href{https://www.rfc-editor.org/rfc/rfc896}{\gls{rfc}~896}, Congestion Control in IP/TCP Internetworks (Nagle's algorithm).
+    \item \href{https://www.rfc-editor.org/rfc/rfc6191}{\gls{rfc}~6191}, Reducing the TIME-WAIT State Using \gls{tcp} Timestamps; \href{https://www.rfc-editor.org/rfc/rfc1337}{\gls{rfc}~1337}, TIME-WAIT Assassination Hazards in \gls{tcp}.
+    \item \href{https://www.rfc-editor.org/rfc/rfc6528}{\gls{rfc}~6528}, Defending against Sequence Number Attacks; \href{https://www.rfc-editor.org/rfc/rfc5961}{\gls{rfc}~5961}, Improving \gls{tcp}'s Robustness to Blind In-Window Attacks; \href{https://www.rfc-editor.org/rfc/rfc4987}{\gls{rfc}~4987}, \gls{tcp} SYN Flooding Attacks and Common Mitigations; \href{https://www.rfc-editor.org/rfc/rfc5925}{\gls{rfc}~5925}, The \gls{tcp} Authentication Option.
+    \item \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/net/Socket.html}{\texttt{Socket}}, \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/net/ServerSocket.html}{\texttt{ServerSocket}}, \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/net/StandardSocketOptions.html}{\texttt{StandardSocketOptions}} and \href{https://docs.oracle.com/en/java/javase/25/docs/api/jdk.net/jdk/net/ExtendedSocketOptions.html}{\texttt{ExtendedSocketOptions}}, Java SE 25 \gls{api} documentation; \href{https://openjdk.org/jeps/353}{\gls{jep}~353}: Reimplement the Legacy Socket API.
+    \item \href{https://www.kernel.org/doc/html/latest/networking/ip-sysctl.html}{IP Sysctl}, Linux kernel documentation (\texttt{tcp\_*} settings); \href{https://github.com/torvalds/linux/blob/master/net/ipv4/syncookies.c}{\texttt{net/ipv4/syncookies.c}}, the Linux SYN cookie code.
+    \item \href{https://kb.cert.org/vuls/id/905115}{CERT/CC Vulnerability Note VU\#905115} and \href{https://access.redhat.com/security/vulnerabilities/tcpsack}{Red Hat, TCP SACK PANIC}: the three SACK and MSS flaws of June 2019, with the mitigations.
+    \item \href{https://cr.yp.to/syncookies.html}{SYN cookies}, Daniel J.~Bernstein; \href{https://github.com/veorq/SipHash}{SipHash}, reference implementation and test vectors by Jean-Philippe Aumasson and Daniel J.~Bernstein.
+    \item \href{https://hpbn.co/building-blocks-of-tcp/}{Building Blocks of TCP}, Ilya Grigorik, \emph{High Performance Browser Networking}, O'Reilly, free online edition.
+\end{itemize}
+\endgroup
+
+\subsection{Books}
+\begin{itemize}
+    \item Kevin R.~Fall and W.~Richard Stevens, \emph{TCP/IP Illustrated, Volume 1: The Protocols}, 2nd edition, Addison-Wesley, 2011. Chapters~12 to 17 cover \gls{tcp}: connection management, retransmission, window management, congestion control and keep-alive.
+    \item W.~Richard Stevens, Bill Fenner and Andrew M.~Rudoff, \emph{UNIX Network Programming, Volume 1: The Sockets Networking API}, 3rd edition, Addison-Wesley, 2003. Chapter~2 describes \gls{tcp} from a programmer's view and Chapter~4 the elementary \gls{tcp} socket calls.
+\end{itemize}
+
+\subsection{Videos}
+\begin{itemize}
+    \item \href{https://gaia.cs.umass.edu/kurose_ross/online_lectures.htm}{Computer Networking: a Top-Down Approach, video lectures} by Jim Kurose; Chapter~3 covers reliable data transfer and \gls{tcp}.
+\end{itemize}
+
+\subsection{Online Courses}
+\begin{itemize}
+    \item \href{https://www.coursera.org/learn/computer-networking}{The Bits and Bytes of Computer Networking}, Google, on Coursera; its transport-layer module covers \gls{tcp} ports, the handshake and the connection states.
+\end{itemize}
+
+\subsection{Practice}
+\begin{itemize}
+    \item Change \texttt{TcpSegment} to build a reset in answer to the \texttt{SYN}, with the sequence and acknowledgment numbers that Section~3.5.2 of \gls{rfc}~9293 prescribes, and check it with \texttt{tcpdump -r -vv}.
+    \item Make the server of \texttt{TcpStates} close first and observe \texttt{FIN\_WAIT\_2}, \texttt{CLOSE\_WAIT} and \texttt{TIME\_WAIT} on the other ends.
+    \item Run \texttt{NagleDelay} between two machines, or on Linux, and compare the medians with those of Listing~\ref{lst:ch3-nagle-output}.
+    \item Start \texttt{EchoServer} of Chapter~\ref{sec:ch1-net}, leak connections to it with a modified \texttt{FileDescriptors}, and watch the server with \texttt{lsof -p}.
+    \item Extend \texttt{SynCookies} to encode the window scale in the low bits of a timestamp, as Linux does in \texttt{cookie\_init\_timestamp}.
+\end{itemize}
+All links were checked when this chapter was written. The macOS timer values come from \texttt{sysctl} on the machine that ran the programs and from the measurements above; the Linux values from the kernel source and documentation, not from a run.
