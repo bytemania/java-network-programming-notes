@@ -5,6 +5,7 @@
 \subimport{preamble}{preamble.tex}
 \subimport{preamble}{title.tex}
 \subimport{preamble}{covers.tex}
+\subimport{preamble}{series.tex}
 
 \begin{document}
 
@@ -20,7 +21,6 @@
 \pagestyle{main}
 \import{sections/front}{introduction}
 
-\part{Foundations}
 \import{sections/main}{network}
 \import{sections/main}{addressing}
 \import{sections/main}{tcp}
@@ -31,33 +31,6 @@
 \import{sections/main}{netdebug}
 \import{sections/main}{interop}
 \import{sections/main}{netsecurity}
-
-\part{Message-Level Security}
-\import{sections/main}{smime}
-\import{sections/main}{openpgp}
-
-\part{Transport Security}
-\import{sections/main}{tls13}
-\import{sections/main}{mtls}
-
-\part{HTTP}
-\import{sections/main}{http}
-\import{sections/main}{https}
-\import{sections/main}{rest}
-
-\part{Mail and Business Messaging}
-\import{sections/main}{smtp}
-\import{sections/main}{as2}
-
-\part{File Transfer}
-\import{sections/main}{ftp}
-\import{sections/main}{ftps}
-\import{sections/main}{sftp}
-
-\part{Cloud Storage}
-\import{sections/main}{s3}
-\import{sections/main}{gcs}
-\import{sections/main}{drive}
 
 \import{sections/end}{conclusion}
 

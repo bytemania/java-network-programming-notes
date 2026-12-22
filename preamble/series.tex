@@ -1,0 +1,38 @@
+% References to Volume 3, Java Network Protocols, a separate document.
+% \vthree{tls}      -> Volume~3, Chapter~3
+% \vthreenum{tls}   -> 3 (for tables)
+% \vthreepart{cloud} -> Part~VI of Volume~3
+% Keep the numbers in step with main.tex of ../java_network_protocols.
+\makeatletter
+\newcommand{\defvthree}[2]{\@namedef{vthree@#1}{#2}}
+\newcommand{\defvthreepart}[2]{\@namedef{vthreepart@#1}{#2}}
+\newcommand{\vthreenum}[1]{\@ifundefined{vthree@#1}%
+  {\PackageError{series}{Unknown Volume 3 chapter #1}{}}{\@nameuse{vthree@#1}}}
+\newcommand{\vthree}[1]{Volume~3, Chapter~\vthreenum{#1}}
+\newcommand{\vthreepart}[1]{\@ifundefined{vthreepart@#1}%
+  {\PackageError{series}{Unknown Volume 3 part #1}{}}%
+  {Part~\@nameuse{vthreepart@#1} of Volume~3}}
+\makeatother
+
+\defvthree{smime}{1}
+\defvthree{openpgp}{2}
+\defvthree{tls}{3}
+\defvthree{mtls}{4}
+\defvthree{http}{5}
+\defvthree{https}{6}
+\defvthree{rest}{7}
+\defvthree{smtp}{8}
+\defvthree{as2}{9}
+\defvthree{ftp}{10}
+\defvthree{ftps}{11}
+\defvthree{sftp}{12}
+\defvthree{s3}{13}
+\defvthree{gcs}{14}
+\defvthree{drive}{15}
+
+\defvthreepart{message}{I}
+\defvthreepart{transport}{II}
+\defvthreepart{http}{III}
+\defvthreepart{mail}{IV}
+\defvthreepart{files}{V}
+\defvthreepart{cloud}{VI}

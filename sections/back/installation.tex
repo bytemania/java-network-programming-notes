@@ -20,7 +20,7 @@ OpenJDK 64-Bit Server VM Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS, mixed mode, s
 
 \section{Bouncy Castle}
 
-The \gls{bc} modules are published on Maven Central under the group \texttt{org.bouncycastle}; Table~\ref{tab:ch1-bc} lists the ones this volume uses. A build tool resolves the dependencies between them, as in Listing~\ref{lst:app-deps}. Keep all \gls{bc} modules on the same version: mixing versions is a common cause of \texttt{NoSuchMethodError} and of missing algorithms.
+The \gls{bc} modules are published on Maven Central under the group \texttt{org.bouncycastle}; Table~\ref{tab:ch1-bc} lists them, with the chapters of this volume and of Volume~3 that use each; this volume needs only \texttt{bcprov}, \texttt{bcutil} and \texttt{bctls}. A build tool resolves the dependencies between them, as in Listing~\ref{lst:app-deps}. Keep all \gls{bc} modules on the same version: mixing versions is a common cause of \texttt{NoSuchMethodError} and of missing algorithms.
 
 \begin{listing}[H]
 \caption{Declaring the Bouncy Castle modules with Gradle and Maven}
@@ -31,9 +31,7 @@ val bc = "1.87"
 dependencies {
     implementation("org.bouncycastle:bcprov-jdk18on:$bc")
     implementation("org.bouncycastle:bctls-jdk18on:$bc")   // brings bcutil
-    implementation("org.bouncycastle:bcpkix-jdk18on:$bc")
-    implementation("org.bouncycastle:bcpg-jdk18on:$bc")
-    implementation("org.bouncycastle:bcjmail-jdk18on:$bc")
+    // Volume 3 adds bcpkix, bcpg and bcjmail in the same way
 }
 \end{minted}
 \begin{minted}{xml}
@@ -62,4 +60,4 @@ The programs of this volume register the providers in code, with \texttt{Securit
 
 \section{Tools}
 
-Table~\ref{tab:ch1-tools} lists the command-line tools of Part~I. On macOS, \texttt{nc}, \texttt{lsof}, \texttt{netstat} and \texttt{tcpdump} come with the system; Wireshark (which includes \texttt{tshark}) is installed from its web site or with a package manager. On Linux, the package names vary by distribution: \texttt{netcat-openbsd}, \texttt{iproute2} (for \texttt{ss}), \texttt{lsof}, \texttt{tcpdump} and \texttt{wireshark} or \texttt{tshark}.
+Table~\ref{tab:ch1-tools} lists the command-line tools of this volume. On macOS, \texttt{nc}, \texttt{lsof}, \texttt{netstat} and \texttt{tcpdump} come with the system; Wireshark (which includes \texttt{tshark}) is installed from its web site or with a package manager. On Linux, the package names vary by distribution: \texttt{netcat-openbsd}, \texttt{iproute2} (for \texttt{ss}), \texttt{lsof}, \texttt{tcpdump} and \texttt{wireshark} or \texttt{tshark}.

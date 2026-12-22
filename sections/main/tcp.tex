@@ -32,7 +32,7 @@ The chapter covers:
     \item attacks on \gls{tcp}, initial sequence numbers and SYN cookies with \gls{bc} (Section~\ref{sec:ch3-security}).
 \end{itemize}
 
-The programs are in package \texttt{com.net.ch3} and use only the loopback interface or documentation addresses. One of them runs \texttt{netstat} to read the connection states; the last one needs \gls{bc} (\texttt{bcprov-jdk18on} 1.87). Window sizes, buffer sizes and timers in the outputs are those of macOS 26.6.2; Table~\ref{tab:ch3-timers} gives the Linux values next to them. How data flows through the kernel buffers and the receive window is the subject of Chapter~\ref{sec:ch4-buffers}; congestion control is outside the scope of Part~I.
+The programs are in package \texttt{com.net.ch3} and use only the loopback interface or documentation addresses. One of them runs \texttt{netstat} to read the connection states; the last one needs \gls{bc} (\texttt{bcprov-jdk18on} 1.87). Window sizes, buffer sizes and timers in the outputs are those of macOS 26.6.2; Table~\ref{tab:ch3-timers} gives the Linux values next to them. How data flows through the kernel buffers and the receive window is the subject of Chapter~\ref{sec:ch4-buffers}; congestion control is outside the scope of these notes.
 
 \section{The TCP Header}
 \label{sec:ch3-header}
@@ -658,7 +658,7 @@ Local socket closed & \texttt{SocketException: Socket closed} & Also in a thread
 \end{tabular}
 \end{table}
 
-The two directions close independently. After \texttt{shutdownOutput}, a socket has sent its \texttt{FIN} but can still read, which is a \emph{half-close} (Section~3.6.1). A protocol can use it to mark the end of a request without a length prefix, as Listing~\ref{lst:ch3-states} did. Most protocols of this volume mark their messages themselves (Chapter~\ref{sec:ch4-buffers}), and \gls{tls} has its own closing message, but half-close is still how a client of a plain \gls{tcp} service tells the server that no more data will follow.
+The two directions close independently. After \texttt{shutdownOutput}, a socket has sent its \texttt{FIN} but can still read, which is a \emph{half-close} (Section~3.6.1). A protocol can use it to mark the end of a request without a length prefix, as Listing~\ref{lst:ch3-states} did. Most protocols of Volume~3 mark their messages themselves (Chapter~\ref{sec:ch4-buffers}), and \gls{tls} has its own closing message, but half-close is still how a client of a plain \gls{tcp} service tells the server that no more data will follow.
 
 \subsection{When a Reset Is Sent}
 
@@ -1127,7 +1127,7 @@ deadline 2 s:      SocketTimeoutException: Read timed out after 2.0 s
 \end{minted}
 \end{listing}
 
-With the read timeout alone, every read returns within 400 milliseconds, and the client waits 4.1 seconds for its 10 bytes. With the deadline, the last read is given only what remains of the two seconds, and the client gives up at 2.0 seconds (Listing~\ref{lst:ch3-deadline-output}). The deadline belongs to the operation, so it works the same with framing, \gls{tls} and every protocol of this volume; \texttt{HttpClient} has a request timeout for the same reason (Chapter~\ref{sec:ch15-http}).
+With the read timeout alone, every read returns within 400 milliseconds, and the client waits 4.1 seconds for its 10 bytes. With the deadline, the last read is given only what remains of the two seconds, and the client gives up at 2.0 seconds (Listing~\ref{lst:ch3-deadline-output}). The deadline belongs to the operation, so it works the same with framing, \gls{tls} and every protocol of Volume~3; \texttt{HttpClient} has a request timeout for the same reason (\vthree{http}).
 
 
 \section{Socket Options}
@@ -1542,7 +1542,7 @@ keep-alive on: idle 60 s, interval 5 s, count 4; a dead peer is found after 80 s
 The keep-alive settings were accepted as given, and would detect a vanished peer after 80 seconds (Listing~\ref{lst:ch3-keepalive-output}). They would never detect this server: its kernel acknowledges the probes and even the fourth \texttt{PING}. The heartbeat detects it at once, when the fourth answer does not come within one second. The two mechanisms complement each other:
 \begin{itemize}
     \item \textbf{Keep-alive} costs no application code, keeps \gls{nat} mappings alive if the idle time is shorter than their timeout, and detects crashed hosts and broken paths. It cannot detect a hung program, and some systems ignore the per-socket timers.
-    \item \textbf{Heartbeats} need a message in the protocol, but test the whole path up to the peer's program and work through proxies, which answer keep-alive probes themselves. Several protocols of this volume have one: \gls{ssh} has keep-alive requests (Chapter~\ref{sec:ch22-sftp}) and \gls{smtp} has the \texttt{NOOP} command (Chapter~\ref{sec:ch18-smtp}).
+    \item \textbf{Heartbeats} need a message in the protocol, but test the whole path up to the peer's program and work through proxies, which answer keep-alive probes themselves. Several protocols of Volume~3 have one: \gls{ssh} has keep-alive requests (\vthree{sftp}) and \gls{smtp} has the \texttt{NOOP} command (\vthree{smtp}).
 \end{itemize}
 
 The connection pools of Chapter~\ref{sec:ch6-cs} combine both: keep-alive or periodic validation to drop dead connections, and a maximum idle time shorter than any timeout on the path.
@@ -1644,7 +1644,7 @@ Three habits keep descriptors under control:
 
 \subsection{What TCP Protects}
 
-\gls{tcp} has no cryptography. Section~7 of \gls{rfc}~9293 states that it ``includes only rudimentary security features''. An attacker on the path, who sees the segments, can read every byte, change data and fix the checksum, insert segments with the right sequence numbers, or reset the connection at any moment; only cryptography above \gls{tcp} (\gls{tls}, Part~III) or below it (IPsec) prevents this. What \gls{tcp} can do is make life hard for an attacker who is \emph{not} on the path and cannot see the sequence numbers. Table~\ref{tab:ch3-attacks} lists the main attacks and the defences that kernels have adopted.
+\gls{tcp} has no cryptography. Section~7 of \gls{rfc}~9293 states that it ``includes only rudimentary security features''. An attacker on the path, who sees the segments, can read every byte, change data and fix the checksum, insert segments with the right sequence numbers, or reset the connection at any moment; only cryptography above \gls{tcp} (\gls{tls}, \vthreepart{transport}) or below it (IPsec) prevents this. What \gls{tcp} can do is make life hard for an attacker who is \emph{not} on the path and cannot see the sequence numbers. Table~\ref{tab:ch3-attacks} lists the main attacks and the defences that kernels have adopted.
 
 \subsection{Blind Resets}
 
@@ -1663,7 +1663,7 @@ SYN flood & Many \texttt{SYN}s from forged addresses fill the SYN queue & SYN co
 Connection exhaustion & Real connections that never send, or send slowly & Timeouts, deadlines, limits (Sections~\ref{sec:ch3-timeouts}, \ref{sec:ch3-fd}; Chapter~\ref{sec:ch10-sec}) \\ \hline
 TIME-WAIT assassination & A reset ends \texttt{TIME\_WAIT} early & Ignore resets in \texttt{TIME\_WAIT} (\gls{rfc}~1337) \\ \hline
 Option abuse (SACK Panic) & A connected peer sends a tiny MSS and crafted SACK blocks that crash or slow the kernel & Patched kernels, a minimum MSS (Section~\ref{sec:ch3-sackpanic}) \\ \hline
-On-path tampering & Read, change, inject or reset at will & Cryptography: \gls{tls} (Part~III), TCP-AO for routers (\gls{rfc}~5925) \\ \hline
+On-path tampering & Read, change, inject or reset at will & Cryptography: \gls{tls} (Vol.~3), TCP-AO for routers (\gls{rfc}~5925) \\ \hline
 \end{tabular}
 \end{table}
 
@@ -1860,7 +1860,7 @@ The fix added a check to the merge and a setting, \texttt{net.ipv4.tcp\_min\_snd
 
 \subsection{Authenticating Segments}
 
-Keyed \glspl{isn}, exact resets and cookies are defences against off-path attackers only. To authenticate each segment, two peers need a shared key. The \gls{tcp} Authentication Option (\gls{tcpao}, \gls{rfc}~5925) adds a \gls{mac} to every segment, and replaces the MD5 signature option of \gls{rfc}~2385, now deprecated. It protects the headers, not the confidentiality of the data, and is used between routers, for example for BGP sessions; Java has no access to it. For applications, the answer is \gls{tls} (Chapter~\ref{sec:ch13-tls}), which authenticates and encrypts the data but leaves the \gls{tcp} header in the clear, so an on-path attacker can still reset a \gls{tls} connection. Chapter~\ref{sec:ch10-sec} shows, with a hand-built secure channel, which information an encrypted \gls{tcp} connection still reveals.
+Keyed \glspl{isn}, exact resets and cookies are defences against off-path attackers only. To authenticate each segment, two peers need a shared key. The \gls{tcp} Authentication Option (\gls{tcpao}, \gls{rfc}~5925) adds a \gls{mac} to every segment, and replaces the MD5 signature option of \gls{rfc}~2385, now deprecated. It protects the headers, not the confidentiality of the data, and is used between routers, for example for BGP sessions; Java has no access to it. For applications, the answer is \gls{tls} (\vthree{tls}), which authenticates and encrypts the data but leaves the \gls{tcp} header in the clear, so an on-path attacker can still reset a \gls{tls} connection. Chapter~\ref{sec:ch10-sec} shows, with a hand-built secure channel, which information an encrypted \gls{tcp} connection still reveals.
 
 \section{Choosing}
 \label{sec:ch3-choosing}

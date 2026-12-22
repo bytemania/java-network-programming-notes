@@ -1,6 +1,12 @@
-# Java Network Protocols: Study Notes (Volume 2)
+# Java Network Programming: Study Notes (Volume 2)
 
-Personal study notes on network protocols in Java, written in LaTeX. This is volume 2; volume 1 is [Java Security](https://github.com/bytemania/java-security-notes). **Status: draft prototype**, with the structure and one example chapter (network foundations in Java). Planned: CMS and S/MIME, OpenPGP, and TLS with post-quantum key exchange.
+Personal study notes on network programming in Java, written in LaTeX: sockets, TCP in depth, buffers and framing, NIO, servers and pools, scalability, debugging, interoperability, and a secure channel built by hand with Bouncy Castle. **Status: draft**, with chapters 1 to 3 written (Getting Started, Network Addressing, TCP Sockets in Depth).
+
+This is volume 2 of three:
+
+1. [Java Security](https://github.com/bytemania/java-security-notes): the cryptographic primitives with the JCA, the JCE and Bouncy Castle.
+2. **Java Network Programming** (this repository): the networking foundation.
+3. [Java Network Protocols](https://github.com/bytemania/java-network-protocols-notes): CMS, OpenPGP, TLS, HTTP, mail, file transfer and cloud storage.
 
 ## Requirements
 

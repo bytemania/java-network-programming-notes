@@ -4,27 +4,33 @@
 \markboth{Introduction}{Introduction}
 
 \section*{Why a Second Volume}
-The first volume of these notes, \emph{Java Security}, covers the building blocks of cryptography in Java: encodings, ciphers, digests, signatures, key exchange, certificates and their management. A building block is not yet a system. Real programs send bytes over a network, and the protocols that carry them, such as \gls{tls}, \gls{cms} and OpenPGP, combine the blocks in precise ways. Most real failures happen in this combination, not in the algorithms.
+The first volume of these notes, \emph{Java Security}, covers the building blocks of cryptography in Java: encodings, ciphers, digests, signatures, key exchange, certificates and their management. A building block is not yet a system. Real programs send bytes over a network, and before the protocols that protect those bytes can be studied, the network itself must be understood: what a socket is, how \gls{tcp} opens, carries and closes a connection, how buffers and framing turn a stream into messages, how a server handles many clients, and what fails, and how, when the network misbehaves.
 
-This volume follows the protocols. Each chapter explains a protocol in plain words, shows how the \gls{jdk} and \gls{bc} implement it, runs real code and prints its real output, and ends with a recommendation.
+This volume is that foundation. It is a course in network programming with Java, written in the same way as the first volume: each chapter explains its subject from the primary sources, runs real code, prints its real output, and ends with a recommendation. Security is part of every chapter, and the last chapter builds a secure channel by hand with \gls{bc}.
+
+\section*{The Series}
+The notes are three volumes, each built on the ones before it:
+\begin{enumerate}
+    \item \emph{Java Security}: the cryptographic primitives with the \gls{jca}, the \gls{jce} and \gls{bc}.
+    \item \emph{Java Network Programming} (this volume): sockets, \gls{tcp}, \gls{nio}, servers and pools, scalability, debugging, interoperability, and a hand-built secure channel.
+    \item \emph{Java Network Protocols}: \gls{cms} and \gls{smime}, OpenPGP, \gls{tls}~1.3 and mutual \gls{tls}, \gls{http}, \gls{smtp} and AS2, FTP, FTPS and SFTP, and cloud storage.
+\end{enumerate}
+This volume covers only what the protocols of Volume~3 need. All of them run over \gls{tcp}, so \gls{udp}, multicast and peer-to-peer networking are left out, and everything that belongs to a protocol, such as \gls{http} keep-alive or the \gls{tls} handshake, is left to Volume~3 and only named here.
 
 \section*{What Is Planned}
-This document is a draft: it has the full structure and empty chapters that fix the order. The order follows the dependencies: the foundations of network programming first, then message-level security, the transport, and the protocols built on them.
+This document is a draft. Chapters 1 to 3 are written; the others are empty and fix the order, which follows the dependencies:
 \begin{itemize}
-    \item \textbf{Foundations}: getting started, addressing, \gls{tcp} sockets in depth, buffers and framing, \gls{nio}, client/server design and pools, scalability, debugging, interoperability, and network security with \gls{bc}.
-    \item \textbf{Message-level security}: \gls{cms} and \gls{smime}, and OpenPGP (versions 4 and 6).
-    \item \textbf{Transport security}: \gls{tls}~1.3 and mutual \gls{tls}.
-    \item \textbf{HTTP}: plain \gls{http}, \gls{http} over \gls{tls}, and REST services.
-    \item \textbf{Mail and business messaging}: \gls{smtp} and AS2.
-    \item \textbf{File transfer}: FTP, FTPS (explicit and implicit) and SFTP.
-    \item \textbf{Cloud storage}: Amazon S3, Google Cloud Storage and Google Drive.
+    \item \textbf{The basics}: getting started, network addressing, and \gls{tcp} sockets in depth.
+    \item \textbf{Moving data}: buffers, streams and framing, and \gls{nio}.
+    \item \textbf{Servers}: client/server design and pools, and network scalability.
+    \item \textbf{Practice}: debugging and observing network programs, and interoperability with other languages and tools.
+    \item \textbf{Security}: network security with \gls{bc}, from traffic analysis to a hand-built secure channel and secure file transfer.
 \end{itemize}
-The list will change as the work goes on. The appendix on installation is a placeholder that points to the first volume.
 
 \section*{The Source of the Notes}
 The \LaTeX{} sources of this volume, with the diagrams, are published here:
 \begin{center}
-    \href{https://github.com/bytemania/java-network-protocols-notes}{\texttt{https://github.com/bytemania/java-network-protocols-notes}}
+    \href{https://github.com/bytemania/java-network-programming-notes}{\texttt{https://github.com/bytemania/java-network-programming-notes}}
 \end{center}
 
 \section*{How These Notes Were Written, and a Warning}

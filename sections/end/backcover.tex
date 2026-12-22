@@ -22,14 +22,15 @@
   % title and description
   \node[anchor=west, text=white, inner sep=0,
     font=\coversans\fontsize{32}{32}\selectfont] at (2.35,24.3)
-    {{\fontseries{l}\selectfont Java} {\fontseries{b}\selectfont Network Protocols}};
+    {{\fontseries{l}\selectfont Java} {\fontseries{b}\selectfont Network Programming}};
   \fill[coveramber] (2.4,23.25) rectangle ++(2.4,0.11);
   \node[anchor=north west, text=coverpale, inner sep=0, text width=16.8cm,
     align=left, font=\coversans\fontseries{l}\fontsize{12.5}{18}\selectfont]
     at (2.4,22.6)
-    {Volume 2 of the study notes on Java security: the protocols that put the
-     building blocks of cryptography to work on a network. Every example is
-     compiled and run on Java 25, and its real output is printed.};
+    {Volume 2 of the study notes on Java security: network programming in
+     depth, from sockets and TCP to a secure channel built with Bouncy Castle.
+     Every example is compiled and run on Java 25, and its real output is
+     printed.};
 
   % chapters
   \node[anchor=west, text=coveramber, inner sep=0,
@@ -40,15 +41,7 @@
       02/{Network addressing},
       03/{TCP sockets in depth},
       04/{Buffers, streams and framing},
-      05/{NIO for networking},
-      06/{Client/server and pools},
-      07/{Network scalability},
-      08/{Debugging and observing},
-      09/{Interoperability},
-      10/{Security with Bouncy Castle},
-      11/{CMS and S/MIME},
-      12/{OpenPGP v4 and v6},
-      13/{TLS 1.3}} {
+      05/{NIO for networking}} {
     \pgfmathsetmacro\yy{18.0-0.62*(\k-1)}
     \node[anchor=west, text=coveramber, inner sep=0, font=\covermono\small]
       at (2.4,\yy) {\n};
@@ -59,18 +52,11 @@
       (2.4,\yy-0.31) -- (10.0,\yy-0.31);
   }
   \foreach \n/\t [count=\k] in {
-      14/{Mutual TLS (mTLS)},
-      15/{HTTP},
-      16/{HTTPS},
-      17/{REST over HTTPS},
-      18/{SMTP},
-      19/{AS2},
-      20/{FTP},
-      21/{FTPS},
-      22/{SFTP},
-      23/{Amazon S3},
-      24/{Google Cloud Storage},
-      25/{Google Drive}} {
+      06/{Client/server and pools},
+      07/{Network scalability},
+      08/{Debugging and observing},
+      09/{Interoperability},
+      10/{Security with Bouncy Castle}} {
     \pgfmathsetmacro\yy{18.0-0.62*(\k-1)}
     \node[anchor=west, text=coveramber, inner sep=0, font=\covermono\small]
       at (11.2,\yy) {\n};

@@ -12,25 +12,25 @@
   hdr/.style={draw,minimum height=0.65cm,align=center,font=\scriptsize,inner sep=1pt},
 }
 
-Every protocol in this volume, from \gls{smime} to the cloud storage \glspl{api}, ends up as bytes written to a socket and read from another socket on a different machine. Before the protocols can be studied in detail, the reader needs a clear picture of what happens below them: how data crosses a network, what a socket is, which Java classes reach it, and what can go wrong on the first connection. This chapter gives that picture and opens Part~I, which goes from the first socket to a channel protected with \gls{bc}.
+Every protocol of the next volume of these notes, \emph{Java Network Protocols}, from \gls{smime} to the cloud storage \glspl{api}, ends up as bytes written to a socket and read from another socket on a different machine. Before the protocols can be studied in detail, the reader needs a clear picture of what happens below them: how data crosses a network, what a socket is, which Java classes reach it, and what can go wrong on the first connection. This chapter gives that picture and opens this volume, which goes from the first socket to a channel protected with \gls{bc}.
 
-Figure~\ref{fig:ch1-map} shows how Part~I prepares the protocol parts. The ten chapters of Part~I are not a general course in networking: they cover only what the protocols of Parts~II to~VII need, and all of those run over \gls{tcp}.
+Figure~\ref{fig:ch1-map} shows how this volume prepares the protocols of Volume~3. Its ten chapters are not a general course in networking: they cover only what those protocols need, and all of them run over \gls{tcp}.
 
 \begin{figure}[H]
-\caption{The chapters of Part I and the protocol parts that build on them}
+\caption{The chapters of this volume and the parts of Volume 3 that build on them}
 \label{fig:ch1-map}
 \centering
 \begin{tikzpicture}[x=1cm,y=1cm]
   \foreach \t [count=\i from 0] in {Message-level\\security, Transport\\security, HTTP, Mail and\\AS2, File\\transfer, Cloud\\storage}
     \node[dfn, minimum width=2.15cm, minimum height=1.05cm, font=\scriptsize] at (\i*2.4,3.2) {\t};
-  \node[font=\small\bfseries] at (6,4.25) {Parts II to VII: the protocols};
+  \node[font=\small\bfseries] at (6,4.25) {Volume 3, Parts I to VI: the protocols};
   \draw[-{Stealth[length=6pt]}, very thick, gray] (6,1.75) -- (6,2.55)
     node[midway, right, font=\scriptsize, text=black] {build on};
   \foreach \t [count=\i from 0] in {1 Getting\\started, 2 Network\\addressing, 3 TCP sockets\\in depth, 4 Buffers\\and framing, 5 NIO}
     \node[ddata, minimum width=2.15cm, minimum height=1.05cm, font=\scriptsize] at (\i*2.4+1.2,0.95) {\t};
   \foreach \t [count=\i from 0] in {6 Client/server\\and pools, 7 Network\\scalability, 8 Debugging, 9 Interop-\\erability, 10 Security\\with BC}
     \node[ddata, minimum width=2.15cm, minimum height=1.05cm, font=\scriptsize] at (\i*2.4+1.2,-0.35) {\t};
-  \node[font=\small\bfseries] at (6,-1.3) {Part I: Foundations};
+  \node[font=\small\bfseries] at (6,-1.3) {Volume 2: Java Network Programming};
 \end{tikzpicture}
 \end{figure}
 
@@ -109,7 +109,7 @@ The sizes have practical consequences. On an Ethernet link, the \gls{ip} packet 
 
 \gls{ip} delivers packets on a best-effort basis: a packet can be lost, duplicated, delayed or delivered out of order, and nothing in the \gls{ip} layer tells the sender. Routers between the two hosts forward each packet on its own, and two packets of the same conversation can take different paths.
 
-\gls{tcp} builds a reliable, ordered byte stream on top of these packets. It numbers every byte, acknowledges what arrived, sends again what was lost, puts the bytes back in order, and slows the sender down when the receiver or the network cannot keep up. A program that uses \gls{tcp} sees none of this: it writes bytes at one end and reads the same bytes, in the same order, at the other end. What it does see is that the stream has no message boundaries, that a connection can stall, and that a peer can disappear without notice. These three facts shape most of Part~I.
+\gls{tcp} builds a reliable, ordered byte stream on top of these packets. It numbers every byte, acknowledges what arrived, sends again what was lost, puts the bytes back in order, and slows the sender down when the receiver or the network cannot keep up. A program that uses \gls{tcp} sees none of this: it writes bytes at one end and reads the same bytes, in the same order, at the other end. What it does see is that the stream has no message boundaries, that a connection can stall, and that a peer can disappear without notice. These three facts shape most of this volume.
 
 \subsection{Where the Protocols of This Volume Sit}
 
@@ -204,10 +204,10 @@ A connection is identified by four values: the local address, the local port, th
 
 \subsection{A Map of the Classes}
 
-The \gls{jdk} reaches the socket interface through four packages. Table~\ref{tab:ch1-apis} lists the classes that Part~I uses and the chapter that covers each in detail. Classes for protocols of later parts, such as the \gls{http} client and the \gls{tls} sockets, are left to their chapters.
+The \gls{jdk} reaches the socket interface through four packages. Table~\ref{tab:ch1-apis} lists the classes that this volume uses and the chapter that covers each in detail. Classes for the protocols of Volume~3, such as the \gls{http} client and the \gls{tls} sockets, are left to that volume.
 
 \begin{table}[H]
-\caption{The Java networking classes used in Part I}
+\caption{The Java networking classes used in this volume}
 \label{tab:ch1-apis}
 \centering
 \begin{tabular}{>{\raggedright\arraybackslash}p{5.4cm}>{\raggedright\arraybackslash}p{5.6cm}>{\raggedright\arraybackslash}p{2.0cm}}
@@ -226,7 +226,7 @@ The \gls{jdk} reaches the socket interface through four packages. Table~\ref{tab
 \texttt{Selector}, \texttt{SelectionKey} & One thread watching many channels & \ref{sec:ch5-nio} \\ \hline
 \texttt{AsynchronousSocketChannel} & Operations that complete later, with a callback or a \texttt{Future} & \ref{sec:ch5-nio} \\ \hline
 \multicolumn{3}{l}{\textbf{Package \texttt{javax.net}}} \\ \hline
-\texttt{SocketFactory}, \texttt{ServerSocketFactory} & Factories that let a program swap plain sockets for \gls{tls} sockets & \ref{sec:ch13-tls} \\ \hline
+\texttt{SocketFactory}, \texttt{ServerSocketFactory} & Factories that let a program swap plain sockets for \gls{tls} sockets & Vol.~3, ch.~\vthreenum{tls} \\ \hline
 \end{tabular}
 \end{table}
 
@@ -646,13 +646,13 @@ The echo server sends its bytes in the clear and believes whoever connects. On a
 \begin{tabular}{>{\raggedright\arraybackslash}p{2.8cm}>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}p{3.0cm}}
 \hline
 \textbf{Attacker} & \textbf{Can} & \textbf{Property lost} & \textbf{Chapters} \\ \hline\hline
-Passive eavesdropper & Read every byte on the path, record it for later & Confidentiality & \ref{sec:ch10-sec}, \ref{sec:ch11-smime}--\ref{sec:ch14-mtls} \\ \hline
-Active attacker (\gls{mitm}) & Change, insert, replay or drop bytes; pretend to be the server or the client & Integrity, authenticity & \ref{sec:ch10-sec}, \ref{sec:ch11-smime}--\ref{sec:ch14-mtls} \\ \hline
+Passive eavesdropper & Read every byte on the path, record it for later & Confidentiality & \ref{sec:ch10-sec}; Vol.~3, ch.~\vthreenum{smime}--\vthreenum{mtls} \\ \hline
+Active attacker (\gls{mitm}) & Change, insert, replay or drop bytes; pretend to be the server or the client & Integrity, authenticity & \ref{sec:ch10-sec}; Vol.~3, ch.~\vthreenum{smime}--\vthreenum{mtls} \\ \hline
 \gls{dos} attacker & Open many connections, send slowly or send too much & Availability & \ref{sec:ch1-net}, \ref{sec:ch6-cs}, \ref{sec:ch7-scale}, \ref{sec:ch10-sec} \\ \hline
 \end{tabular}
 \end{table}
 
-Confidentiality and integrity need cryptography, and Chapter~\ref{sec:ch10-sec} builds a protected channel by hand before Part~III uses the standard one, \gls{tls}. Availability needs limits, and some of them belong in the first program.
+Confidentiality and integrity need cryptography, and Chapter~\ref{sec:ch10-sec} builds a protected channel by hand, and \vthreepart{transport} uses the standard one, \gls{tls}. Availability needs limits, and some of them belong in the first program.
 
 \subsection{First Defensive Habits}
 
@@ -753,21 +753,21 @@ These limits do not make the server secure: anyone who can reach it can still re
 
 \subsection{Bouncy Castle in This Volume}
 
-The cryptography of this volume comes from the \gls{jdk} and from \gls{bc}. The first volume explains the primitives; this volume uses them through the \gls{bc} modules of Table~\ref{tab:ch1-bc}. All of them are published on Maven Central under the group \texttt{org.bouncycastle} with the suffix \texttt{jdk18on} (Java~8 and later), and all were at version 1.87 when this chapter was written.
+The cryptography of this volume comes from the \gls{jdk} and from \gls{bc}. The first volume explains the primitives; this volume and the next use them through the \gls{bc} modules of Table~\ref{tab:ch1-bc}. All of them are published on Maven Central under the group \texttt{org.bouncycastle} with the suffix \texttt{jdk18on} (Java~8 and later), and all were at version 1.87 when this chapter was written.
 
 \begin{table}[H]
-\caption{The Bouncy Castle modules used in this volume}
+\caption{The Bouncy Castle modules used in Volumes 2 and 3}
 \label{tab:ch1-bc}
 \centering
 \begin{tabular}{>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{7.2cm}>{\raggedright\arraybackslash}p{2.8cm}}
 \hline
 \textbf{Artifact} & \textbf{Contents} & \textbf{Chapters} \\ \hline\hline
-\texttt{bcprov-jdk18on} & The \texttt{BC} provider and the lightweight cryptography \gls{api} & \ref{sec:ch10-sec} and later \\ \hline
+\texttt{bcprov-jdk18on} & The \texttt{BC} provider and the lightweight cryptography \gls{api} & \ref{sec:ch10-sec}; Vol.~3 \\ \hline
 \texttt{bcutil-jdk18on} & \gls{asn1} utilities shared by the other modules & With the others \\ \hline
-\texttt{bcpkix-jdk18on} & Certificates, certification requests, \gls{cms}, time-stamps & \ref{sec:ch11-smime}, \ref{sec:ch14-mtls}, \ref{sec:ch19-as2} \\ \hline
-\texttt{bcjmail-jdk18on} & \gls{smime} with Jakarta Mail (\texttt{bcmail} is the variant for the older \texttt{javax.mail}) & \ref{sec:ch11-smime}, \ref{sec:ch18-smtp}, \ref{sec:ch19-as2} \\ \hline
-\texttt{bcpg-jdk18on} & OpenPGP & \ref{sec:ch12-openpgp} \\ \hline
-\texttt{bctls-jdk18on} & The \texttt{BCJSSE} provider and a low-level \gls{tls} \gls{api} & \ref{sec:ch13-tls} and later \\ \hline
+\texttt{bcpkix-jdk18on} & Certificates, certification requests, \gls{cms}, time-stamps & Vol.~3, ch.~\vthreenum{smime}, \vthreenum{mtls}, \vthreenum{as2} \\ \hline
+\texttt{bcjmail-jdk18on} & \gls{smime} with Jakarta Mail (\texttt{bcmail} is the variant for the older \texttt{javax.mail}) & Vol.~3, ch.~\vthreenum{smime}, \vthreenum{smtp}, \vthreenum{as2} \\ \hline
+\texttt{bcpg-jdk18on} & OpenPGP & Vol.~3, ch.~\vthreenum{openpgp} \\ \hline
+\texttt{bctls-jdk18on} & The \texttt{BCJSSE} provider and a low-level \gls{tls} \gls{api} & Vol.~3, ch.~\vthreenum{tls} and later \\ \hline
 \end{tabular}
 \end{table}
 
@@ -825,7 +825,7 @@ SHA3-256 from BC matches FIPS 202: true
 \section{Setting Up the Environment}
 \label{sec:ch1-setup}
 
-The examples need Java~25 and, for the \gls{bc} examples, the jar files of Table~\ref{tab:ch1-bc}; Appendix~\ref{app:installation} gives the Gradle and Maven declarations. Table~\ref{tab:ch1-tools} lists the command-line tools that Part~I uses to watch and test network programs. All of them are free.
+The examples need Java~25 and, for the \gls{bc} examples, the jar files of Table~\ref{tab:ch1-bc}; Appendix~\ref{app:installation} gives the Gradle and Maven declarations. Table~\ref{tab:ch1-tools} lists the command-line tools that this volume uses to watch and test network programs. All of them are free.
 
 \begin{table}[H]
 \caption{Command-line tools for watching and testing network programs}
@@ -843,7 +843,7 @@ Read captures & Wireshark, \texttt{tshark} & Wireshark, \texttt{tshark} & \ref{s
 \end{tabular}
 \end{table}
 
-The programs of Part~I use the loopback interface only, so they run on one machine without a network and give the same results every time.
+The programs of this volume use the loopback interface only, so they run on one machine without a network and give the same results every time.
 
 \section{Choosing}
 \label{sec:ch1-choosing}

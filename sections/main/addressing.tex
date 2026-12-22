@@ -15,7 +15,7 @@
 
 Every connection in this volume starts with two addresses and two ports. Chapter~\ref{sec:ch1-net} used them without looking at them: the server bound to \texttt{127.0.0.1}, the client got port 49194 from the operating system, and \texttt{InetAddress.getLoopbackAddress} hid the rest. This chapter looks at them closely. It reads the address formats from their specifications, writes the prefix arithmetic and the IPv6 text rules by hand, and shows what the Java classes do with addresses, including the places where they surprise. It then follows a name on its way to an address inside the \gls{jvm}, looks at ports and at \gls{nat}, which sits between most clients and their servers, and ends with the security side: an address is not an identity, a check on an address is easy to get wrong, and an address in a log file is personal data that \gls{bc} can help to protect.
 
-Only Java name resolution is covered here. How the \gls{dns} protocol itself works, with its messages, records and caches, is not needed by the protocols of this volume and stays out of Part~I.
+Only Java name resolution is covered here. How the \gls{dns} protocol itself works, with its messages, records and caches, is not needed by the protocols of Volume~3 and stays out of these notes.
 
 The chapter covers:
 \begin{itemize}
@@ -867,24 +867,24 @@ An address reaches a host; a port reaches a program on that host. A \gls{tcp} po
     \item \textbf{user ports}, 1024 to 49\,151, also assigned by \gls{iana}, on request;
     \item \textbf{dynamic ports}, 49\,152 to 65\,535, never assigned, for the operating system to give to clients.
 \end{itemize}
-Table~\ref{tab:ch2-ports} lists the registered ports of the protocols in this volume. The cloud storage services of Part~VII use the \gls{http} ports.
+Table~\ref{tab:ch2-ports} lists the registered ports of the protocols of Volume~3. The cloud storage services of \vthreepart{cloud} use the \gls{http} ports.
 
 \begin{table}[H]
-\caption{Ports of the protocols in this volume (IANA registry)}
+\caption{Ports of the protocols of Volume 3 (IANA registry)}
 \label{tab:ch2-ports}
 \centering
 \begin{tabular}{>{\raggedright\arraybackslash}p{1.4cm}>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}p{6.6cm}>{\raggedright\arraybackslash}p{2.0cm}}
 \hline
 \textbf{Port} & \textbf{Service name} & \textbf{Use} & \textbf{Chapter} \\ \hline\hline
 7 & \texttt{echo} & The echo service, an ancestor of Chapter~1's server & \ref{sec:ch1-net} \\ \hline
-20, 21 & \texttt{ftp-data}, \texttt{ftp} & FTP data and control connections & \ref{sec:ch20-ftp} \\ \hline
-22 & \texttt{ssh} & \gls{ssh}, which carries SFTP & \ref{sec:ch22-sftp} \\ \hline
-25 & \texttt{smtp} & Mail relay between servers & \ref{sec:ch18-smtp} \\ \hline
-80 & \texttt{http} & \gls{http} without \gls{tls} & \ref{sec:ch15-http} \\ \hline
-443 & \texttt{https} & \gls{http} over \gls{tls}; AS2, REST and the cloud \glspl{api} & \ref{sec:ch16-https} \\ \hline
-465 & \texttt{submissions} & Mail submission over \gls{tls} & \ref{sec:ch18-smtp} \\ \hline
-587 & \texttt{submission} & Mail submission, upgraded with STARTTLS & \ref{sec:ch18-smtp} \\ \hline
-990 & \texttt{ftps} & FTP control over implicit \gls{tls} & \ref{sec:ch21-ftps} \\ \hline
+20, 21 & \texttt{ftp-data}, \texttt{ftp} & FTP data and control connections & Vol.~3, \vthreenum{ftp} \\ \hline
+22 & \texttt{ssh} & \gls{ssh}, which carries SFTP & Vol.~3, \vthreenum{sftp} \\ \hline
+25 & \texttt{smtp} & Mail relay between servers & Vol.~3, \vthreenum{smtp} \\ \hline
+80 & \texttt{http} & \gls{http} without \gls{tls} & Vol.~3, \vthreenum{http} \\ \hline
+443 & \texttt{https} & \gls{http} over \gls{tls}; AS2, REST and the cloud \glspl{api} & Vol.~3, \vthreenum{https} \\ \hline
+465 & \texttt{submissions} & Mail submission over \gls{tls} & Vol.~3, \vthreenum{smtp} \\ \hline
+587 & \texttt{submission} & Mail submission, upgraded with STARTTLS & Vol.~3, \vthreenum{smtp} \\ \hline
+990 & \texttt{ftps} & FTP control over implicit \gls{tls} & Vol.~3, \vthreenum{ftps} \\ \hline
 \end{tabular}
 \end{table}
 
@@ -943,7 +943,7 @@ port 80 on wildcard: bound
 \end{minted}
 \end{listing}
 
-Listing~\ref{lst:ch2-ports-output} confirms the behaviour: as an ordinary user, port 80 was refused on \texttt{127.0.0.1} and accepted on the wildcard address. It also shows that the five ports came out in sequence. A predictable port helps an attacker who is not on the path and tries to inject packets into a connection, because the attacker must guess the whole 4-tuple; \gls{rfc}~6056 (\emph{Recommendations for Transport-Protocol Port Randomization}) recommends choosing ephemeral ports so that they are hard to guess. For the security of the protocols in this volume, a port number proves nothing: a privileged port no longer shows that a trusted program is listening, and an unprivileged port can host anything. Authentication comes from cryptography, as in Chapters~\ref{sec:ch10-sec} and~\ref{sec:ch14-mtls}.
+Listing~\ref{lst:ch2-ports-output} confirms the behaviour: as an ordinary user, port 80 was refused on \texttt{127.0.0.1} and accepted on the wildcard address. It also shows that the five ports came out in sequence. A predictable port helps an attacker who is not on the path and tries to inject packets into a connection, because the attacker must guess the whole 4-tuple; \gls{rfc}~6056 (\emph{Recommendations for Transport-Protocol Port Randomization}) recommends choosing ephemeral ports so that they are hard to guess. For the security of the protocols of Volume~3, a port number proves nothing: a privileged port no longer shows that a trusted program is listening, and an unprivileged port can host anything. Authentication comes from cryptography, as in Chapter~\ref{sec:ch10-sec} and in \vthree{mtls}.
 
 \subsection{Socket Addresses}
 
@@ -979,7 +979,7 @@ The router keeps one entry per connection and translates the replies back. A pac
 Address translation has five consequences for the programs of this volume.
 \begin{itemize}
     \item \textbf{The server sees the translator.} \texttt{getRemoteSocketAddress} returns the outside address and port of the router, not the client's. With a \gls{cgn}, one address stands for many unrelated users, so blocking or rate-limiting by address hits innocent users, and an allow-list entry admits strangers.
-    \item \textbf{The client cannot be reached.} Nothing can connect to a host behind a translator unless it has opened the connection itself. This is why every protocol in this volume has the client connect to the server, and why FTP, whose classic active mode has the server connect back to the client, needs its passive mode (Chapter~\ref{sec:ch20-ftp}).
+    \item \textbf{The client cannot be reached.} Nothing can connect to a host behind a translator unless it has opened the connection itself. This is why every protocol of Volume~3 has the client connect to the server, and why FTP, whose classic active mode has the server connect back to the client, needs its passive mode (\vthree{ftp}).
     \item \textbf{Entries expire.} The router forgets an entry after a period of silence. \gls{rfc}~5382 (\emph{NAT Behavioral Requirements for TCP}) requires at least 2 hours and 4 minutes for an established connection (REQ-5), but real devices often use less: an Amazon \gls{vpc} \gls{nat} gateway, for example, drops a connection after 350 seconds of silence and answers the next packet with a reset. An idle connection then dies without either end knowing. Chapter~\ref{sec:ch3-tcp} shows how keep-alive probes prevent this, and Chapter~\ref{sec:ch6-cs} how connection pools must expire idle connections before the network does.
     \item \textbf{Addresses inside the payload break.} A protocol that writes an address or port into its messages, as FTP does, sends a private address that the other side cannot use.
     \item \textbf{Ports run out.} One outside address offers about 64\,000 ports per destination, shared by every host behind it.
@@ -992,7 +992,7 @@ IPv6 has enough addresses to make translation unnecessary, but a stateful firewa
 
 \subsection{What an Address Proves}
 
-A server learns the address of a client from the packets it receives. Chapter~\ref{sec:ch3-tcp} shows that the \gls{tcp} handshake makes it hard for an attacker who is not on the path to forge a whole connection from another address, but that is all an address proves: that the replies of the server reached someone at that address. It does not identify a person or a program. Behind a \gls{nat} or a \gls{cgn}, many users share one address; behind a proxy or a \gls{vpn}, the address belongs to the proxy; IPv6 temporary addresses change daily; and the reverse \gls{dns} name of an address is chosen by whoever controls that address block. An address-based allow-list is a useful extra layer that reduces exposure, not authentication. The protocols of this volume authenticate with keys: a hand-built channel in Chapter~\ref{sec:ch10-sec}, \gls{tls} in Chapter~\ref{sec:ch13-tls}, and client certificates in Chapter~\ref{sec:ch14-mtls}.
+A server learns the address of a client from the packets it receives. Chapter~\ref{sec:ch3-tcp} shows that the \gls{tcp} handshake makes it hard for an attacker who is not on the path to forge a whole connection from another address, but that is all an address proves: that the replies of the server reached someone at that address. It does not identify a person or a program. Behind a \gls{nat} or a \gls{cgn}, many users share one address; behind a proxy or a \gls{vpn}, the address belongs to the proxy; IPv6 temporary addresses change daily; and the reverse \gls{dns} name of an address is chosen by whoever controls that address block. An address-based allow-list is a useful extra layer that reduces exposure, not authentication. Network protocols authenticate with keys: a hand-built channel in Chapter~\ref{sec:ch10-sec}, \gls{tls} in \vthree{tls}, and client certificates in \vthree{mtls}.
 
 \subsection{Server-Side Request Forgery}
 
@@ -1108,7 +1108,7 @@ rebind.test: checked 203.0.113.12, a second lookup gives 127.0.0.1
 
 Listing~\ref{lst:ch2-safe-output} shows each rule at work. The decimal form \texttt{2130706433} is caught because the check runs on the parsed address. The last line shows the rebinding: the check saw a public address, and a second lookup, as \texttt{new Socket("rebind.test", port)} would make, gives the loopback address. Connecting to the returned \texttt{InetAddress} avoids it.
 
-The line for \texttt{0177.0.0.1} needs a closer look. Java reads it as the public address \texttt{177.0.0.1} and allows it, which is correct as long as Java makes the connection. If the program passes the original text to another component, such as a command-line tool, a proxy written in C or a library that uses \texttt{inet\_addr}, that component reads \texttt{127.0.0.1} (Section~\ref{sec:ch2-parsers}). Two rules close this gap: pass on the checked address in its canonical form, never the user's text, and reject IPv4 literals whose canonical form differs from the text, which catches octal, hexadecimal and shortened forms. The same applies to the other layers that a real request crosses, such as \gls{http} redirects, which must be checked again (Chapter~\ref{sec:ch15-http}). The OWASP \gls{ssrf} prevention cheat sheet in Further Reading lists more cases.
+The line for \texttt{0177.0.0.1} needs a closer look. Java reads it as the public address \texttt{177.0.0.1} and allows it, which is correct as long as Java makes the connection. If the program passes the original text to another component, such as a command-line tool, a proxy written in C or a library that uses \texttt{inet\_addr}, that component reads \texttt{127.0.0.1} (Section~\ref{sec:ch2-parsers}). Two rules close this gap: pass on the checked address in its canonical form, never the user's text, and reject IPv4 literals whose canonical form differs from the text, which catches octal, hexadecimal and shortened forms. The same applies to the other layers that a real request crosses, such as \gls{http} redirects, which must be checked again (\vthree{http}). The OWASP \gls{ssrf} prevention cheat sheet in Further Reading lists more cases.
 
 \subsection{Addresses in Logs, with Bouncy Castle}
 
