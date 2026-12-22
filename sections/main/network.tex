@@ -1,2 +1,907 @@
 \chapter{Getting Started with Network Programming}
 \label{sec:ch1-net}
+
+% ---- Styles for the diagrams of this chapter ----
+\tikzset{
+  dbox/.style={draw,rounded corners=2pt,minimum height=0.75cm,minimum width=1.9cm,align=center,font=\small},
+  ddata/.style={dbox,fill=green!15},
+  dkey/.style={dbox,fill=yellow!30},
+  dfn/.style={dbox,fill=blue!15,thick},
+  dout/.style={dbox,fill=orange!20},
+  dgray/.style={dbox,fill=gray!15},
+  hdr/.style={draw,minimum height=0.65cm,align=center,font=\scriptsize,inner sep=1pt},
+}
+
+Every protocol in this volume, from \gls{smime} to the cloud storage \glspl{api}, ends up as bytes written to a socket and read from another socket on a different machine. Before the protocols can be studied in detail, the reader needs a clear picture of what happens below them: how data crosses a network, what a socket is, which Java classes reach it, and what can go wrong on the first connection. This chapter gives that picture and opens Part~I, which goes from the first socket to a channel protected with \gls{bc}.
+
+Figure~\ref{fig:ch1-map} shows how Part~I prepares the protocol parts. The ten chapters of Part~I are not a general course in networking: they cover only what the protocols of Parts~II to~VII need, and all of those run over \gls{tcp}.
+
+\begin{figure}[H]
+\caption{The chapters of Part I and the protocol parts that build on them}
+\label{fig:ch1-map}
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  \foreach \t [count=\i from 0] in {Message-level\\security, Transport\\security, HTTP, Mail and\\AS2, File\\transfer, Cloud\\storage}
+    \node[dfn, minimum width=2.15cm, minimum height=1.05cm, font=\scriptsize] at (\i*2.4,3.2) {\t};
+  \node[font=\small\bfseries] at (6,4.25) {Parts II to VII: the protocols};
+  \draw[-{Stealth[length=6pt]}, very thick, gray] (6,1.75) -- (6,2.55)
+    node[midway, right, font=\scriptsize, text=black] {build on};
+  \foreach \t [count=\i from 0] in {1 Getting\\started, 2 Network\\addressing, 3 TCP sockets\\in depth, 4 Buffers\\and framing, 5 NIO}
+    \node[ddata, minimum width=2.15cm, minimum height=1.05cm, font=\scriptsize] at (\i*2.4+1.2,0.95) {\t};
+  \foreach \t [count=\i from 0] in {6 Client/server\\and pools, 7 Network\\scalability, 8 Debugging, 9 Interop-\\erability, 10 Security\\with BC}
+    \node[ddata, minimum width=2.15cm, minimum height=1.05cm, font=\scriptsize] at (\i*2.4+1.2,-0.35) {\t};
+  \node[font=\small\bfseries] at (6,-1.3) {Part I: Foundations};
+\end{tikzpicture}
+\end{figure}
+
+The chapter covers:
+\begin{itemize}
+    \item the layers of the Internet and how a message is wrapped on its way down (Section~\ref{sec:ch1-layers});
+    \item the client/server model and the socket abstraction that every operating system offers (Section~\ref{sec:ch1-sockets});
+    \item the map of the Java networking \glspl{api}, and which chapter covers each class (Section~\ref{sec:ch1-apis});
+    \item a first client and server, tested against \texttt{nc} and observed with the tools of the operating system (Sections~\ref{sec:ch1-echo} and~\ref{sec:ch1-watch});
+    \item serving more than one client, and the three ways a first connection fails (Sections~\ref{sec:ch1-many} and~\ref{sec:ch1-fail});
+    \item the threats that the rest of the volume answers, the \gls{bc} modules it uses, and the first defensive habits (Section~\ref{sec:ch1-security}).
+\end{itemize}
+
+\section{How Data Crosses a Network}
+\label{sec:ch1-layers}
+
+\subsection{Layers}
+
+A network is built in layers. Each layer offers a service to the layer above it and uses the service of the layer below, so that a program that sends a message does not need to know whether the bits travel on copper, on fibre or over the air. Two models describe these layers. The \gls{osi} reference model, published by \gls{iso} in 1984, has seven layers and is the vocabulary that most textbooks use. The Internet model, written down in \gls{rfc}~1122 (\emph{Requirements for Internet Hosts}, 1989), has four layers and is the one that the Internet actually implements. Table~\ref{tab:ch1-models} compares them.
+
+\begin{table}[H]
+\caption{The OSI reference model and the Internet model}
+\label{tab:ch1-models}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{1.0cm}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{6.6cm}}
+\hline
+\textbf{OSI} & \textbf{OSI layer} & \textbf{Internet layer} & \textbf{Examples in this volume} \\ \hline\hline
+7 & Application & Application & \gls{smtp}, AS2, FTP, REST, cloud storage \\ \hline
+6 & Presentation & Application & \gls{cms}, OpenPGP, character sets \\ \hline
+5 & Session & Application & \gls{tls} sessions, FTP control and data connections \\ \hline
+4 & Transport & Transport & \gls{tcp} \\ \hline
+3 & Network & Internet & \gls{ip}, versions 4 and 6 \\ \hline
+2 & Data link & Link & Ethernet, Wi-Fi, the loopback interface \\ \hline
+1 & Physical & Link & Cables, radio \\ \hline
+\end{tabular}
+\end{table}
+
+The three upper layers of the \gls{osi} model have no separate place in the Internet: the application does all of their work. This is why \gls{tls} is hard to place. It sits on top of \gls{tcp} and below the application protocol, so it is often drawn as a layer of its own, as in Figure~\ref{fig:ch1-stack}.
+
+\subsection{Encapsulation}
+
+When a Java program writes bytes to a socket, each layer below wraps them with its own header, as Figure~\ref{fig:ch1-encap} shows. \gls{tcp} adds a header of 20 to 60 bytes with the ports, the sequence numbers and the flags. \gls{ip} adds 20 bytes (version~4, without options) or 40 bytes (version~6) with the addresses. Ethernet adds 14 bytes in front and a 4-byte checksum at the end. The receiver removes the headers in reverse order, and its program reads only the bytes that the sender wrote.
+
+\begin{figure}[H]
+\caption{Encapsulation of application data on its way down the layers}
+\label{fig:ch1-encap}
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  % application
+  \node[hdr, fill=green!15, minimum width=5.0cm, anchor=west] at (6.0,3.0) {application data};
+  \node[font=\small, anchor=east] at (2.0,3.0) {Application};
+  % transport
+  \node[hdr, fill=yellow!30, minimum width=1.8cm, anchor=west] (t1) at (4.2,2.0) {TCP header\\20--60 B};
+  \node[hdr, fill=green!15, minimum width=5.0cm, anchor=west] at (6.0,2.0) {data};
+  \node[font=\small, anchor=east] at (2.0,2.0) {Transport};
+  % internet
+  \node[hdr, fill=orange!20, minimum width=1.8cm, anchor=west] at (2.4,1.0) {IP header\\20 or 40 B};
+  \node[hdr, fill=yellow!30, minimum width=1.8cm, anchor=west] at (4.2,1.0) {TCP\\header};
+  \node[hdr, fill=green!15, minimum width=5.0cm, anchor=west] at (6.0,1.0) {data};
+  \node[font=\small, anchor=east] at (2.0,1.0) {Internet};
+  % link
+  \node[hdr, fill=blue!15, minimum width=1.4cm, anchor=west] at (1.0,0.0) {Ethernet\\14 B};
+  \node[hdr, fill=orange!20, minimum width=1.8cm, anchor=west] at (2.4,0.0) {IP\\header};
+  \node[hdr, fill=yellow!30, minimum width=1.8cm, anchor=west] at (4.2,0.0) {TCP\\header};
+  \node[hdr, fill=green!15, minimum width=5.0cm, anchor=west] at (6.0,0.0) {data};
+  \node[hdr, fill=blue!15, minimum width=1.0cm, anchor=west] at (11.0,0.0) {FCS\\4 B};
+  \node[font=\small, anchor=east] at (0.9,0.0) {Link};
+  \draw[decorate,decoration={brace,mirror,amplitude=4pt}] (2.4,-0.45) -- (11.0,-0.45)
+    node[midway,below=5pt,font=\scriptsize] {at most 1500 bytes on Ethernet (the MTU)};
+\end{tikzpicture}
+\end{figure}
+
+The sizes have practical consequences. On an Ethernet link, the \gls{ip} packet can carry at most 1500 bytes, the \gls{mtu}, so a \gls{tcp} segment with plain IPv4 and \gls{tcp} headers carries at most 1460 bytes of data. A program that writes one megabyte does not send one packet: \gls{tcp} splits the stream into hundreds of segments and the receiver joins them again. Chapter~\ref{sec:ch3-tcp} looks at the segments, and Chapter~\ref{sec:ch4-buffers} explains why a single \texttt{read} never matches a single \texttt{write}.
+
+\subsection{Packets and Streams}
+
+\gls{ip} delivers packets on a best-effort basis: a packet can be lost, duplicated, delayed or delivered out of order, and nothing in the \gls{ip} layer tells the sender. Routers between the two hosts forward each packet on its own, and two packets of the same conversation can take different paths.
+
+\gls{tcp} builds a reliable, ordered byte stream on top of these packets. It numbers every byte, acknowledges what arrived, sends again what was lost, puts the bytes back in order, and slows the sender down when the receiver or the network cannot keep up. A program that uses \gls{tcp} sees none of this: it writes bytes at one end and reads the same bytes, in the same order, at the other end. What it does see is that the stream has no message boundaries, that a connection can stall, and that a peer can disappear without notice. These three facts shape most of Part~I.
+
+\subsection{Where the Protocols of This Volume Sit}
+
+Figure~\ref{fig:ch1-stack} places the protocols of this volume on the Internet layers. All of them use \gls{tcp}. Some protect the connection (\gls{tls}, and \gls{ssh} for SFTP), and others protect a message that can travel over any connection (\gls{cms} and OpenPGP).
+
+\begin{figure}[H]
+\caption{The protocols of this volume on the layers of the Internet model}
+\label{fig:ch1-stack}
+\centering
+\begin{tikzpicture}[node distance=0.32cm]
+  \node[dfn, minimum width=10.5cm, text width=10.2cm] (app) {Application: SMTP, AS2, FTP, REST, S3, Google Cloud Storage, Google Drive\\
+    message protection: CMS and S/MIME, OpenPGP};
+  \node[dkey, minimum width=10.5cm, below=of app] (sec) {Connection protection: TLS 1.3, mutual TLS, SSH (for SFTP)};
+  \node[ddata, minimum width=10.5cm, below=of sec] (trn) {Transport: TCP};
+  \node[dout, minimum width=10.5cm, below=of trn] (net) {Internet: IPv4, IPv6};
+  \node[dgray, minimum width=10.5cm, below=of net] (lnk) {Link: Ethernet, Wi-Fi, loopback};
+  \foreach \a/\b in {app/sec, sec/trn, trn/net, net/lnk}
+    \draw[-{Stealth[length=5pt]}, thick] (\a.south) -- (\b.north);
+\end{tikzpicture}
+\end{figure}
+
+\section{The Client/Server Model and the Socket Abstraction}
+\label{sec:ch1-sockets}
+
+\subsection{Clients and Servers}
+
+Almost every protocol in this volume follows the client/server model. A server is a program that waits at a known address and port for connections. A client is a program that knows that address and starts the connection. After the connection is open, both sides can send and receive, but the roles stay: the server answers many clients, and each client talks to one server at a time. An \gls{smtp} server waits on port 25 or 587, an \gls{http} server on port 80 or 443, an FTP server on port 21; the client finds the address, connects, and speaks the protocol of the port.
+
+\subsection{Sockets}
+
+The programming interface to \gls{tcp} was designed at the University of California, Berkeley, and first shipped with 4.2~\gls{bsd} Unix in 1983. These \emph{Berkeley sockets} were later standardised by \gls{posix}, and every operating system now offers them, including Windows (as Winsock). A socket is one end of a communication channel. To the operating system it is a kernel object, reached through a small integer handle, the \gls{fd}, in the same table as open files. This is why a server that forgets to close its sockets eventually fails with ``too many open files'': Chapter~\ref{sec:ch3-tcp} shows how to find and fix such a leak.
+
+Table~\ref{tab:ch1-calls} lists the system calls of the socket interface and the Java code that makes them. Java hides some of them inside constructors: \texttt{new ServerSocket(port)} makes the \texttt{socket}, \texttt{bind} and \texttt{listen} calls at once.
+
+\begin{table}[H]
+\caption{The socket system calls and the Java code that makes them}
+\label{tab:ch1-calls}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{1.9cm}>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}p{6.6cm}}
+\hline
+\textbf{Call} & \textbf{What it does} & \textbf{Java} \\ \hline\hline
+\texttt{socket} & Creates the kernel object and returns its descriptor & \texttt{new Socket()}, \texttt{new ServerSocket()}, \texttt{SocketChannel.open()} \\ \hline
+\texttt{bind} & Gives the socket a local address and port & \texttt{ServerSocket.bind}, \texttt{Socket.bind}, or the constructor \\ \hline
+\texttt{listen} & Turns the socket into a server socket with a queue of waiting connections & The \texttt{ServerSocket} constructor or \texttt{bind}, with the backlog argument \\ \hline
+\texttt{accept} & Takes a finished connection from the queue and returns a new socket for it & \texttt{ServerSocket.accept()} \\ \hline
+\texttt{connect} & Starts the connection to a server & \texttt{Socket.connect(address, timeout)} \\ \hline
+\texttt{read}, \texttt{recv} & Reads the bytes that have arrived & \texttt{InputStream.read} of \texttt{getInputStream()} \\ \hline
+\texttt{write}, \texttt{send} & Hands bytes to the kernel to send & \texttt{OutputStream.write} of \texttt{getOutputStream()} \\ \hline
+\texttt{shutdown} & Closes one direction of the connection & \texttt{shutdownOutput()}, \texttt{shutdownInput()} \\ \hline
+\texttt{close} & Releases the socket and its descriptor & \texttt{close()}, or try-with-resources \\ \hline
+\end{tabular}
+\end{table}
+
+Figure~\ref{fig:ch1-calls} shows the order of the calls on both sides. The server calls \texttt{accept} and waits. The client's \texttt{connect} starts the \gls{tcp} handshake, and when the handshake ends, the kernel of the server puts the new connection in the queue, where \texttt{accept} finds it. From then on, both sides read and write until one of them closes.
+
+\begin{figure}[H]
+\caption{The socket calls of a server and a client, in order}
+\label{fig:ch1-calls}
+\centering
+\begin{tikzpicture}[x=1cm,y=0.78cm, call/.style={dbox, minimum width=2.6cm, minimum height=0.46cm, inner sep=1pt, font=\small\ttfamily}]
+  \node[font=\bfseries] at (0,0.8) {Server};
+  \node[font=\bfseries] at (9,0.8) {Client};
+  \node[call, fill=blue!15] (ss) at (0,0) {socket()};
+  \node[call, fill=blue!15] (sb) at (0,-0.9) {bind()};
+  \node[call, fill=blue!15] (sl) at (0,-1.8) {listen()};
+  \node[call, fill=blue!15] (sa) at (0,-2.7) {accept()};
+  \node[call, fill=green!15] (sr) at (0,-4.5) {read()};
+  \node[call, fill=green!15] (sw) at (0,-5.4) {write()};
+  \node[call, fill=gray!15] (sc) at (0,-7.2) {close()};
+  \node[call, fill=blue!15] (cs) at (9,-1.8) {socket()};
+  \node[call, fill=orange!20] (cc) at (9,-2.7) {connect()};
+  \node[call, fill=green!15] (cw) at (9,-3.6) {write()};
+  \node[call, fill=green!15] (cr) at (9,-6.3) {read()};
+  \node[call, fill=gray!15] (cl) at (9,-7.2) {close()};
+  \foreach \a/\b in {ss/sb, sb/sl, sl/sa, sa/sr, sr/sw, sw/sc, cs/cc, cc/cw, cw/cr, cr/cl}
+    \draw[-{Stealth[length=4pt]}] (\a) -- (\b);
+  \draw[-{Stealth[length=5pt]}, thick, dashed] (cc.west) -- (sa.east)
+    node[midway, above, font=\scriptsize] {handshake (Chapter 3)};
+  \draw[-{Stealth[length=5pt]}, thick] (cw.west) -- (sr.east)
+    node[midway, above, font=\scriptsize] {request bytes};
+  \draw[-{Stealth[length=5pt]}, thick] (sw.east) -- (cr.west)
+    node[midway, above, font=\scriptsize] {reply bytes};
+\end{tikzpicture}
+\end{figure}
+
+\subsection{What Identifies a Connection}
+
+A connection is identified by four values: the local address, the local port, the remote address and the remote port. The server's port is fixed and known, and the client's port is chosen by the operating system from the \emph{ephemeral} range when it connects. Because the client ports differ, one server port can hold thousands of connections at once, all from the same client machine if needed. Chapter~\ref{sec:ch2-addr} covers addresses and port ranges, and Section~\ref{sec:ch1-watch} shows these four values on a real connection.
+
+\section{The Java Networking APIs}
+\label{sec:ch1-apis}
+
+\subsection{A Map of the Classes}
+
+The \gls{jdk} reaches the socket interface through four packages. Table~\ref{tab:ch1-apis} lists the classes that Part~I uses and the chapter that covers each in detail. Classes for protocols of later parts, such as the \gls{http} client and the \gls{tls} sockets, are left to their chapters.
+
+\begin{table}[H]
+\caption{The Java networking classes used in Part I}
+\label{tab:ch1-apis}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{5.4cm}>{\raggedright\arraybackslash}p{5.6cm}>{\raggedright\arraybackslash}p{2.0cm}}
+\hline
+\textbf{Classes} & \textbf{Purpose} & \textbf{Chapter} \\ \hline\hline
+\multicolumn{3}{l}{\textbf{Package \texttt{java.net}}} \\ \hline
+\texttt{Socket}, \texttt{ServerSocket} & Blocking \gls{tcp} client and server sockets & \ref{sec:ch1-net}, \ref{sec:ch3-tcp} \\ \hline
+\texttt{InetAddress}, \texttt{Inet4Address}, \texttt{Inet6Address} & \gls{ip} addresses and name resolution & \ref{sec:ch2-addr} \\ \hline
+\texttt{InetSocketAddress} & An address and a port & \ref{sec:ch2-addr} \\ \hline
+\texttt{NetworkInterface} & The interfaces of the machine and their addresses & \ref{sec:ch2-addr} \\ \hline
+\texttt{SocketOption}, \texttt{StandardSocketOptions} & Typed socket options & \ref{sec:ch3-tcp} \\ \hline
+\multicolumn{3}{l}{\textbf{Module \texttt{jdk.net}}} \\ \hline
+\texttt{ExtendedSocketOptions} & Options of some systems only, such as the keep-alive timers & \ref{sec:ch3-tcp} \\ \hline
+\multicolumn{3}{l}{\textbf{Package \texttt{java.nio.channels}}} \\ \hline
+\texttt{SocketChannel}, \texttt{ServerSocketChannel} & Sockets as channels, blocking or not & \ref{sec:ch5-nio} \\ \hline
+\texttt{Selector}, \texttt{SelectionKey} & One thread watching many channels & \ref{sec:ch5-nio} \\ \hline
+\texttt{AsynchronousSocketChannel} & Operations that complete later, with a callback or a \texttt{Future} & \ref{sec:ch5-nio} \\ \hline
+\multicolumn{3}{l}{\textbf{Package \texttt{javax.net}}} \\ \hline
+\texttt{SocketFactory}, \texttt{ServerSocketFactory} & Factories that let a program swap plain sockets for \gls{tls} sockets & \ref{sec:ch13-tls} \\ \hline
+\end{tabular}
+\end{table}
+
+\subsection{How the APIs Grew}
+
+The Java networking \glspl{api} grew in steps, and the older classes were never removed. Knowing the steps helps when reading older code and explains why the same job can be done in more than one way.
+
+\begin{itemize}
+    \item \textbf{JDK 1.0 (1996).} The \texttt{java.net} package, with \texttt{Socket}, \texttt{ServerSocket} and \texttt{InetAddress}. Every call blocks the thread that makes it.
+    \item \textbf{J2SE 1.4 (2002).} \gls{nio} (\gls{jsr}~51) adds buffers, channels and selectors, so that one thread can serve many connections without blocking.
+    \item \textbf{Java 7 (2011).} NIO.2 (\gls{jsr}~203) adds asynchronous channels and the typed socket options \texttt{SocketOption} and \texttt{StandardSocketOptions}.
+    \item \textbf{JDK 13 (2019).} \gls{jep}~353 reimplements \texttt{Socket} and \texttt{ServerSocket} on top of the \gls{nio} code (the class \texttt{NioSocketImpl} replaces \texttt{PlainSocketImpl}). The \gls{api} does not change, but the old and new styles now share one implementation.
+    \item \textbf{JDK 18 (2022).} \gls{jep}~418 adds a service-provider interface for name resolution, so that a program can replace the resolver of the operating system (Chapter~\ref{sec:ch2-addr}).
+    \item \textbf{JDK 21 (2023).} \gls{jep}~444 makes virtual threads final. A virtual thread that blocks on a socket releases its carrier thread, so blocking code scales again (Section~\ref{sec:ch1-many} and Chapter~\ref{sec:ch7-scale}).
+\end{itemize}
+
+The examples of this volume run on Java~25. With virtual threads, the simple blocking classes of 1996 are again the best place to start, and they are the classes of this chapter.
+
+\section{A First Client and Server}
+\label{sec:ch1-echo}
+
+\subsection{An Echo Server}
+
+The first program is an echo server: it reads lines from a client and sends each one back with the prefix \texttt{echo:}. Listing~\ref{lst:ch1-server} shows it. The comments name the system calls of Table~\ref{tab:ch1-calls} that each line makes.
+
+The server binds to the loopback address, \texttt{127.0.0.1}, which only programs on the same machine can reach. The second argument of the \texttt{ServerSocket} constructor, 50, is the backlog: how many finished connections the kernel may keep waiting for \texttt{accept}. The loop serves one client at a time. For each client, \texttt{serve} wraps the byte streams of the socket in a reader and a writer for \gls{utf8} text, and \texttt{readLine} returns \texttt{null} when the client closes its side of the connection. The try-with-resources block closes the client socket in every case, including when an exception is thrown.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A line-echo server that serves one client at a time}
+\label{lst:ch1-server}
+\begin{minted}{java}
+package com.net.ch1;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.PrintWriter;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+
+/** A line-echo server that serves one client at a time. */
+public class EchoServer {
+
+    public static void main(String[] args) throws IOException {
+        int port = args.length > 0 ? Integer.parseInt(args[0]) : 7070;
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        // socket() + bind() + listen(), with a backlog of 50 connections
+        try (ServerSocket server = new ServerSocket(port, 50, loopback)) {
+            System.out.println("Listening on " + server.getLocalSocketAddress());
+            while (true) {
+                // accept() blocks until a client has completed the handshake
+                try (Socket client = server.accept()) {
+                    System.out.println("Accepted " + client.getRemoteSocketAddress()
+                            + " on " + client.getLocalSocketAddress());
+                    int lines = serve(client);
+                    System.out.println("Closed after " + lines + " line(s)");
+                }
+            }
+        }
+    }
+
+    static int serve(Socket client) throws IOException {
+        BufferedReader in = new BufferedReader(new InputStreamReader(
+                client.getInputStream(), StandardCharsets.UTF_8));
+        PrintWriter out = new PrintWriter(client.getOutputStream(), true,
+                StandardCharsets.UTF_8);
+        int lines = 0;
+        String line;
+        while ((line = in.readLine()) != null) {   // null: the client closed
+            out.println("echo: " + line);
+            lines++;
+        }
+        return lines;
+    }
+}
+\end{minted}
+
+\subsection{An Echo Client}
+
+The client in Listing~\ref{lst:ch1-client} takes the host, the port and the lines to send as arguments. Two details matter from the first program on. First, it uses \texttt{connect} with a timeout of two seconds instead of the constructor \texttt{new Socket(host, port)}, which waits as long as the operating system lets it. Second, \texttt{setSoTimeout} limits every \texttt{read} to five seconds, so a server that never answers cannot block the client forever. Section~\ref{sec:ch1-fail} shows what happens without these limits.
+
+\begin{listing}[H]
+\caption{A line-echo client with connect and read timeouts}
+\label{lst:ch1-client}
+\begin{minted}{java}
+package com.net.ch1;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.PrintWriter;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+
+/** Sends each argument after host and port as a line and prints the reply. */
+public class EchoClient {
+
+    public static void main(String[] args) throws IOException {
+        String host = args[0];
+        int port = Integer.parseInt(args[1]);
+        try (Socket socket = new Socket()) {                // socket()
+            socket.connect(new InetSocketAddress(host, port), 2_000); // connect()
+            socket.setSoTimeout(5_000);                     // limit for each read
+            System.out.println("Connected " + socket.getLocalSocketAddress()
+                    + " -> " + socket.getRemoteSocketAddress());
+            BufferedReader in = new BufferedReader(new InputStreamReader(
+                    socket.getInputStream(), StandardCharsets.UTF_8));
+            PrintWriter out = new PrintWriter(socket.getOutputStream(), true,
+                    StandardCharsets.UTF_8);
+            for (int i = 2; i < args.length; i++) {
+                out.println(args[i]);                       // write()
+                System.out.println("Reply: " + in.readLine()); // read()
+            }
+        }                                                   // close()
+    }
+}
+\end{minted}
+\end{listing}
+
+Listing~\ref{lst:ch1-run} shows a run, with the server in one terminal and the client in another. The server prints the address of each client. The client's port, 49194, was not chosen by the program: the operating system took it from the ephemeral range.
+
+\begin{listing}[H]
+\caption{Output of EchoServer and EchoClient (Java 25.0.5.1, macOS)}
+\label{lst:ch1-run}
+\begin{minted}[linenos=false]{text}
+$ java com.net.ch1.EchoServer 7070
+Listening on localhost/127.0.0.1:7070
+Accepted /127.0.0.1:49194 on /127.0.0.1:7070
+Closed after 2 line(s)
+
+$ java com.net.ch1.EchoClient 127.0.0.1 7070 "hello, network" "second line"
+Connected /127.0.0.1:49194 -> /127.0.0.1:7070
+Reply: echo: hello, network
+Reply: echo: second line
+\end{minted}
+\end{listing}
+
+\subsection{Talking to netcat}
+
+A protocol is defined by the bytes on the wire, not by the program that sends them. The tool \texttt{nc} (netcat) opens a \gls{tcp} connection and copies its standard input to the socket and the socket to its standard output, so it can play either side of a text protocol. Listing~\ref{lst:ch1-nc} uses it first as a client of the Java server, then as a server for the Java client. Both work, because both sides agree on the only rule of this protocol: lines of \gls{utf8} text that end with a line feed. Chapter~\ref{sec:ch9-interop} studies what happens when two sides agree less well.
+
+\begin{listing}[H]
+\caption{netcat as a client of EchoServer, and as a server for EchoClient (macOS)}
+\label{lst:ch1-nc}
+\begin{minted}[linenos=false]{text}
+$ printf 'from netcat\n' | nc -w 1 127.0.0.1 7070
+echo: from netcat
+
+$ printf 'hello from netcat\n' | nc -l 127.0.0.1 7072     # first terminal
+hello from Java
+$ java com.net.ch1.EchoClient 127.0.0.1 7072 "hello from Java"
+Connected /127.0.0.1:49197 -> /127.0.0.1:7072
+Reply: hello from netcat
+\end{minted}
+\end{listing}
+
+\section{Watching the Connection}
+\label{sec:ch1-watch}
+
+A connection is state in the kernel of both machines, and the operating system can show it. Listing~\ref{lst:ch1-lsof} lists the sockets of port 7070 while an \texttt{nc} client is connected to the echo server. \texttt{lsof} shows them as open files of their processes: the Java server has descriptor 5 for the listening socket and descriptor 6 for the accepted connection, and \texttt{nc} has descriptor 3 for its end. The options \texttt{-n} and \texttt{-P} print numbers instead of names, so that \texttt{lsof} does not resolve addresses or ports.
+
+\begin{listing}[H]
+\caption{The sockets of port 7070 seen by lsof and netstat while a client is connected (macOS)}
+\label{lst:ch1-lsof}
+\begin{minted}[linenos=false]{text}
+$ lsof -iTCP:7070 -n -P
+COMMAND   PID   USER   FD   TYPE  ...  NAME
+java    59720 sergio    5u  IPv6  ...  TCP 127.0.0.1:7070 (LISTEN)
+java    59720 sergio    6u  IPv6  ...  TCP 127.0.0.1:7070->127.0.0.1:49196 (ESTABLISHED)
+nc      59866 sergio    3u  IPv4  ...  TCP 127.0.0.1:49196->127.0.0.1:7070 (ESTABLISHED)
+
+$ netstat -an -p tcp | grep '\.7070 '
+tcp4   0   0  127.0.0.1.7070    127.0.0.1.49196   ESTABLISHED
+tcp4   0   0  127.0.0.1.49196   127.0.0.1.7070    ESTABLISHED
+tcp4   0   0  127.0.0.1.7070    *.*               LISTEN
+tcp4   0   0  127.0.0.1.49194   127.0.0.1.7070    TIME_WAIT
+tcp4   0   0  127.0.0.1.49195   127.0.0.1.7070    TIME_WAIT
+\end{minted}
+\end{listing}
+
+The output (shortened to fit the page) shows four things that later chapters explain:
+\begin{itemize}
+    \item The listening socket has no remote end (\texttt{*.*} in \texttt{netstat}). Each accepted connection is a separate socket with its own descriptor and the full four values of Section~\ref{sec:ch1-sockets}.
+    \item The same connection appears twice, once for each end, because both ends are on this machine. On two machines, each would show only its own end.
+    \item The Java sockets are of type \texttt{IPv6} even though they use an IPv4 address. On a system that supports both, the \gls{jdk} opens IPv6 sockets that can also carry IPv4 traffic (Chapter~\ref{sec:ch2-addr}).
+    \item The two earlier connections, from Listing~\ref{lst:ch1-run} and the first \texttt{nc} run, are in the state \texttt{TIME\_WAIT}, on the client side. The side that closes first keeps the connection in this state for a while after it ends, so that late packets of the old connection cannot be taken for packets of a new one. Chapter~\ref{sec:ch3-tcp} explains the states, and Chapter~\ref{sec:ch7-scale} shows why \texttt{TIME\_WAIT} matters for a busy client.
+\end{itemize}
+
+On Linux, \texttt{ss -tanp} replaces \texttt{netstat}. A capture of the packets themselves, with \texttt{tcpdump} or Wireshark, shows the handshake, the data and the closing segments; it needs administrator rights and is the subject of Chapter~\ref{sec:ch8-debug}.
+
+The program can also see its own connection. \texttt{getLocalSocketAddress} and \texttt{getRemoteSocketAddress} return the two ends, as the client of Listing~\ref{lst:ch1-client} prints. Logging both ends of every connection, as the server does, is the first help when something goes wrong.
+
+\section{More Than One Client}
+\label{sec:ch1-many}
+
+\subsection{The Problem of the Sequential Server}
+
+The server of Listing~\ref{lst:ch1-server} serves one client at a time. While it waits for a line from one client, every other client waits too. The program in Listing~\ref{lst:ch1-two} shows the effect. Client A connects and sends nothing for two seconds. Client B connects 200~milliseconds later, sends one line and measures how long the reply takes.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Two clients against one server: one idle, one measuring its wait}
+\label{lst:ch1-two}
+\begin{minted}{java}
+package com.net.ch1;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.PrintWriter;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+
+/** Client A stays connected and idle; client B measures how long it waits. */
+public class TwoClients {
+
+    public static void main(String[] args) throws Exception {
+        int port = Integer.parseInt(args[0]);
+        InetSocketAddress server = new InetSocketAddress("127.0.0.1", port);
+        Thread idle = Thread.ofVirtual().start(() -> stayIdle(server, 2_000));
+        Thread.sleep(200);                     // let A connect first
+
+        long start = System.nanoTime();
+        try (Socket b = new Socket()) {
+            b.connect(server, 2_000);
+            b.setSoTimeout(10_000);
+            PrintWriter out = new PrintWriter(b.getOutputStream(), true,
+                    StandardCharsets.UTF_8);
+            BufferedReader in = new BufferedReader(new InputStreamReader(
+                    b.getInputStream(), StandardCharsets.UTF_8));
+            out.println("from B");
+            String reply = in.readLine();
+            long ms = (System.nanoTime() - start) / 1_000_000;
+            System.out.println("B got '" + reply + "' after about "
+                    + (ms / 100 * 100) + " ms");
+        }
+        idle.join();
+    }
+
+    private static void stayIdle(InetSocketAddress server, long millis) {
+        try (Socket a = new Socket()) {
+            a.connect(server, 2_000);
+            System.out.println("A connected and stays idle for " + millis + " ms");
+            Thread.sleep(millis);
+        } catch (IOException | InterruptedException e) {
+            System.out.println("A failed: " + e);
+        }
+    }
+}
+\end{minted}
+
+Listing~\ref{lst:ch1-two-output} shows the result against \texttt{EchoServer} and against the server of the next section. Against the sequential server, B waits about 1.8 seconds, until A closes. Its \texttt{connect} did not wait, though: the kernel of the server completed the handshake and put B's connection in the backlog queue, where it stayed until the loop called \texttt{accept} again. A full queue is the first limit a busy server meets (Chapter~\ref{sec:ch7-scale}).
+
+\begin{listing}[H]
+\caption{Output of TwoClients against EchoServer and VirtualThreadEchoServer (Java 25.0.5.1, Apple silicon Mac)}
+\label{lst:ch1-two-output}
+\begin{minted}[linenos=false]{text}
+# against EchoServer (one client at a time)
+A connected and stays idle for 2000 ms
+B got 'echo: from B' after about 1800 ms
+
+# against VirtualThreadEchoServer (one virtual thread per client)
+A connected and stays idle for 2000 ms
+B got 'echo: from B' after about 0 ms
+\end{minted}
+\end{listing}
+
+\subsection{One Virtual Thread per Connection}
+
+The fix is to give each connection its own thread, so that the accept loop goes back to \texttt{accept} at once. Listing~\ref{lst:ch1-vt} does it with a virtual thread per connection and reuses \texttt{serve} from Listing~\ref{lst:ch1-server}. With platform threads, this design was limited to a few thousand connections, because each thread reserves its own stack and the operating system schedules it. A virtual thread is scheduled by the \gls{jvm}, and when it blocks on a socket it gives its carrier thread back. A server can hold a million idle connections this way, as long as the descriptors and the memory allow it.
+
+\begin{listing}[H]
+\caption{The echo server with one virtual thread per connection}
+\label{lst:ch1-vt}
+\begin{minted}{java}
+package com.net.ch1;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+
+/** The echo server with one virtual thread per connection. */
+public class VirtualThreadEchoServer {
+
+    public static void main(String[] args) throws IOException {
+        int port = args.length > 0 ? Integer.parseInt(args[0]) : 7070;
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket server = new ServerSocket(port, 50, loopback)) {
+            System.out.println("Listening on " + server.getLocalSocketAddress());
+            while (true) {
+                Socket client = server.accept();
+                Thread.ofVirtual().start(() -> handle(client));
+            }
+        }
+    }
+
+    private static void handle(Socket client) {
+        try (client) {
+            int lines = EchoServer.serve(client);
+            System.out.println("Closed " + client.getRemoteSocketAddress()
+                    + " after " + lines + " line(s)");
+        } catch (IOException e) {
+            System.out.println("Failed " + client.getRemoteSocketAddress()
+                    + ": " + e.getMessage());
+        }
+    }
+}
+\end{minted}
+\end{listing}
+
+This design does not bound anything: every client that connects gets a thread, a descriptor and buffers. Chapter~\ref{sec:ch6-cs} adds the limits, with thread pools, connection limits and graceful shutdown, and Chapter~\ref{sec:ch7-scale} measures how far each design goes.
+
+\section{When the First Contact Fails}
+\label{sec:ch1-fail}
+
+A network call can fail in ways a local call cannot, and the three most common failures appear on the first day. Listing~\ref{lst:ch1-fail} reproduces them on purpose:
+\begin{enumerate}
+    \item \textbf{Connection refused.} The address is reachable but nothing listens on the port. The remote kernel answers the connection request with a reset, and \texttt{connect} fails at once with \texttt{ConnectException}.
+    \item \textbf{Connect timeout.} Nothing answers at all, because a firewall drops the packets or the address does not exist. The program connects to \texttt{192.0.2.1}, which belongs to the block TEST-NET-1 that \gls{rfc}~5737 reserves for documentation and is never routed. Without a timeout, \texttt{connect} would wait for the retries of the operating system, which take more than a minute on most systems.
+    \item \textbf{Read timeout.} The connection is open but the server never writes. Without \texttt{setSoTimeout}, \texttt{read} would wait forever, because a silent peer is indistinguishable from a slow one.
+\end{enumerate}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Reproducing a refused connection, a connect timeout and a read timeout}
+\label{lst:ch1-fail}
+\begin{minted}{java}
+package com.net.ch1;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+
+/** Reproduces three ways in which a first connection can fail. */
+public class FailureDemo {
+
+    public static void main(String[] args) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+
+        // 1. Nobody listens: find a free port, release it, then connect to it
+        int freePort;
+        try (ServerSocket probe = new ServerSocket(0, 1, loopback)) {
+            freePort = probe.getLocalPort();
+        }
+        attempt("refused", () -> {
+            try (Socket s = new Socket()) {
+                s.connect(new InetSocketAddress(loopback, freePort), 2_000);
+            }
+        });
+
+        // 2. No answer at all: 192.0.2.1 is TEST-NET-1 (RFC 5737), never routed
+        attempt("connect timeout", () -> {
+            try (Socket s = new Socket()) {
+                s.connect(new InetSocketAddress("192.0.2.1", 7), 1_000);
+            }
+        });
+
+        // 3. Connected, but the server never writes
+        try (ServerSocket silent = new ServerSocket(0, 1, loopback)) {
+            attempt("read timeout", () -> {
+                try (Socket s = new Socket()) {
+                    s.connect(silent.getLocalSocketAddress(), 2_000);
+                    s.setSoTimeout(500);
+                    s.getInputStream().read();
+                }
+            });
+        }
+    }
+
+    interface NetworkCall {
+        void run() throws IOException;
+    }
+
+    private static void attempt(String label, NetworkCall call) {
+        long start = System.nanoTime();
+        try {
+            call.run();
+            System.out.println(label + ": no exception");
+        } catch (IOException e) {
+            long ms = (System.nanoTime() - start) / 1_000_000;
+            System.out.printf("%-16s %s: %s (%s ms)%n", label + ":",
+                    e.getClass().getSimpleName(), e.getMessage(),
+                    ms < 100 ? "<100" : String.valueOf(ms / 100 * 100));
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of FailureDemo (Java 25.0.5.1, macOS)}
+\label{lst:ch1-fail-output}
+\begin{minted}[linenos=false]{text}
+refused:         ConnectException: Connection refused (connect failed) (<100 ms)
+connect timeout: SocketTimeoutException: Connect timed out (1000 ms)
+read timeout:    SocketTimeoutException: Read timed out (500 ms)
+\end{minted}
+\end{listing}
+
+The rule that follows is simple: \textbf{every network call needs a timeout}. A connect timeout, a read timeout on every socket, and a limit on the total time of an exchange where the protocol allows it. The defaults of the \gls{jdk} are to wait without a limit. Chapter~\ref{sec:ch8-debug} gives the full catalogue of network exceptions, with their causes and the tools that find them.
+
+\section{Security from the First Line}
+\label{sec:ch1-security}
+
+\subsection{What the Echo Server Does Not Protect}
+
+The echo server sends its bytes in the clear and believes whoever connects. On a real network this exposes it to three kinds of attacker, listed in Table~\ref{tab:ch1-threats} with the chapters of this volume that answer each.
+
+\begin{table}[H]
+\caption{Threats to a network program and where this volume answers them}
+\label{tab:ch1-threats}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{2.8cm}>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}p{3.0cm}}
+\hline
+\textbf{Attacker} & \textbf{Can} & \textbf{Property lost} & \textbf{Chapters} \\ \hline\hline
+Passive eavesdropper & Read every byte on the path, record it for later & Confidentiality & \ref{sec:ch10-sec}, \ref{sec:ch11-smime}--\ref{sec:ch14-mtls} \\ \hline
+Active attacker (\gls{mitm}) & Change, insert, replay or drop bytes; pretend to be the server or the client & Integrity, authenticity & \ref{sec:ch10-sec}, \ref{sec:ch11-smime}--\ref{sec:ch14-mtls} \\ \hline
+\gls{dos} attacker & Open many connections, send slowly or send too much & Availability & \ref{sec:ch1-net}, \ref{sec:ch6-cs}, \ref{sec:ch7-scale}, \ref{sec:ch10-sec} \\ \hline
+\end{tabular}
+\end{table}
+
+Confidentiality and integrity need cryptography, and Chapter~\ref{sec:ch10-sec} builds a protected channel by hand before Part~III uses the standard one, \gls{tls}. Availability needs limits, and some of them belong in the first program.
+
+\subsection{First Defensive Habits}
+
+Listing~\ref{lst:ch1-hardened} changes the echo server in three ways:
+\begin{itemize}
+    \item \textbf{It binds to the loopback address.} A server that is not protected yet should not be reachable from other machines. Binding to the wildcard address (\texttt{new ServerSocket(port)} without an address) opens it to every interface of the machine.
+    \item \textbf{It limits idle time.} A client that sends nothing for ten seconds is dropped. Without this, an attacker can hold connections open for free until the server runs out of threads or descriptors.
+    \item \textbf{It limits the length of a line.} \texttt{BufferedReader.readLine} reads until it finds a line feed, however long the line is, so a client that never sends one can fill the memory of the server. The server reads bytes itself and gives up after 1024.
+\end{itemize}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The echo server with loopback binding, an idle limit and a line limit}
+\label{lst:ch1-hardened}
+\begin{minted}{java}
+package com.net.ch1;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
+
+/** The echo server with three first defences: loopback, idle limit, line limit. */
+public class HardenedEchoServer {
+
+    static final int MAX_LINE = 1024;        // bytes, without the line feed
+    static final int IDLE_MILLIS = 10_000;   // longest wait for the next byte
+
+    public static void main(String[] args) throws IOException {
+        int port = args.length > 0 ? Integer.parseInt(args[0]) : 7070;
+        // Reachable only from this machine until the channel is protected
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket server = new ServerSocket(port, 50, loopback)) {
+            while (true) {
+                Socket client = server.accept();
+                Thread.ofVirtual().start(() -> handle(client));
+            }
+        }
+    }
+
+    private static void handle(Socket client) {
+        try (client) {
+            client.setSoTimeout(IDLE_MILLIS);
+            InputStream in = client.getInputStream();
+            OutputStream out = client.getOutputStream();
+            String line;
+            while ((line = readLine(in)) != null) {
+                out.write(("echo: " + line + "\n").getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (SocketTimeoutException e) {
+            System.out.println("Dropped idle " + client.getRemoteSocketAddress());
+        } catch (IOException e) {
+            System.out.println("Dropped " + client.getRemoteSocketAddress()
+                    + ": " + e.getMessage());
+        }
+    }
+
+    /** Reads up to a line feed; null at end of stream; rejects long lines. */
+    static String readLine(InputStream in) throws IOException {
+        ByteArrayOutputStream line = new ByteArrayOutputStream();
+        int b;
+        while ((b = in.read()) != -1 && b != '\n') {
+            if (line.size() == MAX_LINE) {
+                throw new IOException("line longer than " + MAX_LINE + " bytes");
+            }
+            line.write(b);
+        }
+        if (b == -1 && line.size() == 0) {
+            return null;
+        }
+        return line.toString(StandardCharsets.UTF_8).stripTrailing();
+    }
+}
+\end{minted}
+
+Listing~\ref{lst:ch1-hardened-output} tests the two limits with \texttt{nc}: a normal line, a line of 2000 bytes, and a client that connects and stays silent for twelve seconds.
+
+\begin{listing}[H]
+\caption{Output of HardenedEchoServer with three netcat clients (Java 25.0.5.1, macOS)}
+\label{lst:ch1-hardened-output}
+\begin{minted}[linenos=false]{text}
+$ printf 'short line\n' | nc -w 1 127.0.0.1 7070
+echo: short line
+$ { head -c 2000 /dev/zero | tr '\0' a; printf '\n'; } | nc -w 1 127.0.0.1 7070
+$ (sleep 12) | nc 127.0.0.1 7070
+
+# server output
+Dropped /127.0.0.1:49233: line longer than 1024 bytes
+Dropped idle /127.0.0.1:49235
+\end{minted}
+\end{listing}
+
+These limits do not make the server secure: anyone who can reach it can still read and change its traffic. They make it harder to exhaust, which is the part of security that no cryptography provides. Chapter~\ref{sec:ch10-sec} adds limits on connections and frames and the protection of the bytes.
+
+\subsection{Bouncy Castle in This Volume}
+
+The cryptography of this volume comes from the \gls{jdk} and from \gls{bc}. The first volume explains the primitives; this volume uses them through the \gls{bc} modules of Table~\ref{tab:ch1-bc}. All of them are published on Maven Central under the group \texttt{org.bouncycastle} with the suffix \texttt{jdk18on} (Java~8 and later), and all were at version 1.87 when this chapter was written.
+
+\begin{table}[H]
+\caption{The Bouncy Castle modules used in this volume}
+\label{tab:ch1-bc}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{7.2cm}>{\raggedright\arraybackslash}p{2.8cm}}
+\hline
+\textbf{Artifact} & \textbf{Contents} & \textbf{Chapters} \\ \hline\hline
+\texttt{bcprov-jdk18on} & The \texttt{BC} provider and the lightweight cryptography \gls{api} & \ref{sec:ch10-sec} and later \\ \hline
+\texttt{bcutil-jdk18on} & \gls{asn1} utilities shared by the other modules & With the others \\ \hline
+\texttt{bcpkix-jdk18on} & Certificates, certification requests, \gls{cms}, time-stamps & \ref{sec:ch11-smime}, \ref{sec:ch14-mtls}, \ref{sec:ch19-as2} \\ \hline
+\texttt{bcjmail-jdk18on} & \gls{smime} with Jakarta Mail (\texttt{bcmail} is the variant for the older \texttt{javax.mail}) & \ref{sec:ch11-smime}, \ref{sec:ch18-smtp}, \ref{sec:ch19-as2} \\ \hline
+\texttt{bcpg-jdk18on} & OpenPGP & \ref{sec:ch12-openpgp} \\ \hline
+\texttt{bctls-jdk18on} & The \texttt{BCJSSE} provider and a low-level \gls{tls} \gls{api} & \ref{sec:ch13-tls} and later \\ \hline
+\end{tabular}
+\end{table}
+
+Listing~\ref{lst:ch1-bc} checks that the two providers this volume relies on are installed. It adds them at the end of the provider list, so that the \gls{jdk} providers keep their priority and \gls{bc} is used only when a program asks for it by name. It then computes SHA3-256 of \texttt{abc} with the \texttt{BC} provider and compares it with the example value of FIPS~202, a quick proof that the provider answers and computes correctly. Appendix~\ref{app:installation} explains how to put the modules on the class path.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Registering the Bouncy Castle providers and checking SHA3-256 against FIPS 202}
+\label{lst:ch1-bc}
+\begin{minted}{java}
+package com.net.ch1;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.Provider;
+import java.security.Security;
+import java.util.HexFormat;
+import org.bouncycastle.jce.provider.BouncyCastleProvider;
+import org.bouncycastle.jsse.provider.BouncyCastleJsseProvider;
+
+/** Registers the Bouncy Castle providers and checks that both answer. */
+public class BcProviderCheck {
+
+    public static void main(String[] args) throws Exception {
+        // Added at the end of the list: the JDK providers keep their priority
+        Security.addProvider(new BouncyCastleProvider());
+        Security.addProvider(new BouncyCastleJsseProvider());
+
+        for (String name : new String[] {"BC", "BCJSSE"}) {
+            Provider p = Security.getProvider(name);
+            System.out.println(name + ": " + p.getInfo());
+        }
+
+        // SHA3-256("abc") from FIPS 202, computed by the BC provider
+        MessageDigest sha3 = MessageDigest.getInstance("SHA3-256", "BC");
+        byte[] digest = sha3.digest("abc".getBytes(StandardCharsets.US_ASCII));
+        String expected = "3a985da74fe225b2045c172d6bd390bd"
+                + "855f086e3e9d525b46bfe24511431532";
+        System.out.println("SHA3-256 from " + sha3.getProvider().getName()
+                + " matches FIPS 202: "
+                + HexFormat.of().formatHex(digest).equals(expected));
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of BcProviderCheck (Java 25.0.5.1, Bouncy Castle 1.87)}
+\label{lst:ch1-bc-output}
+\begin{minted}[linenos=false]{text}
+BC: BouncyCastle Security Provider v1.87
+BCJSSE: Bouncy Castle JSSE Provider Version 1.0.26
+SHA3-256 from BC matches FIPS 202: true
+\end{minted}
+\end{listing}
+
+\section{Setting Up the Environment}
+\label{sec:ch1-setup}
+
+The examples need Java~25 and, for the \gls{bc} examples, the jar files of Table~\ref{tab:ch1-bc}; Appendix~\ref{app:installation} gives the Gradle and Maven declarations. Table~\ref{tab:ch1-tools} lists the command-line tools that Part~I uses to watch and test network programs. All of them are free.
+
+\begin{table}[H]
+\caption{Command-line tools for watching and testing network programs}
+\label{tab:ch1-tools}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{3.4cm}}
+\hline
+\textbf{Task} & \textbf{macOS} & \textbf{Linux} & \textbf{Chapter} \\ \hline\hline
+Open a \gls{tcp} connection by hand & \texttt{nc} (installed) & \texttt{nc} (package \texttt{netcat-openbsd}) & \ref{sec:ch1-net}, \ref{sec:ch9-interop} \\ \hline
+List sockets and their states & \texttt{netstat -an -p tcp} & \texttt{ss -tan} & \ref{sec:ch1-net}, \ref{sec:ch3-tcp} \\ \hline
+Sockets of a process & \texttt{lsof -i -n -P} & \texttt{lsof -i -n -P}, \texttt{ss -tanp} & \ref{sec:ch1-net}, \ref{sec:ch3-tcp} \\ \hline
+Capture packets & \texttt{tcpdump} (installed, needs \texttt{sudo}) & \texttt{tcpdump} (needs root) & \ref{sec:ch8-debug} \\ \hline
+Read captures & Wireshark, \texttt{tshark} & Wireshark, \texttt{tshark} & \ref{sec:ch8-debug} \\ \hline
+\gls{jvm} diagnostics & \texttt{jcmd}, \texttt{jfr} (in the \gls{jdk}) & \texttt{jcmd}, \texttt{jfr} (in the \gls{jdk}) & \ref{sec:ch8-debug} \\ \hline
+\end{tabular}
+\end{table}
+
+The programs of Part~I use the loopback interface only, so they run on one machine without a network and give the same results every time.
+
+\section{Choosing}
+\label{sec:ch1-choosing}
+
+\begin{itemize}
+    \item \textbf{Start with \texttt{Socket} and \texttt{ServerSocket}.} With virtual threads, blocking code is the simplest design that scales. Move to channels and selectors (Chapter~\ref{sec:ch5-nio}) only when a measurement shows a need, or when a library requires them.
+    \item \textbf{One virtual thread per connection, with limits.} Do not pool virtual threads; limit connections, frame sizes and idle time instead (Chapter~\ref{sec:ch6-cs}).
+    \item \textbf{Set every timeout.} Use \texttt{connect(address, timeout)} and \texttt{setSoTimeout} on every socket. The defaults wait forever.
+    \item \textbf{Bind narrowly.} Bind to the loopback address until the service is protected, and to a chosen interface rather than to all of them in production.
+    \item \textbf{Close everything.} Use try-with-resources for every socket, so that no descriptor leaks on an exception path.
+    \item \textbf{Never trust the bytes.} Limit what you read and validate it before use; assume every byte can be read and changed on the way until a later chapter protects it.
+\end{itemize}
+
+\section{Summary}
+\begin{itemize}
+    \item The Internet has four layers. \gls{ip} delivers packets on a best-effort basis, and \gls{tcp} turns them into a reliable, ordered byte stream with no message boundaries.
+    \item Each layer adds its own header; on Ethernet a \gls{tcp} segment carries at most 1460 bytes of data with IPv4.
+    \item A socket is one end of a connection and, to the operating system, a file descriptor. A connection is identified by the local and remote addresses and ports.
+    \item Java reaches sockets through \texttt{java.net}, \texttt{java.nio.channels}, \texttt{jdk.net} and \texttt{javax.net}; since \gls{jep}~353 both styles share one implementation, and since \gls{jep}~444 blocking code scales with virtual threads.
+    \item \texttt{lsof} and \texttt{netstat} (or \texttt{ss}) show the sockets of a program and their states, including \texttt{TIME\_WAIT} on the side that closed first.
+    \item The three first failures are a refused connection, a connect timeout and a read timeout. Every network call needs a timeout.
+    \item Loopback binding, idle limits and length limits are the first defences against exhaustion; confidentiality and integrity need cryptography, which this volume takes from the \gls{jdk} and \gls{bc}.
+\end{itemize}
+
+\section{Further Reading}
+\begin{itemize}
+    \item \href{https://www.rfc-editor.org/rfc/rfc1122}{\gls{rfc}~1122}, Requirements for Internet Hosts: Communication Layers.
+    \item \href{https://www.rfc-editor.org/rfc/rfc9293}{\gls{rfc}~9293}, Transmission Control Protocol (\gls{tcp}).
+    \item \href{https://www.rfc-editor.org/rfc/rfc5737}{\gls{rfc}~5737}, IPv4 Address Blocks Reserved for Documentation.
+    \item \href{https://pubs.opengroup.org/onlinepubs/9799919799/functions/socket.html}{\texttt{socket()}}, The Open Group Base Specifications (\gls{posix}).
+    \item \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/net/package-summary.html}{Package \texttt{java.net}} and \href{https://docs.oracle.com/en/java/javase/25/docs/api/jdk.net/jdk/net/ExtendedSocketOptions.html}{\texttt{ExtendedSocketOptions}}, Java SE 25 \gls{api} documentation.
+    \item \href{https://openjdk.org/jeps/353}{\gls{jep}~353}: Reimplement the Legacy Socket API; \href{https://openjdk.org/jeps/418}{\gls{jep}~418}: Internet-Address Resolution SPI; \href{https://openjdk.org/jeps/444}{\gls{jep}~444}: Virtual Threads.
+    \item \href{https://docs.oracle.com/javase/tutorial/networking/sockets/index.html}{All About Sockets}, The Java Tutorials (older, but still a clear introduction).
+    \item \href{https://www.bouncycastle.org/documentation/}{Bouncy Castle documentation} and \href{https://www.bouncycastle.org/download/bouncy-castle-java/}{Bouncy Castle for Java downloads}.
+\end{itemize}
+
+\subsection{Books}
+\begin{itemize}
+    \item W.~Richard Stevens, Bill Fenner and Andrew M.~Rudoff, \emph{UNIX Network Programming, Volume 1: The Sockets Networking API}, 3rd edition, Addison-Wesley, 2003. The reference for the socket interface that Java wraps.
+    \item Kevin R.~Fall and W.~Richard Stevens, \emph{TCP/IP Illustrated, Volume 1: The Protocols}, 2nd edition, Addison-Wesley, 2011.
+    \item James F.~Kurose and Keith W.~Ross, \emph{Computer Networking: A Top-Down Approach}, 8th edition, Pearson, 2020.
+    \item Elliotte Rusty Harold, \emph{Java Network Programming}, 4th edition, O'Reilly, 2013. Covers up to Java~7, so it predates virtual threads.
+\end{itemize}
+
+\subsection{Videos}
+\begin{itemize}
+    \item \href{https://gaia.cs.umass.edu/kurose_ross/online_lectures.htm}{Computer Networking: a Top-Down Approach, video lectures} by Jim Kurose, on the authors' site; Chapter~1 covers the layers and Chapter~3 \gls{tcp}.
+\end{itemize}
+
+\subsection{Online Courses}
+\begin{itemize}
+    \item \href{https://www.coursera.org/learn/computer-networking}{The Bits and Bytes of Computer Networking}, Google, on Coursera. A beginner course on the \gls{tcp}/\gls{ip} and \gls{osi} models, addressing and troubleshooting tools.
+\end{itemize}
+
+\subsection{Practice}
+\begin{itemize}
+    \item Run \texttt{EchoServer} and connect two \texttt{nc} clients at once; watch the second one with \texttt{netstat} while the first is connected.
+    \item Start \texttt{EchoServer} with a backlog of 1 and connect several clients. How many can connect before \texttt{connect} starts to fail or wait?
+    \item Remove \texttt{setSoTimeout} from \texttt{EchoClient}, point it at a server that never answers, and find the stuck thread with \texttt{jcmd <pid> Thread.print}.
+\end{itemize}
+All links were checked when this chapter was written. The O'Reilly page of the Java book refused automated access, so its details were checked with the publisher's listing elsewhere.

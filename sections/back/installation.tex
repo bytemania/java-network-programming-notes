@@ -1,4 +1,65 @@
 \chapter{Setting Up the Environment}
 \label{app:installation}
 
-The examples of this volume run on Java~25 and, from the chapters on protocols, on \gls{bc}. The installation of the \gls{bc} libraries is described in the appendix ``Installing Bouncy Castle'' of the first volume, and the same artifacts and versions are used here. This appendix is a placeholder to be completed when the first chapter that needs \gls{bc} is written.
+This appendix lists what the examples of this volume need and how to make it available. It was tested with Temurin~25.0.5.1 on macOS and \gls{bc}~1.87.
+
+\section{Java}
+
+The examples use Java~25, a long-term support release, and features that arrived in recent releases, such as virtual threads (Java~21). Any distribution of the \gls{jdk} works; \texttt{java -version} shows which one runs:
+
+\begin{listing}[H]
+\caption{Checking the Java version}
+\label{lst:app-java}
+\begin{minted}[linenos=false]{text}
+$ java -version
+openjdk version "25.0.5.1" 2026-11-17 LTS
+OpenJDK Runtime Environment Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS)
+OpenJDK 64-Bit Server VM Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS, mixed mode, sharing)
+\end{minted}
+\end{listing}
+
+\section{Bouncy Castle}
+
+The \gls{bc} modules are published on Maven Central under the group \texttt{org.bouncycastle}; Table~\ref{tab:ch1-bc} lists the ones this volume uses. A build tool resolves the dependencies between them, as in Listing~\ref{lst:app-deps}. Keep all \gls{bc} modules on the same version: mixing versions is a common cause of \texttt{NoSuchMethodError} and of missing algorithms.
+
+\begin{listing}[H]
+\caption{Declaring the Bouncy Castle modules with Gradle and Maven}
+\label{lst:app-deps}
+\begin{minted}{kotlin}
+// Gradle (Kotlin DSL)
+val bc = "1.87"
+dependencies {
+    implementation("org.bouncycastle:bcprov-jdk18on:$bc")
+    implementation("org.bouncycastle:bctls-jdk18on:$bc")   // brings bcutil
+    implementation("org.bouncycastle:bcpkix-jdk18on:$bc")
+    implementation("org.bouncycastle:bcpg-jdk18on:$bc")
+    implementation("org.bouncycastle:bcjmail-jdk18on:$bc")
+}
+\end{minted}
+\begin{minted}{xml}
+<!-- Maven: one dependency per module, all with the same version -->
+<dependency>
+    <groupId>org.bouncycastle</groupId>
+    <artifactId>bcprov-jdk18on</artifactId>
+    <version>1.87</version>
+</dependency>
+\end{minted}
+\end{listing}
+
+Without a build tool, put the jar files on the class path of \texttt{javac} and \texttt{java}, as in Listing~\ref{lst:app-cp}. This is how the examples of Chapter~\ref{sec:ch1-net} were compiled.
+
+\begin{listing}[H]
+\caption{Compiling and running with the jar files on the class path}
+\label{lst:app-cp}
+\begin{minted}[linenos=false]{text}
+$ CP=bcprov-jdk18on-1.87.jar:bcutil-jdk18on-1.87.jar:bctls-jdk18on-1.87.jar
+$ javac -Xlint:all -cp "$CP" -d out src/com/net/ch1/*.java
+$ java -cp "out:$CP" com.net.ch1.BcProviderCheck
+\end{minted}
+\end{listing}
+
+The programs of this volume register the providers in code, with \texttt{Security.addProvider}, as Listing~\ref{lst:ch1-bc} does. A provider can also be registered for every program of a \gls{jdk} in the file \texttt{conf/security/java.security}; the first volume describes both ways and the trade-offs.
+
+\section{Tools}
+
+Table~\ref{tab:ch1-tools} lists the command-line tools of Part~I. On macOS, \texttt{nc}, \texttt{lsof}, \texttt{netstat} and \texttt{tcpdump} come with the system; Wireshark (which includes \texttt{tshark}) is installed from its web site or with a package manager. On Linux, the package names vary by distribution: \texttt{netcat-openbsd}, \texttt{iproute2} (for \texttt{ss}), \texttt{lsof}, \texttt{tcpdump} and \texttt{wireshark} or \texttt{tshark}.

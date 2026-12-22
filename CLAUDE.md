@@ -14,14 +14,14 @@ LaTeX study notes: **Java Network Protocols**, volume 2 of the series. Volume 1 
 - `main.tex` (cont.): Chapters are switched on and off with `\import` lines. The DRAFT watermark (`preamble/draft.tex`) and the DRAFT tag on the front cover are **on** while the book is a draft. To remove them, comment out the `draft.tex` line in `main.tex` and the DRAFT node in `sections/front/cover.tex`.
 - `preamble/`: packages, styles, title and watermark. `covers.tex` holds what the two covers share (colours, Fira fonts, background, lattice, padlock). Copied from volume 1: keep the two in step when one changes.
 - `sections/front/`: cover, introduction, acronyms, table of contents and the lists of figures, tables and listings (in that order).
-- `sections/main/`: chapters, all empty for now (see Chapter order).
-- `sections/back/`: appendices (`installation.tex`, a placeholder that points to volume 1).
+- `sections/main/`: chapters (see Chapter order).
+- `sections/back/`: appendices (`installation.tex`, `app:installation`: Java, the Bouncy Castle modules with Gradle, Maven and the class path, and the tools).
 - `sections/end/`: `conclusion.tex` and `backcover.tex`.
 - `examples/`: files printed in the notes.
 
 ## Chapter order (approved)
 
-All chapters are empty files with only `\chapter` and `\label`; fill them in this order. Each depends only on earlier ones. The prototype text of chapter 1 (layers, API table, echo program) is in git history (commit `0501c29`, `sections/main/network.tex`); chapter 1 will be discussed again with the user before it is written.
+Chapter 1 is written; the other chapters are empty files with only `\chapter` and `\label`. Fill them in this order. Each depends only on earlier ones.
 
 | Part | Ch | Title | File | Label |
 |---|---|---|---|---|
@@ -93,7 +93,7 @@ This book follows the conventions of volume 1. Read `../java_security/CLAUDE.md`
 - **Listings**: every `minted` block goes in a `listing` with caption first, then label (`lst:chN-name`). Output listings are captioned `Output of <ClassName> (Java 25.0.5.1, ...)` and use `linenos=false`. Code longer than a page uses `\captionof{listing}{...}` plus `\label`, with `\Needspace` before it so the caption stays with the code.
 - **Labels** carry the chapter number: `fig:ch1-...`, `tab:ch1-...`, `lst:ch1-...`, `sec:ch1-...`. Output labels add `-output`.
 - **Tables**: no vertical lines, `\hline` under every row, `\hline\hline` after the header, caption and label first. Do not use `\gls` inside `tabularx`.
-- **Floats**: start with `[H]`; use `[htbp]` when `[H]` stretches the page before it. Never put a figure or table inside a long listing or between a program and its output. No `\FloatBarrier`. Check the rendered pages (`pdftoppm`), not only the log.
+- **Floats and page bottoms**: this volume uses `\raggedbottom` (in `preamble/preamble.tex`), so a float that does not fit leaves space at the bottom of the page instead of stretching the lines; there are no stretched pages to fix, unlike volume 1. Use `[H]` for figures, tables and short listings so they stay where they are written. A large gap at the bottom of a page is still a defect: fix it by moving the paragraph that introduces the float before it, by making a code listing breakable (`\Needspace` + `\captionof`, used for any listing over about 30 lines), or by making a figure more compact. Never put a figure or table inside a long listing or between a program and its output. No `\FloatBarrier`. Check the rendered pages (`pdftoppm`), not only the log.
 - **Page breaks**: no orphan headings, no stretched lines; use `\needspace`, never `\newpage`.
 - **Acronyms**: define each in `preamble/acronyms.tex` and use `\gls{key}`; plain text in headings, captions, code and diagrams.
 - **Code**: package `com.net.ch<N>`, one class per listing, no shared helpers; `javac -Xlint:all` without warnings; lines of at most 86 characters; `\u` escapes for non-ASCII; short labelled output. Print code inline with `minted`; the user publishes the programs in a separate GitHub project, so add no example source folders here. Compile and test in a temporary folder (the scratchpad). Output only from a real run.
