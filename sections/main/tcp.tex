@@ -1545,6 +1545,359 @@ The keep-alive settings were accepted as given, and would detect a vanished peer
     \item \textbf{Heartbeats} need a message in the protocol, but test the whole path up to the peer's program and work through proxies, which answer keep-alive probes themselves. Several protocols of Volume~3 have one: \gls{ssh} has keep-alive requests (\vthree{sftp}) and \gls{smtp} has the \texttt{NOOP} command (\vthree{smtp}).
 \end{itemize}
 
+\subsection{A Client and a Server with Both}
+\label{sec:ch3-heartbeat}
+
+The two mechanisms are combined in Listings~\ref{lst:ch3-hb-server} and~\ref{lst:ch3-hb-client}, a server and a client that speak a small line protocol: a request \texttt{HELLO}~$n$ is answered with \texttt{ECHO HELLO}~$n$, \texttt{PING} with \texttt{PONG}, and \texttt{BYE} with \texttt{BYE} before the server closes. The design follows a few rules:
+\begin{itemize}
+    \item \textbf{The client sends a heartbeat only when it is idle.} A timer checks every 250 milliseconds and sends \texttt{PING} when nothing has been sent for one interval, so a busy connection carries no extra traffic: every request already proves that the client is alive.
+    \item \textbf{Any message proves the peer alive.} Each side reads with a read timeout of three intervals. The server must receive something, a request or a \texttt{PING}, within three seconds; the client must receive something, a reply or a \texttt{PONG}, within the same time. A missed deadline closes the connection. MQTT~5.0 uses the same rule (Section~3.1.2.10): the client must send a \texttt{PINGREQ} when it has sent nothing else for the keep-alive period, and the server closes the connection after one and a half periods without a packet.
+    \item \textbf{Keep-alive stays on as a backstop.} Both sockets enable \texttt{SO\_KEEPALIVE} with an idle time of 30 seconds, and set the timers only where \texttt{supportedOptions} lists them. While heartbeats flow, the connection is never idle and no probe is sent; the probes matter only if the program stops sending heartbeats, for example in a protocol phase without them.
+    \item \textbf{One message, one write, under a lock.} In the client, the application thread and the timer thread both write. Each message is assembled first and written in one call under a lock, so a \texttt{PING} can never fall inside a request, and \texttt{TCP\_NODELAY} sends it at once (Section~\ref{sec:ch3-options}). Raw streams are used instead of \texttt{PrintWriter}, which hides write errors.
+    \item \textbf{Failure closes the socket.} Closing it wakes the reader and any thread blocked in \texttt{write}, which has no timeout of its own (Section~\ref{sec:ch3-timeouts}). A flag makes sure the failure is reported once, by whichever thread sees it first.
+\end{itemize}
+The interval of one second and the timeout of three keep the run short. In production, the interval is typically 15 to 30 seconds, and it must be shorter than the idle timeout of every \gls{nat} device and firewall on the path (Section~\ref{sec:ch2-nat}). A timeout of three intervals tolerates a late timer, a garbage-collection pause or a slow peer without declaring it dead.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A server that answers heartbeats and closes silent connections}
+\label{lst:ch3-hb-server}
+\begin{minted}{java}
+package com.net.ch3;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
+import jdk.net.ExtendedSocketOptions;
+
+/** A server that answers heartbeats and closes connections that fall silent. */
+public class HeartbeatServer {
+
+    static final int TIMEOUT_MS = 3_000;    // a client must send something every 3 s
+    static final long START = System.nanoTime();
+
+    public static void main(String[] args) throws IOException {
+        int port = args.length > 0 ? Integer.parseInt(args[0]) : 5050;
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket listener = new ServerSocket(port, 50, loopback)) {
+            log("listening on " + listener.getLocalSocketAddress());
+            while (true) {
+                Socket s = listener.accept();
+                Thread.ofVirtual().start(() -> serve(s));
+            }
+        }
+    }
+
+    static void serve(Socket s) {
+        String peer = "client " + s.getPort();
+        int pings = 0;
+        try (s) {
+            configureKeepAlive(s);
+            s.setTcpNoDelay(true);
+            s.setSoTimeout(TIMEOUT_MS);          // the heartbeat deadline
+            log(peer + " connected");
+            BufferedReader in = new BufferedReader(new InputStreamReader(
+                    s.getInputStream(), StandardCharsets.US_ASCII));
+            OutputStream out = s.getOutputStream();
+            String line;
+            while ((line = in.readLine()) != null) {
+                String reply = switch (line) {
+                    case "PING" -> "PONG";
+                    case "BYE" -> "BYE";
+                    default -> "ECHO " + line;
+                };
+                out.write((reply + "\n").getBytes(StandardCharsets.US_ASCII));
+                if (line.equals("PING")) {
+                    pings++;
+                } else {
+                    log(peer + " sent " + line + ", answered " + pings + " PING(s)");
+                }
+                if (line.equals("BYE")) {
+                    return;                      // closes the socket
+                }
+            }
+            log(peer + " closed the connection");
+        } catch (SocketTimeoutException e) {
+            log(peer + " sent nothing for " + TIMEOUT_MS
+                    + " ms: declared dead, closing");
+        } catch (IOException e) {
+            log(peer + " failed: " + e);
+        }
+    }
+
+    /** Kernel probes after 30 s of silence, every 5 s, at most 4 unanswered. */
+    static void configureKeepAlive(Socket s) throws IOException {
+        s.setKeepAlive(true);
+        if (s.supportedOptions().contains(ExtendedSocketOptions.TCP_KEEPIDLE)) {
+            s.setOption(ExtendedSocketOptions.TCP_KEEPIDLE, 30);
+            s.setOption(ExtendedSocketOptions.TCP_KEEPINTERVAL, 5);
+            s.setOption(ExtendedSocketOptions.TCP_KEEPCOUNT, 4);
+        }
+    }
+
+    static void log(String message) {
+        double seconds = (System.nanoTime() - START) / 1e9;
+        System.out.printf("%5.1f s  %s%n", seconds, message);
+    }
+}
+\end{minted}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A client with keep-alive, an idle heartbeat and a read deadline}
+\label{lst:ch3-hb-client}
+\begin{minted}{java}
+package com.net.ch3;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import jdk.net.ExtendedSocketOptions;
+
+/** A client connection with TCP keep-alive and an application heartbeat. */
+public final class HeartbeatClient implements AutoCloseable {
+
+    static final long INTERVAL_NS = 1_000_000_000L; // PING after 1 s of silence
+    static final int TIMEOUT_MS = 3_000;            // dead after 3 s without a reply
+
+    private final long start = System.nanoTime();
+    private final Socket socket = new Socket();
+    private final OutputStream out;
+    private final BufferedReader in;
+    private final Object writeLock = new Object();
+    private final BlockingQueue<String> replies = new LinkedBlockingQueue<>();
+    private final ScheduledExecutorService timer =
+            Executors.newSingleThreadScheduledExecutor();
+    private final AtomicBoolean closed = new AtomicBoolean();
+    private volatile long lastSent = System.nanoTime();
+
+    public HeartbeatClient(InetSocketAddress server) throws IOException {
+        try {
+            socket.connect(server, TIMEOUT_MS);
+            configureKeepAlive(socket);
+            socket.setTcpNoDelay(true);
+            socket.setSoTimeout(TIMEOUT_MS);     // the heartbeat deadline
+            out = socket.getOutputStream();
+            in = new BufferedReader(new InputStreamReader(
+                    socket.getInputStream(), StandardCharsets.US_ASCII));
+        } catch (IOException e) {
+            close();
+            throw e;
+        }
+        log("connected from port " + socket.getLocalPort() + ", keep-alive "
+                + socket.getOption(ExtendedSocketOptions.TCP_KEEPIDLE) + " s");
+        Thread.ofPlatform().daemon().name("reader").start(this::readLoop);
+        timer.scheduleWithFixedDelay(this::heartbeat, 250, 250,
+                TimeUnit.MILLISECONDS);
+    }
+
+    /** Sends one request and waits for its reply. */
+    public String request(String text) throws IOException, InterruptedException {
+        send(text);
+        String reply = replies.poll(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        if (reply == null) {
+            throw new SocketTimeoutException("no reply to " + text);
+        }
+        log("<- " + reply);
+        return reply;
+    }
+
+    public boolean isOpen() {
+        return !closed.get();
+    }
+
+    private void send(String line) throws IOException {
+        byte[] bytes = (line + "\n").getBytes(StandardCharsets.US_ASCII);
+        synchronized (writeLock) {               // one message, one write
+            out.write(bytes);
+            lastSent = System.nanoTime();
+            log("-> " + line);
+        }
+    }
+
+    /** Runs every 250 ms: sends a PING if nothing was sent for a whole interval. */
+    private void heartbeat() {
+        if (System.nanoTime() - lastSent >= INTERVAL_NS) {
+            try {
+                send("PING");
+            } catch (IOException e) {
+                lost("PING failed: " + e.getMessage());
+            }
+        }
+    }
+
+    /** Receives every message; any message, PONG or reply, proves the peer alive. */
+    private void readLoop() {
+        try {
+            String line;
+            while ((line = in.readLine()) != null) {
+                if (line.equals("PONG")) {
+                    log("<- PONG");
+                } else {
+                    replies.add(line);
+                    if (line.equals("BYE")) {
+                        return;
+                    }
+                }
+            }
+            lost("server closed the connection");
+        } catch (SocketTimeoutException e) {
+            lost("nothing received for " + TIMEOUT_MS
+                    + " ms: server declared dead, closing");
+        } catch (IOException e) {
+            lost(e.getMessage());                // also our own close: not logged
+        }
+    }
+
+    private void lost(String why) {
+        if (shutDown()) {
+            log("connection lost: " + why);
+        }
+    }
+
+    @Override
+    public void close() {
+        shutDown();
+    }
+
+    /** Stops the heartbeat and closes the socket once; true for the first caller. */
+    private boolean shutDown() {
+        if (!closed.compareAndSet(false, true)) {
+            return false;
+        }
+        timer.shutdownNow();
+        try {
+            socket.close();                      // also unblocks the reader
+        } catch (IOException e) {
+            // nothing left to do
+        }
+        return true;
+    }
+
+    /** Kernel probes after 30 s of silence, every 5 s, at most 4 unanswered. */
+    static void configureKeepAlive(Socket s) throws IOException {
+        s.setKeepAlive(true);
+        if (s.supportedOptions().contains(ExtendedSocketOptions.TCP_KEEPIDLE)) {
+            s.setOption(ExtendedSocketOptions.TCP_KEEPIDLE, 30);
+            s.setOption(ExtendedSocketOptions.TCP_KEEPINTERVAL, 5);
+            s.setOption(ExtendedSocketOptions.TCP_KEEPCOUNT, 4);
+        }
+    }
+
+    private void log(String message) {
+        double seconds = (System.nanoTime() - start) / 1e9;
+        System.out.printf("%5.1f s  %s%n", seconds, message);
+    }
+
+    public static void main(String[] args) throws Exception {
+        int port = Integer.parseInt(args[0]);
+        int idleSeconds = Integer.parseInt(args[1]);
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (HeartbeatClient client =
+                new HeartbeatClient(new InetSocketAddress(loopback, port))) {
+            client.request("HELLO 1");
+            client.request("HELLO 2");
+            Thread.sleep(idleSeconds * 1_000L);  // idle: only heartbeats flow
+            if (client.isOpen()) {
+                client.request("BYE");
+            }
+        }
+    }
+}
+\end{minted}
+
+The programs were run with one server and three clients, each started with \texttt{java com.net.ch3.HeartbeatClient 5050 }\textit{idle-seconds}. Client~A stays idle for three seconds and says \texttt{BYE}. Client~B was frozen with \texttt{kill -STOP} 2.5 seconds after it started and resumed with \texttt{kill -CONT} five seconds later: a frozen process is a hung program whose kernel keeps answering. For client~C, the server itself was frozen in the same way. Listing~\ref{lst:ch3-hb-server-output} shows the server and Listing~\ref{lst:ch3-hb-client-output} the three clients, each with its own clock.
+
+\begin{listing}[H]
+\caption{Output of HeartbeatServer (Java 25.0.5.1, macOS)}
+\label{lst:ch3-hb-server-output}
+\begin{minted}[linenos=false]{text}
+  0.0 s  listening on localhost/127.0.0.1:5050
+  1.1 s  client 63833 connected
+  1.1 s  client 63833 sent HELLO 1, answered 0 PING(s)
+  1.1 s  client 63833 sent HELLO 2, answered 0 PING(s)
+  4.1 s  client 63833 sent BYE, answered 2 PING(s)
+  4.1 s  client 63836 connected
+  4.2 s  client 63836 sent HELLO 1, answered 0 PING(s)
+  4.2 s  client 63836 sent HELLO 2, answered 0 PING(s)
+  9.2 s  client 63836 sent nothing for 3000 ms: declared dead, closing
+ 13.7 s  client 63842 connected
+ 13.7 s  client 63842 sent HELLO 1, answered 0 PING(s)
+ 13.7 s  client 63842 sent HELLO 2, answered 0 PING(s)
+ 21.2 s  client 63842 closed the connection
+\end{minted}
+\end{listing}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Output of HeartbeatClient for the three runs (Java 25.0.5.1, macOS)}
+\label{lst:ch3-hb-client-output}
+\begin{minted}[linenos=false]{text}
+client A (idle 3 s)
+  0.0 s  connected from port 63833, keep-alive 30 s
+  0.0 s  -> HELLO 1
+  0.0 s  <- ECHO HELLO 1
+  0.0 s  -> HELLO 2
+  0.0 s  <- ECHO HELLO 2
+  1.0 s  -> PING
+  1.0 s  <- PONG
+  2.1 s  -> PING
+  2.1 s  <- PONG
+  3.0 s  -> BYE
+  3.0 s  <- BYE
+
+client B (idle 30 s, frozen at 2.5 s for 5 s)
+  0.0 s  connected from port 63836, keep-alive 30 s
+  0.0 s  -> HELLO 1
+  0.0 s  <- ECHO HELLO 1
+  0.0 s  -> HELLO 2
+  0.0 s  <- ECHO HELLO 2
+  1.0 s  -> PING
+  1.1 s  <- PONG
+  2.1 s  -> PING
+  2.1 s  <- PONG
+  7.5 s  -> PING
+  7.5 s  connection lost: server closed the connection
+
+client C (idle 30 s, server frozen at 2.5 s)
+  0.0 s  connected from port 63842, keep-alive 30 s
+  0.0 s  -> HELLO 1
+  0.0 s  <- ECHO HELLO 1
+  0.0 s  -> HELLO 2
+  0.0 s  <- ECHO HELLO 2
+  1.0 s  -> PING
+  1.0 s  <- PONG
+  2.1 s  -> PING
+  2.1 s  <- PONG
+  3.1 s  -> PING
+  4.1 s  -> PING
+  5.1 s  connection lost: nothing received for 3000 ms: server declared dead, closing
+\end{minted}
+
+The outputs show the three cases:
+\begin{itemize}
+    \item \textbf{A healthy idle connection.} Client~A's requests count as traffic, so the first \texttt{PING} leaves one second after \texttt{HELLO 2}, and one more each second while the client is idle. The server answered two of them before \texttt{BYE}.
+    \item \textbf{A hung client.} Client~B's last \texttt{PING} reached the server at about 6.2 seconds on the server's clock; three seconds later, at 9.2, the read timeout fired and the server closed the connection. Keep-alive would have seen nothing wrong, because the frozen client's kernel still acknowledged every segment. When client~B resumed, its timer at once sent a \texttt{PING}, and the \texttt{write} succeeded although the server had already closed: a successful write says nothing about delivery (Section~\ref{sec:ch3-close}). The reader then found the \texttt{FIN}.
+    \item \textbf{A hung server.} The server's kernel accepted client~C's \texttt{PING}s at 3.1 and 4.1 seconds, so both writes succeeded, but no \texttt{PONG} came back. Three seconds after the last \texttt{PONG}, at 5.1 seconds, the client declared the server dead and closed. When the server resumed, it read the two \texttt{PING}s that had waited in its receive buffer, and then the end of the stream (21.2 seconds on its clock).
+\end{itemize}
+
+The heartbeat also bounds how long a silent client can hold a thread and a file descriptor (Section~\ref{sec:ch3-fd}), but it is not a defence on its own. A hostile client that sends a \texttt{PING} every two seconds keeps its connection for ever, and \texttt{readLine} accepts a line of any length, so a peer that never sends a line feed makes the buffer grow without limit. A maximum frame size is the subject of Chapter~\ref{sec:ch4-buffers}, and limits on connections and their lifetime are the subject of Chapters~\ref{sec:ch6-cs} and~\ref{sec:ch10-sec}. Finally, these heartbeats are not authenticated: an on-path attacker can answer the \texttt{PING}s of a dead server with forged \texttt{PONG}s. The secure channel of Chapter~\ref{sec:ch10-sec} authenticates every frame, heartbeats included.
+
 The connection pools of Chapter~\ref{sec:ch6-cs} combine both: keep-alive or periodic validation to drop dead connections, and a maximum idle time shorter than any timeout on the path.
 
 \section{File Descriptors}
@@ -1673,8 +2026,6 @@ A server that receives a \texttt{SYN} keeps the half-open connection in \texttt{
 
 SYN cookies remove the state. Daniel J.~Bernstein proposed them in September 1996, after a SYN flood had shut down the mail service of a New York provider, and worked out the details with Eric Schenk; Appendix~A of \gls{rfc}~4987 describes them. When the queue is full, the server encodes what it needs to remember in its own \gls{isn}, sends the \texttt{SYN,ACK} and forgets the connection. A real client answers with an \texttt{ACK} whose acknowledgment number is that \gls{isn} plus one; the server checks it, recovers the state and creates the connection only then. Figure~\ref{fig:ch3-cookie} shows the layout that Linux uses (\texttt{net/ipv4/syncookies.c}): the top 8 bits are a counter that increases every minute, the bottom 24 bits a keyed hash of the 4-tuple and the counter plus the index of the \gls{mss} in a table of four values, and the whole is offset by a second keyed hash and the client's \gls{isn}.
 
-Listing~\ref{lst:ch3-cookies} computes both keyed values of this chapter with \gls{bc}: the \gls{isn} of \gls{rfc}~6528 and the SYN cookie of Figure~\ref{fig:ch3-cookie}. Like Linux, it uses SipHash-2-4, a fast pseudorandom function with a 128-bit key and a 64-bit output, designed for short inputs such as a 4-tuple. The \gls{jdk} has no SipHash: asking \texttt{Mac.getInstance} for \texttt{SipHash-2-4} throws \texttt{NoSuchAlgorithmException}. \gls{bc} provides it as the lightweight class \texttt{org.bouncycastle.crypto.macs.SipHash} in \texttt{bcprov-jdk18on}, and its provider registers the same function as \texttt{SipHash-2-4} for the \gls{jca}. The program first checks the class against the test vector of the reference implementation (a key of bytes \texttt{00} to \texttt{0f} and a message of bytes \texttt{00} to \texttt{0e}), then computes \glspl{isn} and cookies, and finally tries ten million random acknowledgment numbers, as a blind attacker would.
-
 \begin{figure}[H]
 \caption{The SYN cookie: the server's ISN as Linux builds it, with h1 and h2 two keyed hashes of the 4-tuple}
 \label{fig:ch3-cookie}
@@ -1689,6 +2040,54 @@ Listing~\ref{lst:ch3-cookies} computes both keyed values of this chapter with \g
   \node[font=\small] at (16,-0.85) {cookie $=$ h1(4-tuple) $+$ client ISN $+$ (the 32 bits above), mod $2^{32}$};
 \end{tikzpicture}
 \end{figure}
+
+Figure~\ref{fig:ch3-syncookies} follows a flood, a real client and a blind attacker through the exchange. Each forged \texttt{SYN} costs the server one \texttt{SYN,ACK} and no memory, and the answer goes to the forged address, not to the attacker. The real client returns the cookie in its \texttt{ACK}, and with it everything the server needs to rebuild the connection. A blind attacker who sends an \texttt{ACK} without having seen the \texttt{SYN,ACK} must guess the cookie, and fails the check.
+
+\begin{figure}[H]
+\caption{SYN cookies during a flood: the server keeps no state between the SYN,ACK and the ACK, and rebuilds the connection from the cookie that the client returns}
+\label{fig:ch3-syncookies}
+\centering
+\begin{tikzpicture}[x=0.85cm,y=0.62cm,font=\scriptsize]
+  \node[dbox,fill=red!15,minimum width=2.6cm] at (0,1.1) {attacker\\(forged sources)};
+  \node[dout,minimum width=2.6cm] at (6.5,1.1) {server kernel};
+  \node[dfn,minimum width=2.6cm] at (13,1.1) {client};
+  \foreach \x in {0,6.5,13} \draw[gray] (\x,0.3) -- (\x,-14.4);
+  % the flood
+  \foreach \d in {0.5,0.8,1.1}
+    \draw[->,thick,red!70!black] (0,-\d) -- (6.5,-\d-0.5);
+  \node[text=red!70!black] at (3.25,-0.05) {\texttt{SYN} from forged addresses, $\times N$};
+  \node[dkey,font=\scriptsize] at (6.5,-2.6) {SYN queue full: answer with cookies};
+  \draw[->,thick,dashed,orange!80!black] (6.5,-3.7) -- (1.0,-4.0)
+    node[pos=0.55,above,sloped] {\texttt{SYN,ACK} to the forged address};
+  \node[text=red!70!black,font=\small] at (0.85,-4.02) {$\times$};
+  \node[anchor=north west,align=left,text=gray] at (0.2,-4.3)
+    {lost, or answered with \texttt{RST}};
+  % the real client
+  \draw[->,thick,blue!70!black] (13,-5.3) -- (6.5,-5.8)
+    node[midway,above,sloped] {\texttt{SYN} seq=$x$, MSS 1460};
+  \node[font=\tiny\ttfamily,anchor=south east] at (12.95,-5.25) {SYN-SENT};
+  \node[dgray,align=left,font=\scriptsize] at (6.5,-7.1)
+    {$c = h_1 + x + \bigl(t \cdot 2^{24} + (h_2 + i_\mathit{MSS}) \bmod 2^{24}\bigr)$\\
+     no \texttt{SYN-RECEIVED} entry is kept};
+  \draw[->,thick,orange!80!black] (6.5,-8.4) -- (13,-8.9)
+    node[midway,above,sloped] {\texttt{SYN,ACK} seq=$c$ ack=$x$+1};
+  \draw[->,thick,blue!70!black] (13,-9.6) -- (6.5,-10.1)
+    node[midway,above,sloped] {\texttt{ACK} seq=$x$+1 ack=$c$+1};
+  \node[font=\tiny\ttfamily,anchor=north east] at (12.95,-9.65) {ESTABLISHED};
+  \node[dgray,align=left,font=\scriptsize] at (6.5,-11.6)
+    {$v = (\mathit{ack} - 1) - h_1 - (\mathit{seq} - 1)$\\
+     age $= t - (v \gg 24) \in \{0, 1\}$ minutes\\
+     $i_\mathit{MSS} = (v - h_2) \bmod 2^{24} < 4$\\
+     valid: \texttt{ESTABLISHED}, into the accept queue};
+  % the blind attacker
+  \draw[->,thick,red!70!black] (0,-13.3) -- (6.5,-13.8)
+    node[midway,above,sloped] {\texttt{ACK} ack=guess};
+  \node[anchor=west,text=red!70!black] at (6.6,-13.8)
+    {check fails, dropped ($2^{-29}$ per guess)};
+\end{tikzpicture}
+\end{figure}
+
+Listing~\ref{lst:ch3-cookies} computes both keyed values of this chapter with \gls{bc}: the \gls{isn} of \gls{rfc}~6528 and the SYN cookie of Figure~\ref{fig:ch3-cookie}. Like Linux, it uses SipHash-2-4, a fast pseudorandom function with a 128-bit key and a 64-bit output, designed for short inputs such as a 4-tuple. The \gls{jdk} has no SipHash: asking \texttt{Mac.getInstance} for \texttt{SipHash-2-4} throws \texttt{NoSuchAlgorithmException}. \gls{bc} provides it as the lightweight class \texttt{org.bouncycastle.crypto.macs.SipHash} in \texttt{bcprov-jdk18on}, and its provider registers the same function as \texttt{SipHash-2-4} for the \gls{jca}. The program first checks the class against the test vector of the reference implementation (a key of bytes \texttt{00} to \texttt{0f} and a message of bytes \texttt{00} to \texttt{0e}), then computes \glspl{isn} and cookies, and finally tries ten million random acknowledgment numbers, as a blind attacker would.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{RFC 6528 initial sequence numbers and SYN cookies with SipHash-2-4 from Bouncy Castle}
@@ -1886,7 +2285,7 @@ Keyed \glspl{isn}, exact resets and cookies are defences against off-path attack
     \item \texttt{isConnected} records history; closing a socket's stream closes the socket. The kernel completes handshakes into an accept queue limited by the backlog, and drops \texttt{SYN}s when it is full.
     \item Connect and read have separate timeouts, write has none; a deadline bounds a whole message against slow senders.
     \item Options such as \texttt{TCP\_NODELAY}, the buffer sizes, \texttt{SO\_LINGER} and \texttt{SO\_REUSEADDR} change how the kernel handles a connection; Nagle's algorithm costs a round trip when a message is written in pieces.
-    \item Keep-alive detects dead hosts and paths after minutes if configured; only an application heartbeat detects a hung program.
+    \item Keep-alive detects dead hosts and paths after minutes if configured; only an application heartbeat detects a hung program. A client that sends a \texttt{PING} when idle, and a read deadline of a few intervals on both sides, find a hung peer in seconds.
     \item Every socket is a file descriptor, limited per process; leaks end in \texttt{Too many open files}.
     \item \gls{tcp} resists off-path attackers with keyed \glspl{isn}, exact resets and SYN cookies, which \gls{bc}'s SipHash computes here; against on-path attackers only cryptography helps.
 \end{itemize}
