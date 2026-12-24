@@ -1,2 +1,1840 @@
 \chapter{Buffers, Streams and Framing}
 \label{sec:ch4-buffers}
+
+% ---- Styles for the diagrams of this chapter ----
+\tikzset{
+  dbox/.style={draw,rounded corners=2pt,minimum height=0.75cm,minimum width=1.9cm,align=center,font=\small},
+  ddata/.style={dbox,fill=green!15},
+  dkey/.style={dbox,fill=yellow!30},
+  dfn/.style={dbox,fill=blue!15,thick},
+  dout/.style={dbox,fill=orange!20},
+  dgray/.style={dbox,fill=gray!15},
+  cell/.style={draw,minimum width=0.62cm,minimum height=0.55cm,inner sep=0pt,font=\scriptsize\ttfamily},
+  bmark/.style={font=\tiny,align=center},
+}
+
+Chapter~\ref{sec:ch3-tcp} followed a \gls{tcp} connection from its first \texttt{SYN} to its last \texttt{ACK}. This chapter follows the bytes inside it. A \texttt{write} does not send anything: it copies bytes into a buffer of the kernel, which sends them when the peer has room. A \texttt{read} does not receive a message: it returns whatever has arrived, which may be part of a message, several messages, or a message and a half. Everything a protocol needs on top of that, where one message ends and the next begins, how large a message may be, and what happens when the peer reads slowly or lies about a length, the program must build itself. Every protocol of Volume~3 does it in its own way, and many of their known attacks are attacks on exactly this layer.
+
+The chapter covers:
+\begin{itemize}
+    \item the send and receive buffers of the kernel and the receive window, filled until the writer blocks (Section~\ref{sec:ch4-window});
+    \item back-pressure, and a deadline for writes against a peer that never reads (Section~\ref{sec:ch4-backpressure});
+    \item the stack of \texttt{java.io} streams: how many writes reach the socket, what \texttt{flush} does, and who hides errors (Section~\ref{sec:ch4-streams});
+    \item partial reads, and the methods that read exactly $n$ bytes (Section~\ref{sec:ch4-partial});
+    \item framing by hand: delimiters, length prefixes, variable-length integers and \gls{der}, with the attacks on each (Section~\ref{sec:ch4-framing});
+    \item \texttt{ByteBuffer}: position, limit and capacity, heap and direct memory, a frame decoder, and an over-read of stale bytes (Section~\ref{sec:ch4-bytebuffer});
+    \item zero-copy file transfer with \texttt{FileChannel.transferTo}, measured (Section~\ref{sec:ch4-zerocopy});
+    \item a summary of the attacks on this layer and their defences (Section~\ref{sec:ch4-security}).
+\end{itemize}
+
+The programs are in package \texttt{com.net.ch4} and use only the loopback interface. Two of them need \gls{bc}: \texttt{LengthFraming} uses \texttt{org.bouncycastle.util.Pack} and \texttt{DerFraming} the \gls{asn1} parser and \texttt{org.bouncycastle.util.io.Streams}, all in \texttt{bcprov-jdk18on} 1.87. Buffer sizes in the outputs are those of macOS 26.6.2 on an Apple-silicon (arm64) Mac; Table~\ref{tab:ch4-bufsizes} gives the Linux values next to them.
+
+\section{Kernel Buffers and the Receive Window}
+\label{sec:ch4-window}
+
+\subsection{Where the Bytes Wait}
+
+Each end of a \gls{tcp} connection has two buffers in the kernel (Figure~\ref{fig:ch4-path}). The \textbf{send buffer} holds bytes that the program has written and that the peer has not yet acknowledged: some are not sent yet, others are sent and must be kept until they are acknowledged, in case they must be retransmitted. The \textbf{receive buffer} holds bytes that have arrived in order and that the program has not yet read. A \texttt{write} returns as soon as all its bytes are in the send buffer; a \texttt{read} returns as soon as at least one byte is in the receive buffer.
+
+\begin{figure}[H]
+\caption{The path of a byte: the writer's send buffer, the network, the reader's receive buffer, and the window that flows back}
+\label{fig:ch4-path}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[dashed,gray] (1.6,1.0) -- (1.6,-1.9);
+  \draw[dashed,gray] (11.0,1.0) -- (11.0,-1.9);
+  \node[dfn,minimum width=2.2cm] (wa) at (0,0) {writer\\(program)};
+  \node[dkey,minimum width=2.6cm,minimum height=1.1cm] (sb) at (3.6,0) {send buffer\\\texttt{Send-Q}};
+  \node[dkey,minimum width=2.6cm,minimum height=1.1cm] (rb) at (9.0,0) {receive buffer\\\texttt{Recv-Q}};
+  \node[dfn,minimum width=2.2cm] (ra) at (12.6,0) {reader\\(program)};
+  \draw[->,thick] (wa) -- node[above,fill=white,inner sep=1pt,yshift=2pt] {\texttt{write}} (sb);
+  \draw[->,thick,blue!70!black] (sb) -- node[above] {segments} (rb);
+  \draw[->,thick] (rb) -- node[above,fill=white,inner sep=1pt,yshift=2pt] {\texttt{read}} (ra);
+  \draw[->,thick,orange!80!black] (rb.south) .. controls (8.2,-1.5) and (4.4,-1.5) .. (sb.south)
+    node[midway,below,align=center] {\texttt{ACK}s carry the window:\\free space in the receive buffer};
+  \node[gray,anchor=south] at (6.3,0.7) {kernels};
+  \node[gray,anchor=north west] at (-1.1,-1.3) {user space};
+  \node[gray,anchor=north east] at (13.7,-1.3) {user space};
+\end{tikzpicture}
+\end{figure}
+
+The receiver tells the sender how much room it has. Every segment carries the 16-bit Window field of Chapter~\ref{sec:ch3-tcp}, scaled by the window-scale factor: the number of bytes, counted from the acknowledgment number, that the receiver will accept. Section~3.8.6 of \gls{rfc}~9293 (Managing the Window) describes the rules. The window is the free space of the receive buffer, so when the reading program stops reading, the window shrinks with every segment that arrives, until it is zero. The sender then stops sending, its own send buffer fills with unsent bytes, and the next \texttt{write} of the sending program blocks. This is \gls{tcp}'s \textbf{flow control}: a slow reader slows the writer, through two buffers and one field.
+
+Two refinements keep the window from becoming inefficient. Section~3.8.6.2 of \gls{rfc}~9293 (Silly Window Syndrome Avoidance) asks the receiver not to announce a window that opened by a few bytes, and the sender not to send small segments into it: the receiver waits until the window has opened by at least one \gls{mss} or half its buffer, and the sender waits until it can fill a segment. A window therefore reopens in jumps, which the measurements below show. And Section~3.8.6.3 lets the receiver delay acknowledgments, as Chapter~\ref{sec:ch3-options} measured with Nagle's algorithm.
+
+The sizes of the buffers are set by the kernel, and a program can only ask (Table~\ref{tab:ch4-bufsizes}). Both systems grow the buffers of busy connections by themselves (\emph{auto-tuning}). On Linux, a program that sets \texttt{SO\_RCVBUF} or \texttt{SO\_SNDBUF} switches auto-tuning off for that buffer, as the \texttt{ip-sysctl} documentation says, so setting a size is usually worse than leaving it alone. The receive buffer must be set on the \texttt{ServerSocket} before \texttt{bind}, because its size decides the window scale that the \texttt{SYN,ACK} announces (Section~\ref{sec:ch3-options}).
+
+\begin{table}[H]
+\caption{Socket buffer sizes on Linux and macOS}
+\label{tab:ch4-bufsizes}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{5.4cm}>{\raggedright\arraybackslash}p{5.0cm}}
+\hline
+\textbf{Setting} & \textbf{Linux (\texttt{ip-sysctl})} & \textbf{macOS 26.6.2 (\texttt{sysctl})} \\ \hline\hline
+Initial receive buffer & \texttt{tcp\_rmem}[1] = 131\,072 & \texttt{net.inet.tcp.recvspace} = 131\,072 \\ \hline
+Initial send buffer & \texttt{tcp\_wmem}[1] = 16\,384 & \texttt{net.inet.tcp.sendspace} = 131\,072 \\ \hline
+Auto-tuning maximum & receive: 131\,072 to 32~MiB; send: 64~KiB to 4~MiB, depending on memory & 4\,194\,304 each (\texttt{autorcvbufmax}, \texttt{autosndbufmax}) \\ \hline
+Auto-tuning switch & \texttt{tcp\_moderate\_rcvbuf}; off for a socket that sets its size & \texttt{net.inet.tcp.doautorcvbuf} = 1 \\ \hline
+Value read back & double the value set (\texttt{socket(7)}) & the kernel's own rounding \\ \hline
+\end{tabular}
+\end{table}
+
+\subsection{Filling the Window}
+
+Listing~\ref{lst:ch4-window} makes the receiver stop reading. It asks for 64~KiB buffers on both sides, starts a writer thread that writes 4~KiB blocks for ever, and waits until the count of written bytes stops growing. It then runs \texttt{netstat} to read the two queues of the connection, and finally lets the receiver read 16~KiB every 50 milliseconds while it watches the writer.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A writer that fills both buffers and blocks, then follows a slow reader}
+\label{lst:ch4-window}
+\begin{minted}{java}
+package com.net.ch4;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.concurrent.atomic.AtomicLong;
+
+/** Fills the send and receive buffers until the writer blocks, then drains them. */
+public class WindowFill {
+
+    static final int BUFFER = 64 * 1024;          // asked for on both sides
+    static final AtomicLong written = new AtomicLong();
+
+    public static void main(String[] args) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket listener = new ServerSocket()) {
+            listener.setReceiveBufferSize(BUFFER);  // before bind: sets window scale
+            listener.bind(new InetSocketAddress(loopback, 0), 50);
+            Socket client = new Socket();
+            client.setSendBufferSize(BUFFER);
+            client.connect(listener.getLocalSocketAddress(), 2_000);
+            try (client; Socket server = listener.accept()) {
+                System.out.printf("asked %d; SO_SNDBUF %d, SO_RCVBUF %d%n", BUFFER,
+                        client.getSendBufferSize(), server.getReceiveBufferSize());
+                Thread writer = Thread.ofPlatform().name("writer")
+                        .start(() -> writeForever(client));
+
+                // Phase 1: nobody reads; wait until the writer stops making progress
+                long last = -1;
+                while (written.get() != last) {
+                    last = written.get();
+                    Thread.sleep(500);
+                }
+                System.out.printf("writer blocked after %,d bytes, thread state %s%n",
+                        last, writer.getState());
+                netstat(client.getLocalPort());
+
+                // Phase 2: the server reads 16 KiB every 50 ms, about 320 KiB/s
+                InputStream in = server.getInputStream();
+                byte[] chunk = new byte[16 * 1024];
+                long start = System.nanoTime(), before = written.get();
+                for (int i = 1; i <= 80; i++) {
+                    in.readNBytes(chunk, 0, chunk.length);
+                    Thread.sleep(50);
+                    if (i % 20 == 0) {
+                        double s = (System.nanoTime() - start) / 1e9;
+                        System.out.printf("reader %4.1f s: writer at %,d bytes,"
+                                + " %,.0f KiB/s%n", s, written.get(),
+                                (written.get() - before) / 1024.0 / s);
+                    }
+                }
+            }
+        }
+    }
+
+    static void writeForever(Socket s) {
+        byte[] block = new byte[4 * 1024];
+        try {
+            OutputStream out = s.getOutputStream();
+            while (true) {
+                out.write(block);                     // blocks when buffers are full
+                written.addAndGet(block.length);
+            }
+        } catch (IOException e) {
+            // the socket was closed at the end of main
+        }
+    }
+
+    static void netstat(int port) throws IOException, InterruptedException {
+        Process p = new ProcessBuilder("netstat", "-an", "-p", "tcp")
+                .redirectErrorStream(true).start();
+        String header = "Proto Recv-Q Send-Q";
+        String all = new String(p.getInputStream().readAllBytes());
+        for (String line : all.split("\n")) {
+            if (line.startsWith(header) || line.contains("." + port + " ")) {
+                System.out.println("  " + line.trim().replaceAll("\\s+", " "));
+            }
+        }
+        p.waitFor();
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of WindowFill (Java 25.0.5.1, macOS)}
+\label{lst:ch4-window-output}
+\begin{minted}[linenos=false]{text}
+asked 65536; SO_SNDBUF 81660, SO_RCVBUF 342972
+writer blocked after 413,696 bytes, thread state RUNNABLE
+  Proto Recv-Q Send-Q Local Address Foreign Address (state)
+  tcp4 335872 0 127.0.0.1.56942 127.0.0.1.56943 ESTABLISHED
+  tcp4 0 81608 127.0.0.1.56943 127.0.0.1.56942 ESTABLISHED
+reader  1.1 s: writer at 929,792 bytes, 464 KiB/s
+reader  2.2 s: writer at 1,204,224 bytes, 355 KiB/s
+reader  3.3 s: writer at 1,462,272 bytes, 314 KiB/s
+reader  4.3 s: writer at 1,728,512 bytes, 296 KiB/s
+\end{minted}
+\end{listing}
+
+The output (Listing~\ref{lst:ch4-window-output}) shows four things:
+\begin{itemize}
+    \item \textbf{The kernel decides the sizes.} The program asked for 65\,536 bytes and got a send buffer of 81\,660 and a receive buffer of 342\,972: macOS rounds the values and its auto-tuning had already grown the receive buffer. A program must read back what it set.
+    \item \textbf{The bytes are in the two queues.} When the writer stopped, 335\,872 bytes waited in the receiver's \texttt{Recv-Q} and 81\,608 in the sender's \texttt{Send-Q}, 417\,480 in total, all of them accepted by \texttt{write} calls that returned or were still running. The writer had counted 413\,696 bytes, 101 whole blocks: the other 3\,784 bytes belong to the 102nd \texttt{write}, which copied part of its block into the send buffer and then blocked. A blocking \texttt{write} returns only when every byte is in the kernel.
+    \item \textbf{A blocked writer looks busy.} The thread state is \texttt{RUNNABLE}, not \texttt{BLOCKED} or \texttt{WAITING}: a platform thread inside a native \texttt{write} is running as far as the \gls{jvm} knows. A thread dump of a stuck server shows such threads as runnable in \texttt{SocketOutputStream.write} or a similar frame (Chapter~\ref{sec:ch8-debug}).
+    \item \textbf{The writer runs at the reader's speed.} The reader takes about 300~KiB per second, and the writer's average rate falls towards it as the head start of the full buffers is used up. Between samples, the writer sometimes does not move at all: the window reopens in jumps, as Section~3.8.6.2 of \gls{rfc}~9293 asks.
+\end{itemize}
+
+\subsection{Zero Window and the Persist Timer}
+
+When the window is zero, the sender may not send data, but it must not wait silently either: if the segment that reopens the window were lost, both sides would wait for ever. Section~3.8.6.1 of \gls{rfc}~9293 (Zero-Window Probing) therefore requires the sender to probe a zero window (MUST-36): a timer, the \emph{persist timer}, sends at least one byte of new data from time to time, with exponential back-off, and the receiver answers with its current window. The same section lets a receiver keep its window closed indefinitely (MAY-8), and requires the sender to keep the connection open as long as the receiver acknowledges the probes (MUST-37).
+
+This is the right rule for a slow reader and a dangerous one for a server. A client that opens a connection, asks for a large response and never reads it keeps the server's send buffer full, and the server's writing thread blocked, for as long as its kernel answers the probes, which costs the client nothing. \gls{rfc}~6429, whose clarification \gls{rfc}~9293 absorbed, describes this attack and concludes that \gls{tcp} itself must not close such a connection, but that the application, or the operating system's resource management, may. In Java, that means the program: \texttt{Socket} has no write timeout, so a deadline for a write must be built, as \texttt{WriteDeadline} does in Listing~\ref{lst:ch4-deadline}.
+
+\section{Back-Pressure}
+\label{sec:ch4-backpressure}
+
+\subsection{A Blocking Write Is Back-Pressure}
+
+\emph{Back-pressure} is the signal that travels from a slow consumer back to a fast producer, so that the producer slows down instead of piling work up. Listing~\ref{lst:ch4-window} showed it in its simplest form: the blocking \texttt{write}. A server whose thread writes a response to a slow client blocks, so it reads no further requests from that client, so the client's own writes block in turn. Nothing grows without limit, because every stage holds at most a buffer.
+
+A program breaks this chain as soon as it puts an unbounded queue between two stages: a thread that reads requests and hands them to a pool through an unbounded queue, or a writer that appends responses to a list that another thread sends. The queue then absorbs the difference in speed, in memory, until the process runs out of it. Each stage must instead do one of three things when the next stage is full: \textbf{wait} (block, as a socket does), \textbf{drop} (discard the work, as a router drops packets), or \textbf{fail} (refuse the work and tell the caller). Chapter~\ref{sec:ch6-cs} applies this choice to thread pools, whose queue and rejection policy make exactly this decision, and Chapter~\ref{sec:ch5-nio} to non-blocking channels, where a write that does not fit returns at once and the program must keep the rest itself.
+
+\subsection{A Deadline for Writes}
+
+Waiting is the right answer only for a bounded time. Listing~\ref{lst:ch4-deadline} plays the slow-read attack of the previous section: a client asks for 64~MiB and reads nothing. The server writes through \texttt{writeWithDeadline}, which schedules a watchdog task before it starts and cancels it when the write completes. If the deadline passes first, the watchdog closes the socket, which wakes the blocked \texttt{write} with an exception. This is the only way to stop a blocking write in \texttt{java.net}; Chapter~\ref{sec:ch5-nio} gets the same result with non-blocking channels and a selector.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A deadline for a whole write, against a client that never reads}
+\label{lst:ch4-deadline}
+\begin{minted}{java}
+package com.net.ch4;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.time.Duration;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+
+/** A deadline for a whole write, against a peer that never reads. */
+public class WriteDeadline {
+
+    static final ScheduledExecutorService WATCHDOG =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "watchdog");
+                t.setDaemon(true);
+                return t;
+            });
+
+    public static void main(String[] args) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket listener = new ServerSocket(0, 50, loopback);
+                Socket attacker = new Socket(loopback, listener.getLocalPort());
+                Socket server = listener.accept()) {
+            System.out.println("a client on port " + attacker.getLocalPort()
+                    + " asks for 64 MiB and never reads");
+            byte[] response = new byte[64 * 1024 * 1024];
+            long start = System.nanoTime();
+            try {
+                Duration deadline = Duration.ofSeconds(2);
+                long sent = writeWithDeadline(server, response, deadline);
+                System.out.println("sent " + sent + " bytes");
+            } catch (IOException e) {
+                System.out.printf("after %.1f s: %s%n",
+                        (System.nanoTime() - start) / 1e9, e.getMessage());
+            }
+            System.out.println("server socket closed: " + server.isClosed());
+        }
+    }
+
+    /** Writes in 64 KiB pieces; closes the socket if the whole write is late. */
+    static long writeWithDeadline(Socket s, byte[] data, Duration deadline)
+            throws IOException {
+        long[] sent = {0};
+        ScheduledFuture<?> alarm = WATCHDOG.schedule(() -> {
+            try {
+                s.close();                        // wakes the blocked write
+            } catch (IOException e) {
+                // already closed
+            }
+        }, deadline.toMillis(), TimeUnit.MILLISECONDS);
+        try {
+            OutputStream out = s.getOutputStream();
+            for (int off = 0; off < data.length; off += 64 * 1024) {
+                int n = Math.min(64 * 1024, data.length - off);
+                out.write(data, off, n);
+                sent[0] += n;
+            }
+            return sent[0];
+        } catch (IOException e) {
+            if (s.isClosed()) {
+                throw new IOException("write deadline of " + deadline.toSeconds()
+                        + " s passed after " + sent[0] + " bytes: "
+                        + e.getMessage(), e);
+            }
+            throw e;
+        } finally {
+            alarm.cancel(false);
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of WriteDeadline (Java 25.0.5.1, macOS)}
+\label{lst:ch4-deadline-output}
+\begin{minted}[linenos=false]{text}
+a client on port 56946 asks for 64 MiB and never reads
+after 2.0 s: write deadline of 2 s passed after 1441792 bytes: Socket closed
+server socket closed: true
+\end{minted}
+\end{listing}
+
+After two seconds, the server had written 1\,441\,792 bytes, which filled the two buffers of the connection, and the watchdog closed the socket (Listing~\ref{lst:ch4-deadline-output}). The deadline covers the whole response, not one call: a client that reads one byte a second, and so keeps every \texttt{write} making a little progress, is stopped in the same way, which a per-call timeout could not do. The read side needs the same protection, a deadline for a whole request, which Section~\ref{sec:ch3-timeouts} built.
+
+\section{The Stream Stack}
+\label{sec:ch4-streams}
+
+\subsection{Layers and What Each Write Does}
+
+The streams of a \texttt{Socket} are thin: every \texttt{write} on \texttt{getOutputStream()} is one system call, and every call can become a segment of its own, at once with \texttt{TCP\_NODELAY} or after a delay without it (Section~\ref{sec:ch3-options}). Programs rarely use them directly. They wrap them in a stack of decorators, each of which adds one thing (Table~\ref{tab:ch4-streams}), and the number of system calls depends on the stack.
+
+\begin{table}[H]
+\caption{The java.io classes stacked on a socket stream}
+\label{tab:ch4-streams}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.8cm}>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}p{5.0cm}}
+\hline
+\textbf{Class} & \textbf{Adds} & \textbf{Watch out} \\ \hline\hline
+\texttt{BufferedOutputStream} & an 8~KiB buffer; one call when full or flushed & nothing is sent until \texttt{flush} \\ \hline
+\texttt{BufferedInputStream} & fewer \texttt{read} calls & reads ahead: bytes it holds are lost to other readers \\ \hline
+\texttt{DataOutputStream} & big-endian integers, \texttt{writeUTF} & \texttt{writeBytes} and \texttt{writeChars} write one character per call \\ \hline
+\texttt{DataInputStream} & \texttt{readInt}, \texttt{readFully} & \texttt{readLine} is deprecated: it does not convert bytes to characters \\ \hline
+\texttt{OutputStreamWriter}, \texttt{InputStreamReader} & characters to bytes and back & always name the charset \\ \hline
+\texttt{BufferedReader} & \texttt{readLine} & accepts \texttt{LF}, \texttt{CR} or \texttt{CRLF}; no length limit \\ \hline
+\texttt{PrintWriter} & \texttt{println}, \texttt{printf} & never throws: errors only set a flag \\ \hline
+\end{tabular}
+\end{table}
+
+Listing~\ref{lst:ch4-streams} counts the calls that reach the socket. A small \texttt{FilterOutputStream} sits directly on the socket's stream and counts each \texttt{write}. The program sends the same frame, a 4-byte length and 14 bytes of text, through several stacks, and then closes the peer with a reset (Section~\ref{sec:ch3-close}) to see which classes report the failure.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Counting the writes that reach the socket through each stream stack}
+\label{lst:ch4-streams}
+\begin{minted}{java}
+package com.net.ch4;
+
+import java.io.BufferedOutputStream;
+import java.io.BufferedWriter;
+import java.io.DataOutputStream;
+import java.io.FilterOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.PrintWriter;
+import java.io.Writer;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+
+/** How many writes reach the socket through each stack, and who hides errors. */
+public class StreamStack {
+
+    /** Counts the write calls that reach the socket's own stream. */
+    static final class Counter extends FilterOutputStream {
+        int calls;
+        long bytes;
+
+        Counter(OutputStream out) {
+            super(out);
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            calls++;
+            bytes++;
+            out.write(b);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            calls++;
+            bytes += len;
+            out.write(b, off, len);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        byte[] body = "hello, framing".getBytes(StandardCharsets.US_ASCII);
+        try (ServerSocket listener = new ServerSocket(0, 50, loopback);
+                Socket client = new Socket(loopback, listener.getLocalPort());
+                Socket server = listener.accept()) {
+            Thread.ofVirtual().start(() -> drain(server));
+            OutputStream raw = client.getOutputStream();
+
+            Counter c = new Counter(raw);
+            DataOutputStream d = new DataOutputStream(c);
+            d.writeInt(body.length);
+            d.writeBytes("hello, framing");              // one call per character
+            report("DataOutputStream, writeInt + writeBytes", c);
+
+            c = new Counter(raw);
+            d = new DataOutputStream(c);
+            d.writeInt(body.length);
+            d.write(body);
+            report("DataOutputStream, writeInt + write(byte[])", c);
+
+            c = new Counter(raw);
+            d = new DataOutputStream(new BufferedOutputStream(c));
+            d.writeInt(body.length);
+            d.write(body);
+            report("Buffered, before flush", c);
+            d.flush();
+            report("Buffered, after flush", c);
+
+            c = new Counter(raw);
+            PrintWriter p = new PrintWriter(new OutputStreamWriter(c,
+                    StandardCharsets.US_ASCII), true);
+            p.println("hello, framing");
+            report("PrintWriter with autoflush, println", c);
+
+            // Errors: close the peer, then keep writing
+            reset(server);                                // the peer resets
+            Thread.sleep(100);
+            for (int i = 1; i <= 3; i++) {
+                p.println("line " + i);                   // no exception, ever
+            }
+            System.out.println("PrintWriter after reset: no exception,"
+                    + " checkError() = " + p.checkError());
+            Writer w = new BufferedWriter(new OutputStreamWriter(raw,
+                    StandardCharsets.US_ASCII));
+            try {
+                w.write("line 4\n");
+                w.flush();
+            } catch (IOException e) {
+                System.out.println("BufferedWriter after reset: " + e);
+            }
+        }
+    }
+
+    static void report(String what, Counter c) {
+        System.out.printf("%-43s %2d write call(s), %2d bytes%n",
+                what, c.calls, c.bytes);
+    }
+
+    static void reset(Socket s) throws IOException {
+        s.setSoLinger(true, 0);                           // close sends RST
+        s.close();
+    }
+
+    static void drain(Socket s) {
+        try {
+            s.getInputStream().transferTo(OutputStream.nullOutputStream());
+        } catch (IOException e) {
+            // closed
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of StreamStack (Java 25.0.5.1, macOS)}
+\label{lst:ch4-streams-output}
+\begin{minted}[linenos=false]{text}
+DataOutputStream, writeInt + writeBytes     15 write call(s), 18 bytes
+DataOutputStream, writeInt + write(byte[])   2 write call(s), 18 bytes
+Buffered, before flush                       0 write call(s),  0 bytes
+Buffered, after flush                        1 write call(s), 18 bytes
+PrintWriter with autoflush, println          1 write call(s), 15 bytes
+PrintWriter after reset: no exception, checkError() = true
+BufferedWriter after reset: java.net.SocketException: Broken pipe
+\end{minted}
+\end{listing}
+
+\subsection{flush, close and Hidden Errors}
+
+The counts in Listing~\ref{lst:ch4-streams-output} are the reason for the rule ``one message, one write'':
+\begin{itemize}
+    \item \textbf{One frame, fifteen calls.} \texttt{writeBytes} writes each character with a separate \texttt{write(int)}, so an 18-byte frame became 15 system calls and, with \texttt{TCP\_NODELAY}, up to 15 segments. \texttt{write(byte[])} needs two calls, header and body, which is exactly the pattern that Nagle's algorithm delays.
+    \item \textbf{A buffer joins them.} With a \texttt{BufferedOutputStream} in the stack, nothing reaches the socket until \texttt{flush}, and then the whole frame goes in one call. The danger is the opposite one: a program that forgets \texttt{flush} sends nothing, and both sides wait for each other until a timeout ends the conversation. Flush once per message, after the whole message is written.
+    \item \textbf{flush is not delivery.} \texttt{flush} moves bytes from the Java buffer into the kernel's send buffer and returns. It does not wait for the peer, or even for the network: the bytes may still be lost with the connection. Only an answer from the peer's program proves that it received them.
+    \item \textbf{PrintWriter swallows errors.} After the reset, three \texttt{println} calls threw nothing; the only trace is \texttt{checkError()}, which returns \texttt{true}. A \texttt{BufferedWriter} on the same socket threw \texttt{SocketException: Broken pipe} at once. Use \texttt{PrintWriter} on a socket only if the program calls \texttt{checkError} after each message; the heartbeat client of Section~\ref{sec:ch3-heartbeat} uses plain streams for this reason.
+\end{itemize}
+Closing any stream of the stack closes the socket, in both directions (Section~\ref{sec:ch3-lifecycle}), and a stack closes the streams below it. A program that only wants to mark the end of its output must call \texttt{shutdownOutput} instead. And a \texttt{BufferedInputStream} or \texttt{BufferedReader} may read more than it returns: once a buffered reader has been placed on a socket stream, every later read must go through it, or the bytes it already holds are lost.
+
+\section{Partial Reads}
+\label{sec:ch4-partial}
+
+\gls{tcp} delivers bytes, not writes: Section~2.2 of \gls{rfc}~9293 calls it ``a reliable, in-order, byte-stream service'', and Section~3.9.1.2 adds that even the \texttt{PSH} bit ``is not a record marker''. A sender's \texttt{write} of one megabyte may arrive as many reads, and three small writes may arrive as one. The contract of \texttt{InputStream.read(byte[])} reflects this: it blocks until at least one byte is available and returns between one byte and the length of the array, or $-1$ at the end of the stream. Listing~\ref{lst:ch4-partial} shows what that means in practice.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{What read, readNBytes and readFully return}
+\label{lst:ch4-partial}
+\begin{minted}{java}
+package com.net.ch4;
+
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.ArrayList;
+import java.util.List;
+
+/** One write is not one read: what read, readNBytes and readFully return. */
+public class PartialReads {
+
+    public static void main(String[] args) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket listener = new ServerSocket(0, 50, loopback);
+                Socket sender = new Socket(loopback, listener.getLocalPort());
+                Socket receiver = listener.accept()) {
+            OutputStream out = sender.getOutputStream();
+            InputStream in = receiver.getInputStream();
+
+            // 1. One write of 1 MiB, read with a 256 KiB buffer
+            Thread.ofVirtual().start(() -> write(out, new byte[1 << 20], 0));
+            byte[] buf = new byte[256 * 1024];
+            List<Integer> sizes = new ArrayList<>();
+            for (int total = 0; total < 1 << 20; ) {
+                int n = in.read(buf);
+                sizes.add(n);
+                total += n;
+            }
+            System.out.println("1 MiB in one write took " + sizes.size()
+                    + " reads of:");
+            System.out.println("  " + sizes.toString().replaceAll("[\\[\\],]", ""));
+
+            // 2. A 10-byte header that arrives in two pieces, 100 ms apart
+            Thread.ofVirtual().start(() -> {
+                write(out, new byte[6], 0);
+                write(out, new byte[4], 100);
+            });
+            System.out.println("available() before reading: " + in.available());
+            int n = in.read(new byte[10]);
+            System.out.println("read(byte[10]) returned " + n + " bytes");
+            System.out.println("the other " + in.readNBytes(10 - n).length
+                    + " came with readNBytes");
+
+            // 3. readFully waits for all 10 bytes, or fails at end of stream
+            Thread.ofVirtual().start(() -> {
+                write(out, new byte[6], 0);
+                write(out, new byte[4], 100);
+            });
+            DataInputStream data = new DataInputStream(in);
+            data.readFully(new byte[10]);
+            System.out.println("readFully(byte[10]) returned all 10 bytes");
+            write(out, new byte[3], 0);
+            sender.shutdownOutput();                      // FIN after 3 bytes
+            try {
+                data.readFully(new byte[10]);
+            } catch (IOException e) {
+                System.out.println("readFully with 3 bytes and a FIN: " + e);
+            }
+        }
+    }
+
+    static void write(OutputStream out, byte[] b, long delayMs) {
+        try {
+            Thread.sleep(delayMs);
+            out.write(b);
+        } catch (IOException | InterruptedException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of PartialReads (Java 25.0.5.1, macOS)}
+\label{lst:ch4-partial-output}
+\begin{minted}[linenos=false]{text}
+1 MiB in one write took 12 reads of:
+  65328 89852 16332 48996 65328 33184 130656 114740 131072 98200 131072 123816
+available() before reading: 6
+read(byte[10]) returned 6 bytes
+the other 4 came with readNBytes
+readFully(byte[10]) returned all 10 bytes
+readFully with 3 bytes and a FIN: java.io.EOFException
+\end{minted}
+\end{listing}
+
+One write of 1~MiB took twelve reads of irregular sizes, none of which was asked for (Listing~\ref{lst:ch4-partial-output}). The sizes depend on how fast the kernel moved the data and when the reader woke up, and change from run to run. A 10-byte header written in two pieces was returned by \texttt{read} as 6 bytes, and a program that assumes the whole header has arrived misreads every field after it. \texttt{available()} only reports what has already arrived, so it cannot tell whether a message is complete. Three methods read exactly $n$ bytes:
+\begin{itemize}
+    \item \texttt{DataInputStream.readFully(byte[])} blocks until the array is full and throws \texttt{EOFException} if the stream ends first, as the last line of the output shows. It needs an array of the full size in advance.
+    \item \texttt{InputStream.readNBytes(int n)} (Java~11) reads up to $n$ bytes and returns fewer only at the end of the stream, which the caller must check. It allocates as the bytes arrive: asked for 1~GiB from a stream that held 40 bytes, it allocated about 17~KB, not 1~GiB.
+    \item \gls{bc}'s \texttt{org.bouncycastle.util.io.Streams.readFully(InputStream, byte[])} fills the array as far as the stream allows and returns the count, without throwing at the end of the stream; \texttt{Streams.readLenBytesFully} reads a given length and allocates as the bytes arrive.
+\end{itemize}
+Every read of a fixed-size field, such as a header or a length, must go through one of them.
+
+\section{Framing}
+\label{sec:ch4-framing}
+
+\subsection{Four Ways to Mark a Message}
+
+Since the stream has no boundaries, a protocol must mark them in the bytes. There are four ways to do it (Figure~\ref{fig:ch4-framing}):
+\begin{itemize}
+    \item \textbf{A delimiter} ends each message with a byte sequence that cannot occur inside it, such as \texttt{CR LF}. Text protocols use it. The receiver must scan every byte, and the content must be escaped or restricted so that it never contains the delimiter.
+    \item \textbf{A length prefix} puts the size of the message in a fixed-size field in front of it. The receiver reads the field, then exactly that many bytes. Binary protocols use it.
+    \item \textbf{A self-describing encoding} such as \gls{der} carries a tag and a length in front of every value, at every level of nesting, with a length field that is itself variable in size.
+    \item \textbf{The end of the stream} marks the end of the only message: the sender writes and then half-closes or closes. It is the simplest and the weakest, because the receiver cannot tell a complete message from one cut short by a reset or an attacker; Section~\ref{sec:ch4-security} returns to this truncation.
+\end{itemize}
+
+\begin{figure}[H]
+\caption{The message ``hello'' framed with a delimiter, a 4-byte length, a varint and DER}
+\label{fig:ch4-framing}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \def\row#1#2#3{%
+    \node[anchor=east] at (-0.2,#1) {#2};
+    \foreach \t/\c [count=\i from 0] in {#3}
+      \node[cell,fill=\c] at (\i*0.62+0.31,#1) {\t};
+  }
+  \row{0}{delimiter}{68/green!15,65/green!15,6c/green!15,6c/green!15,6f/green!15,0d/orange!25,0a/orange!25}
+  \row{-0.8}{4-byte length}{00/yellow!30,00/yellow!30,00/yellow!30,05/yellow!30,68/green!15,65/green!15,6c/green!15,6c/green!15,6f/green!15}
+  \row{-1.6}{varint length}{05/yellow!30,68/green!15,65/green!15,6c/green!15,6c/green!15,6f/green!15}
+  \row{-2.4}{DER OCTET STRING}{04/blue!15,05/yellow!30,68/green!15,65/green!15,6c/green!15,6c/green!15,6f/green!15}
+  \node[anchor=west,align=left] at (6.2,-0.4) {\colorbox{green!15}{content}\quad \colorbox{orange!25}{delimiter}\\[3pt]
+    \colorbox{yellow!30}{length}\quad \colorbox{blue!15}{tag}};
+\end{tikzpicture}
+\end{figure}
+
+Every protocol of Volume~3 uses one of these methods, and most of them set a maximum size, which is as much part of the framing as the format (Table~\ref{tab:ch4-framing}).
+
+\begin{table}[H]
+\caption{Framing in the protocols of Volume 3}
+\label{tab:ch4-framing}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{4.4cm}>{\raggedright\arraybackslash}p{4.4cm}>{\raggedright\arraybackslash}p{1.8cm}}
+\hline
+\textbf{Protocol} & \textbf{Framing} & \textbf{Maximum} & \textbf{Vol.~3} \\ \hline\hline
+SMTP commands & lines ending in \texttt{CR LF} (RFC~5321, 2.3.8) & 1000 bytes per text line with \texttt{CR LF} (4.5.3.1.6) & ch.~\vthreenum{smtp} \\ \hline
+HTTP/1.1 header & lines ending in \texttt{CR LF}, then a length or chunks (RFC~9112) & set by each server & ch.~\vthreenum{http} \\ \hline
+HTTP/2 frame & 24-bit length, 9-byte header (RFC~9113, 4.1) & 16\,384 unless raised, at most $2^{24}-1$ & ch.~\vthreenum{http} \\ \hline
+TLS 1.3 record & 16-bit length, 5-byte header (RFC~9846, 5.1) & $2^{14}$ bytes of plaintext, $2^{14}+256$ protected & ch.~\vthreenum{tls} \\ \hline
+SSH packet & 32-bit length (RFC~4253, 6) & must accept 35\,000-byte packets (6.1) & ch.~\vthreenum{sftp} \\ \hline
+CMS, X.509 & \gls{der} or BER tag-length-value & none in the format & ch.~\vthreenum{smime} \\ \hline
+\end{tabular}
+\end{table}
+
+\subsection{Delimiters}
+
+A line protocol looks simple until two programs disagree about what a line is. \gls{rfc}~5321 is strict (Section~2.3.8): lines end with \texttt{CR LF}, and conforming implementations ``MUST NOT recognize or generate any other character or character sequence as a line terminator''. \gls{rfc}~9112 says the same for \gls{http}/1.1 (Section~2.2): a recipient must treat a bare \texttt{CR} as invalid or replace it with a space. Java's \texttt{BufferedReader.readLine} is lenient: it ends a line at \texttt{LF}, at \texttt{CR}, or at \texttt{CR LF}. Listing~\ref{lst:ch4-lines} reads the same bytes with \texttt{readLine} and with a strict reader that accepts only \texttt{CR LF}, rejects bare \texttt{CR} and \texttt{LF}, and stops at 1000 bytes.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Lenient and strict line framing}
+\label{lst:ch4-lines}
+\begin{minted}{java}
+package com.net.ch4;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.ProtocolException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+
+/** Lenient and strict line framing on the same input. */
+public class LineFraming {
+
+    static final int MAX_LINE = 1_000;
+
+    public static void main(String[] args) throws IOException {
+        String[][] cases = {
+            {"CRLF only", "HELO a\r\nMAIL b\r\n"},
+            {"bare CR", "HELO a\rMAIL b\r\n"},
+            {"bare LF", "HELO a\nMAIL b\r\n"},
+            {"100 000 bytes, no end", "A".repeat(100_000)},
+        };
+        for (String[] c : cases) {
+            byte[] input = c[1].getBytes(StandardCharsets.US_ASCII);
+            System.out.println(c[0] + ":");
+            System.out.println("  BufferedReader: " + lenient(input));
+            System.out.println("  strict reader:  " + strict(input));
+        }
+    }
+
+    static String lenient(byte[] input) throws IOException {
+        BufferedReader r = new BufferedReader(new InputStreamReader(
+                new ByteArrayInputStream(input), StandardCharsets.US_ASCII));
+        List<String> lines = new ArrayList<>();
+        for (String line; (line = r.readLine()) != null; ) {
+            lines.add(line.length() > 20 ? line.length() + " chars" : line);
+        }
+        return lines.size() + " line(s) " + lines;
+    }
+
+    static String strict(byte[] input) {
+        InputStream in = new ByteArrayInputStream(input);
+        List<String> lines = new ArrayList<>();
+        try {
+            for (String line; (line = readLine(in)) != null; ) {
+                lines.add(line);
+            }
+            return lines.size() + " line(s) " + lines;
+        } catch (IOException e) {
+            return "rejected after " + lines.size() + " line(s): " + e.getMessage();
+        }
+    }
+
+    /** One line ended by CR LF; bare CR or LF, long lines and EOF are errors. */
+    static String readLine(InputStream in) throws IOException {
+        ByteArrayOutputStream line = new ByteArrayOutputStream();
+        int b = in.read();
+        if (b < 0) {
+            return null;                                  // clean end of stream
+        }
+        while (true) {
+            if (b < 0) {
+                throw new EOFException("end of stream inside a line");
+            }
+            if (b == '\n') {
+                throw new ProtocolException("bare LF at byte " + line.size());
+            }
+            if (b == '\r') {
+                if (in.read() != '\n') {
+                    throw new ProtocolException("bare CR at byte " + line.size());
+                }
+                return line.toString(StandardCharsets.US_ASCII);
+            }
+            if (line.size() == MAX_LINE) {
+                throw new ProtocolException("line longer than " + MAX_LINE
+                        + " bytes");
+            }
+            line.write(b);
+            b = in.read();
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of LineFraming (Java 25.0.5.1, macOS)}
+\label{lst:ch4-lines-output}
+\begin{minted}[linenos=false]{text}
+CRLF only:
+  BufferedReader: 2 line(s) [HELO a, MAIL b]
+  strict reader:  2 line(s) [HELO a, MAIL b]
+bare CR:
+  BufferedReader: 2 line(s) [HELO a, MAIL b]
+  strict reader:  rejected after 0 line(s): bare CR at byte 6
+bare LF:
+  BufferedReader: 2 line(s) [HELO a, MAIL b]
+  strict reader:  rejected after 0 line(s): bare LF at byte 6
+100 000 bytes, no end:
+  BufferedReader: 1 line(s) [100000 chars]
+  strict reader:  rejected after 0 line(s): line longer than 1000 bytes
+\end{minted}
+\end{listing}
+
+Where the strict reader sees one malformed line, \texttt{readLine} sees two valid commands (Listing~\ref{lst:ch4-lines-output}). When two programs on the same path, a proxy and a server or a sending and a receiving mail server, frame the same bytes differently, an attacker can hide a message inside another: one program sees one command, the next sees two. This is \emph{smuggling}. CVE-2023-51764 is one case: Postfix accepted \texttt{<LF>.<CR><LF>} as the end of a message, other servers did not, and attackers could inject a second message with a forged sender; Postfix added an option, \texttt{smtpd\_forbid\_bare\_newline}, to refuse bare \texttt{LF} (\vthree{smtp}). And \texttt{readLine} has no limit: given 100\,000 bytes without a line end, it returned one line of 100\,000 characters, and given an endless stream it would have filled the heap.
+
+\subsection{Length Prefixes}
+
+A length prefix removes the scanning and the escaping, and adds a field that the peer controls. Listing~\ref{lst:ch4-length} writes frames with a 4-byte big-endian length, encoded with \gls{bc}'s \texttt{Pack.intToBigEndian}, which writes the same bytes as \texttt{DataOutputStream.writeInt} into an array, so that the header and the payload go out in one \texttt{write}. The reader checks the length against a maximum \emph{before} it allocates anything. The program then feeds five hostile headers to a naive decoder, \texttt{new byte[in.readInt()]}, and to the checked one; it runs with a 256~MiB heap (\texttt{-Xmx256m}).
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Length-prefixed frames, and a naive and a checked decoder against hostile lengths}
+\label{lst:ch4-length}
+\begin{minted}{java}
+package com.net.ch4;
+
+import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ProtocolException;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.HexFormat;
+import org.bouncycastle.util.Pack;
+
+/** Frames with a 4-byte big-endian length, and what a lying length does. */
+public class LengthFraming {
+
+    static final int MAX_FRAME = 1 << 20;                 // 1 MiB
+
+    public static void main(String[] args) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket listener = new ServerSocket(0, 50, loopback);
+                Socket sender = new Socket(loopback, listener.getLocalPort());
+                Socket receiver = listener.accept()) {
+            OutputStream out = sender.getOutputStream();
+            for (int size : new int[] {5, 0, 70_000}) {
+                writeFrame(out, new byte[size]);
+            }
+            sender.shutdownOutput();
+            InputStream in = receiver.getInputStream();
+            for (byte[] f; (f = readFrame(in)) != null; ) {
+                System.out.println("frame of " + f.length + " bytes");
+            }
+            System.out.println("end of stream between frames: clean close");
+        }
+
+        HexFormat hex = HexFormat.of();
+        String[] attacks = {"ffffffff", "7fffffff", "40000000", "00100001",
+                            "00000064" + "00".repeat(40)};
+        for (String a : attacks) {
+            byte[] bytes = hex.parseHex(a);
+            System.out.printf("%n%s%s%n", a.substring(0, 8),
+                    bytes.length > 4 ? " + " + (bytes.length - 4) + " bytes" : "");
+            System.out.println("  naive:   " + naive(bytes));
+            System.out.println("  checked: " + checked(bytes));
+        }
+    }
+
+    /** The whole frame in one array, written in one call. */
+    static void writeFrame(OutputStream out, byte[] payload) throws IOException {
+        if (payload.length > MAX_FRAME) {
+            throw new IllegalArgumentException("payload too large");
+        }
+        byte[] frame = new byte[4 + payload.length];
+        Pack.intToBigEndian(payload.length, frame, 0);
+        System.arraycopy(payload, 0, frame, 4, payload.length);
+        out.write(frame);
+    }
+
+    /** Returns null at a clean end of stream, between two frames. */
+    static byte[] readFrame(InputStream in) throws IOException {
+        byte[] header = in.readNBytes(4);
+        if (header.length == 0) {
+            return null;
+        }
+        if (header.length < 4) {
+            throw new EOFException("end of stream inside a header");
+        }
+        int length = Pack.bigEndianToInt(header, 0);
+        if (length < 0 || length > MAX_FRAME) {          // before any allocation
+            throw new ProtocolException("frame length " + length
+                    + " outside 0.." + MAX_FRAME);
+        }
+        byte[] payload = in.readNBytes(length);
+        if (payload.length < length) {
+            throw new EOFException("truncated frame: " + payload.length
+                    + " of " + length + " bytes");
+        }
+        return payload;
+    }
+
+    static String naive(byte[] input) {
+        try {
+            DataInputStream in = new DataInputStream(new ByteArrayInputStream(input));
+            byte[] payload = new byte[in.readInt()];       // trusts the peer
+            in.readFully(payload);
+            return payload.length + " bytes";
+        } catch (Throwable e) {                           // includes OutOfMemoryError
+            return e.toString();
+        }
+    }
+
+    static String checked(byte[] input) {
+        try {
+            return readFrame(new ByteArrayInputStream(input)).length + " bytes";
+        } catch (IOException e) {
+            return e.toString();
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of LengthFraming (Java 25.0.5.1, Bouncy Castle 1.87, macOS, -Xmx256m)}
+\label{lst:ch4-length-output}
+\begin{minted}[linenos=false]{text}
+frame of 5 bytes
+frame of 0 bytes
+frame of 70000 bytes
+end of stream between frames: clean close
+
+ffffffff
+  naive:   java.lang.NegativeArraySizeException: -1
+  checked: java.net.ProtocolException: frame length -1 outside 0..1048576
+
+7fffffff
+  naive:   java.lang.OutOfMemoryError: Requested array size exceeds VM limit
+  checked: java.net.ProtocolException: frame length 2147483647 outside 0..1048576
+
+40000000
+  naive:   java.lang.OutOfMemoryError: Java heap space
+  checked: java.net.ProtocolException: frame length 1073741824 outside 0..1048576
+
+00100001
+  naive:   java.io.EOFException
+  checked: java.net.ProtocolException: frame length 1048577 outside 0..1048576
+
+00000064 + 40 bytes
+  naive:   java.io.EOFException
+  checked: java.io.EOFException: truncated frame: 40 of 100 bytes
+\end{minted}
+\end{listing}
+
+The naive decoder fails on all five inputs (Listing~\ref{lst:ch4-length-output}), and each input is an attack:
+\begin{itemize}
+    \item \textbf{A negative length.} \texttt{ffffffff} is $-1$ as a signed \texttt{int}. Java throws \texttt{NegativeArraySizeException}; in C, the same value used as a size would be enormous. A length field is unsigned in almost every protocol, and Java has no unsigned \texttt{int}: read it as \texttt{Integer.toUnsignedLong} or check for a negative value.
+    \item \textbf{An impossible length.} \texttt{7fffffff} asks for an array larger than the \gls{jvm} allows, and \texttt{40000000} for 1~GiB on a 256~MiB heap. Both end in \texttt{OutOfMemoryError}, from 4 bytes of input. In a server, that error can strike any thread, not only the one that read the header.
+    \item \textbf{A length just over the limit.} \texttt{00100001} is 1~MiB plus one. The naive decoder allocated the megabyte and then found the stream empty. An attacker who opens many connections and sends this header on each makes the server allocate a megabyte per connection for free.
+    \item \textbf{A truncated frame.} A header that announces 100 bytes followed by 40 is a frame cut short. Both decoders throw \texttt{EOFException}, but only the checked one says what happened, which matters when the log is all there is.
+\end{itemize}
+The rule is: check the length against the protocol's maximum, as an unsigned number, before it is used for anything, and allocate as the bytes arrive (\texttt{readNBytes}) or into a buffer of the maximum size that is allocated once. A protocol whose length field is larger than its maximum, as in \gls{tls} (16 bits, at most $2^{14}$) or \gls{http}/2 (24 bits, $2^{14}$ by default), turns every oversized frame into an error that the receiver must detect: \gls{rfc}~9846 requires a \texttt{record\_overflow} alert (Section~5.1).
+
+\subsection{Variable-Length Integers}
+
+A fixed 4-byte length wastes three bytes on a small message. A \emph{variable-length integer} uses fewer bytes for small values. Two encodings are common:
+\begin{itemize}
+    \item \textbf{Protocol Buffers varints} carry 7 bits per byte, least significant group first; the top bit of each byte says whether another byte follows. The value 150 is \texttt{96 01}. A 32-bit value takes at most five bytes, and a 64-bit value at most ten.
+    \item \textbf{QUIC variable-length integers} (\gls{rfc}~9000, Section~16) put the size in the two top bits of the first byte: \texttt{00}, \texttt{01}, \texttt{10} and \texttt{11} mean 1, 2, 4 and 8 bytes, for values of 6, 14, 30 and 62 bits, in network byte order. The receiver knows the size after the first byte.
+\end{itemize}
+Listing~\ref{lst:ch4-varints} implements both and checks the QUIC decoder against the examples of Appendix~A.1 of \gls{rfc}~9000.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Protocol Buffers varints and QUIC variable-length integers by hand}
+\label{lst:ch4-varints}
+\begin{minted}{java}
+package com.net.ch4;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.ProtocolException;
+import java.util.HexFormat;
+
+/** Protocol Buffers varints and QUIC variable-length integers, by hand. */
+public class Varints {
+
+    static final HexFormat HEX = HexFormat.of();
+
+    public static void main(String[] args) throws IOException {
+        System.out.println("Protocol Buffers varint (7 bits per byte, low first)");
+        for (int v : new int[] {1, 150, 16_384, Integer.MAX_VALUE}) {
+            byte[] e = protobuf(v);
+            System.out.printf("  %,13d -> %-12s -> %,d%n", v, HEX.formatHex(e),
+                    readProtobuf(new ByteArrayInputStream(e)));
+        }
+        for (String bad : new String[] {"ffffffffffffffffffff01", "8000", "96"}) {
+            try {
+                readProtobuf(new ByteArrayInputStream(HEX.parseHex(bad)));
+            } catch (IOException e) {
+                System.out.printf("  %-24s %s%n", bad, e);
+            }
+        }
+
+        System.out.println("QUIC variable-length integer (RFC 9000, Appendix A.1)");
+        String[][] vectors = {
+            {"c2197c5eff14e88c", "151288809941952652"}, {"9d7f3e7d", "494878333"},
+            {"7bbd", "15293"}, {"25", "37"}, {"4025", "37"}};
+        for (String[] t : vectors) {
+            long v = readQuic(new ByteArrayInputStream(HEX.parseHex(t[0])));
+            System.out.printf("  %-16s -> %,23d %s, re-encoded %s%n", t[0], v,
+                    Long.toString(v).equals(t[1]) ? "(matches)" : "(WRONG)",
+                    HEX.formatHex(quic(v)));
+        }
+    }
+
+    static byte[] protobuf(int value) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        long v = Integer.toUnsignedLong(value);
+        while (v >= 0x80) {
+            out.write((int) (v & 0x7f) | 0x80);           // more bytes follow
+            v >>>= 7;
+        }
+        out.write((int) v);
+        return out.toByteArray();
+    }
+
+    /** A 32-bit varint: at most 5 bytes, no padding, no bits beyond 32. */
+    static int readProtobuf(InputStream in) throws IOException {
+        long value = 0;
+        for (int i = 0; i < 5; i++) {
+            int b = in.read();
+            if (b < 0) {
+                throw new EOFException("end of stream inside a varint");
+            }
+            value |= (long) (b & 0x7f) << (7 * i);
+            if ((b & 0x80) == 0) {
+                if (b == 0 && i > 0) {
+                    throw new ProtocolException("non-minimal varint");
+                }
+                if (value >>> 32 != 0) {
+                    throw new ProtocolException("varint larger than 32 bits");
+                }
+                return (int) value;
+            }
+        }
+        throw new ProtocolException("varint longer than 5 bytes");
+    }
+
+    static byte[] quic(long v) {
+        int length = v < 1L << 6 ? 1 : v < 1L << 14 ? 2 : v < 1L << 30 ? 4 : 8;
+        byte[] out = new byte[length];
+        for (int i = length - 1; i >= 0; i--, v >>>= 8) {
+            out[i] = (byte) v;
+        }
+        out[0] |= (byte) (Integer.numberOfTrailingZeros(length) << 6);
+        return out;
+    }
+
+    /** Figure 45 of RFC 9000: the two top bits give the length. */
+    static long readQuic(InputStream in) throws IOException {
+        int first = in.read();
+        if (first < 0) {
+            throw new EOFException("end of stream");
+        }
+        int length = 1 << (first >> 6);
+        long v = first & 0x3f;
+        for (int i = 1; i < length; i++) {
+            int b = in.read();
+            if (b < 0) {
+                throw new EOFException("end of stream inside an integer");
+            }
+            v = (v << 8) | b;
+        }
+        return v;
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of Varints (Java 25.0.5.1, macOS)}
+\label{lst:ch4-varints-output}
+\begin{minted}[linenos=false]{text}
+Protocol Buffers varint (7 bits per byte, low first)
+              1 -> 01           -> 1
+            150 -> 9601         -> 150
+         16,384 -> 808001       -> 16,384
+  2,147,483,647 -> ffffffff07   -> 2,147,483,647
+  ffffffffffffffffffff01   java.net.ProtocolException: varint longer than 5 bytes
+  8000                     java.net.ProtocolException: non-minimal varint
+  96                       java.io.EOFException: end of stream inside a varint
+QUIC variable-length integer (RFC 9000, Appendix A.1)
+  c2197c5eff14e88c -> 151,288,809,941,952,652 (matches), re-encoded c2197c5eff14e88c
+  9d7f3e7d         ->             494,878,333 (matches), re-encoded 9d7f3e7d
+  7bbd             ->                  15,293 (matches), re-encoded 7bbd
+  25               ->                      37 (matches), re-encoded 25
+  4025             ->                      37 (matches), re-encoded 25
+\end{minted}
+\end{listing}
+
+The five QUIC examples decode to the values of the \gls{rfc} (Listing~\ref{lst:ch4-varints-output}). The last one shows a property that matters for security: \texttt{4025} and \texttt{25} both mean 37. \gls{rfc}~9000 allows such non-minimal encodings explicitly (Section~16), except in the Frame Type field. A format with two encodings of the same value is harmless for framing, but not for anything that compares or signs encoded bytes: two messages that mean the same can have different hashes, and a filter that looks for one encoding misses the other. The Protocol Buffers decoder here is stricter than the format requires. It rejects a padded encoding (\texttt{80 00} for zero), a varint longer than five bytes, which a decoder without a limit would read for ever, and values beyond 32 bits.
+
+\subsection{DER as a Frame Format}
+
+\gls{asn1} values encoded with \gls{der} carry their own framing, which Volume~1 used for keys and certificates: a tag, a length and the content. The length octets are defined in Section~8.1.3 of ITU-T X.690. A length below 128 takes one byte (the short form). A larger length takes a first byte \texttt{0x80} plus the number of length bytes, followed by the length in big-endian order (the long form). The first byte \texttt{0x80} alone announces an \emph{indefinite} length, ended by two zero bytes, and \texttt{0xFF} is reserved. \gls{der} (Section~10.1) allows only the definite form, in the minimum number of bytes, so every value has exactly one encoding. Listing~\ref{lst:ch4-der} uses this as a frame format: it writes \gls{der} \texttt{OCTET STRING}s to a socket, reads them back with \gls{bc}'s \texttt{ASN1InputStream}, and then gives the parser five hostile headers, with an explicit limit of 1~MiB and with the default.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{DER as a length-prefixed frame format, read with Bouncy Castle and a limit}
+\label{lst:ch4-der}
+\begin{minted}{java}
+package com.net.ch4;
+
+import com.sun.management.ThreadMXBean;
+import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.management.ManagementFactory;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.HexFormat;
+import org.bouncycastle.asn1.ASN1InputStream;
+import org.bouncycastle.asn1.ASN1OctetString;
+import org.bouncycastle.asn1.ASN1Primitive;
+import org.bouncycastle.asn1.DEROctetString;
+import org.bouncycastle.util.io.Streams;
+
+/** DER as a length-prefixed frame format, read with Bouncy Castle and a limit. */
+public class DerFraming {
+
+    static final HexFormat HEX = HexFormat.of();
+    static final int LIMIT = 1 << 20;                     // 1 MiB per object
+    static final ThreadMXBean THREADS =
+            (ThreadMXBean) ManagementFactory.getThreadMXBean();
+
+    public static void main(String[] args) throws Exception {
+        for (int size : new int[] {5, 200, 70_000}) {
+            byte[] der = new DEROctetString(new byte[size]).getEncoded();
+            System.out.printf("OCTET STRING of %,6d bytes: header %s%n", size,
+                    HEX.formatHex(der, 0, der.length - size));
+        }
+
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket listener = new ServerSocket(0, 50, loopback);
+                Socket sender = new Socket(loopback, listener.getLocalPort());
+                Socket receiver = listener.accept()) {
+            OutputStream out = sender.getOutputStream();
+            for (int size : new int[] {5, 200, 70_000}) {
+                out.write(new DEROctetString(new byte[size]).getEncoded());
+            }
+            sender.shutdownOutput();
+            InputStream raw = receiver.getInputStream();
+            ASN1InputStream in = new ASN1InputStream(raw, LIMIT);
+            for (ASN1Primitive p; (p = in.readObject()) != null; ) {
+                byte[] octets = ASN1OctetString.getInstance(p).getOctets();
+                System.out.println("read from the socket: OCTET STRING of "
+                        + octets.length + " bytes");
+            }
+        }
+
+        String[] headers = {"04847fffffff", "048406400000", "04810548656c6c6f",
+                            "0480", "04ff"};
+        for (String h : headers) {
+            System.out.println(h);
+            System.out.println("  limit 1 MiB: " + parse(h, LIMIT));
+            System.out.println("  default:     " + parse(h, -1));
+        }
+
+        byte[] body = new byte[2 << 20];                  // 2 MiB, then end of stream
+        try {
+            Streams.pipeAllLimited(new ByteArrayInputStream(body), LIMIT,
+                    OutputStream.nullOutputStream());
+        } catch (IOException e) {
+            System.out.println("pipeAllLimited, 2 MiB body, 1 MiB limit: "
+                    + e.getClass().getSimpleName() + ": " + e.getMessage());
+        }
+    }
+
+    /** Parses one object; limit -1 means BC's default for a stream. */
+    static String parse(String hex, int limit) {
+        InputStream raw = new BufferedInputStream(
+                new ByteArrayInputStream(HEX.parseHex(hex)));  // like a socket
+        long before = THREADS.getCurrentThreadAllocatedBytes();
+        try (ASN1InputStream in = limit < 0 ? new ASN1InputStream(raw)
+                : new ASN1InputStream(raw, limit)) {
+            ASN1Primitive p = in.readObject();
+            byte[] octets = ASN1OctetString.getInstance(p).getOctets();
+            return "accepted " + octets.length + " bytes, DER re-encoding "
+                    + HEX.formatHex(p.getEncoded("DER"));
+        } catch (IOException | RuntimeException e) {
+            long mib = (THREADS.getCurrentThreadAllocatedBytes() - before) >> 20;
+            return e.getMessage() + (mib > 0 ? " (" + mib + " MiB allocated)" : "");
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of DerFraming (Java 25.0.5.1, Bouncy Castle 1.87, macOS, -Xmx256m)}
+\label{lst:ch4-der-output}
+\begin{minted}[linenos=false]{text}
+OCTET STRING of      5 bytes: header 0405
+OCTET STRING of    200 bytes: header 0481c8
+OCTET STRING of 70,000 bytes: header 0483011170
+read from the socket: OCTET STRING of 5 bytes
+read from the socket: OCTET STRING of 200 bytes
+read from the socket: OCTET STRING of 70000 bytes
+04847fffffff
+  limit 1 MiB: corrupted stream - out of bounds length found: 2147483647 > 1048576
+  default:     corrupted stream - out of bounds length found: 2147483647 > 268435456
+048406400000
+  limit 1 MiB: corrupted stream - out of bounds length found: 104857600 > 1048576
+  default:     DEF length 104857600 object truncated by 104857600
+04810548656c6c6f
+  limit 1 MiB: accepted 5 bytes, DER re-encoding 040548656c6c6f
+  default:     accepted 5 bytes, DER re-encoding 040548656c6c6f
+0480
+  limit 1 MiB: indefinite-length primitive encoding encountered
+  default:     indefinite-length primitive encoding encountered
+04ff
+  limit 1 MiB: invalid long form definite-length 0xFF
+  default:     invalid long form definite-length 0xFF
+pipeAllLimited, 2 MiB body, 1 MiB limit: StreamOverflowException: Data Overflow
+\end{minted}
+\end{listing}
+
+The headers grow with the length: \texttt{04 05} for 5 bytes, \texttt{04 81 c8} for 200, and \texttt{04 83 01 11 70} for 70\,000 (Listing~\ref{lst:ch4-der-output}). The hostile headers show how \gls{bc} defends itself, and where the program must help:
+\begin{itemize}
+    \item \textbf{The limit.} \texttt{ASN1InputStream(InputStream, int limit)} rejects any object longer than the limit before it reads the content. Without one, the limit for a stream that is not a file or a byte array is the \gls{jvm}'s maximum heap, here 268\,435\,456 bytes, and it can be lowered for the whole process with the system property \texttt{org.bouncycastle.asn1.max\_limit}. Always pass a limit that suits the protocol.
+    \item \textbf{No allocation before the bytes.} With the default limit, the header announcing 100~MiB passed the check, but \gls{bc}~1.87 did not allocate 100~MiB: it failed with ``object truncated'' after reading the empty stream. Its source explains that \texttt{toByteArray} allocates as bytes arrive, to avoid ``a heap-sized allocation before any data was read'' from ``a short crafted header'' (CWE-789, Memory Allocation with Excessive Size Value). Older versions, and other parsers, may not be so careful.
+    \item \textbf{BER is accepted.} The non-minimal header \texttt{04 81 05} was accepted, and re-encoded as \gls{der} it becomes \texttt{04 05}: \texttt{ASN1InputStream} parses BER, the lenient superset. A program that must accept only \gls{der}, because it hashes or signs the received bytes, must re-encode and compare.
+    \item \textbf{Malformed lengths.} An indefinite length on a primitive value and the reserved byte \texttt{0xFF} are both refused.
+\end{itemize}
+For a body that ends with the stream, \gls{bc}'s \texttt{Streams.pipeAllLimited(InputStream, long, OutputStream)} copies at most a given number of bytes and throws \texttt{StreamOverflowException} beyond it, as the last line shows; \texttt{Streams.readAllLimited} does the same into an array. The \gls{jdk} has no equivalent: \texttt{InputStream.transferTo} and \texttt{readAllBytes} read without limit.
+
+\section{ByteBuffer}
+\label{sec:ch4-bytebuffer}
+
+\subsection{Position, Limit and Capacity}
+
+\texttt{java.nio.ByteBuffer}, the buffer of every channel, is an array with three indexes, $0 \le \mathit{position} \le \mathit{limit} \le \mathit{capacity}$. The \emph{capacity} is fixed. In \emph{write mode}, bytes are put at the position, and the limit is the end of the buffer. \texttt{flip()} switches to \emph{read mode}: the limit moves to the position, so it marks the end of the data, and the position goes back to zero. \texttt{compact()} moves the unread bytes to the start and returns to write mode after them, and \texttt{clear()} forgets everything, without erasing a byte. Figure~\ref{fig:ch4-bytebuffer} follows a 16-byte buffer through these steps.
+
+\begin{figure}[H]
+\caption{A 16-byte ByteBuffer: position (p) and limit (l) after put, flip, get and compact}
+\label{fig:ch4-bytebuffer}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \def\buf#1#2#3#4#5#6{% y, label, contents, position, limit, gray-from
+    \node[anchor=east,align=right] at (-0.2,#1) {#2};
+    \foreach \t [count=\i from 0] in {#3}
+      \node[cell,fill=\ifnum\i<#6 green!15\else white\fi] at (\i*0.62+0.31,#1) {\t};
+    \draw[->,thick,blue!70!black] (#4*0.62,#1+0.65) -- (#4*0.62,#1+0.3);
+    \node[blue!70!black,bmark] at (#4*0.62,#1+0.78) {p};
+    \draw[->,thick,orange!80!black] (#5*0.62,#1-0.65) -- (#5*0.62,#1-0.3);
+    \node[orange!80!black,bmark] at (#5*0.62,#1-0.78) {l};
+  }
+  \buf{0}{put 5 bytes\\(write mode)}{H,E,L,L,O,,,,,,,,,,,}{5}{16}{5}
+  \buf{-1.9}{flip\\(read mode)}{H,E,L,L,O,,,,,,,,,,,}{0}{5}{5}
+  \buf{-3.8}{get 3 bytes}{H,E,L,L,O,,,,,,,,,,,}{3}{5}{5}
+  \buf{-5.7}{compact\\(write mode)}{L,O,L,L,O,,,,,,,,,,,}{2}{16}{2}
+\end{tikzpicture}
+\end{figure}
+
+After \texttt{compact}, the old bytes \texttt{L L O} are still in cells 2 to 4: they are beyond the position, so the buffer treats them as free space, but they are there until something overwrites them. Section~\ref{sec:ch4-overread} shows why that matters. Listing~\ref{lst:ch4-bytebuffer} prints the three indexes after each step, shows the byte order, and then looks at where the memory of a buffer comes from.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Position, limit and capacity; byte order; heap, direct and hidden buffers}
+\label{lst:ch4-bytebuffer}
+\begin{minted}{java}
+package com.net.ch4;
+
+import java.io.IOException;
+import java.lang.management.BufferPoolMXBean;
+import java.lang.management.ManagementFactory;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
+
+/** Position, limit and capacity; byte order; heap, direct and hidden buffers. */
+public class BufferBasics {
+
+    public static void main(String[] args) throws Exception {
+        ByteBuffer b = ByteBuffer.allocate(16);
+        show("allocate(16)", b);
+        b.put("HELLO".getBytes(StandardCharsets.US_ASCII));
+        show("put 5 bytes", b);
+        b.flip();
+        show("flip", b);
+        b.get(new byte[3]);
+        show("get 3 bytes", b);
+        b.compact();
+        show("compact", b);
+        b.clear();
+        show("clear", b);
+
+        HexFormat hex = HexFormat.of();
+        System.out.println("putInt(1) big-endian:    "
+                + hex.formatHex(ByteBuffer.allocate(4).putInt(1).array()));
+        ByteBuffer little = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
+        System.out.println("putInt(1) little-endian: "
+                + hex.formatHex(little.putInt(1).array()));
+        System.out.println("default order " + b.order() + ", native order "
+                + ByteOrder.nativeOrder());
+
+        pool("at start");
+        ByteBuffer direct = ByteBuffer.allocateDirect(1 << 20);
+        pool("after allocateDirect(1 MiB)");
+
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocketChannel listener = ServerSocketChannel.open()
+                    .bind(new InetSocketAddress(loopback, 0));
+                SocketChannel out = SocketChannel.open(listener.getLocalAddress());
+                SocketChannel in = listener.accept()) {
+            Thread.ofVirtual().start(() -> drain(in, direct));
+            ByteBuffer heap = ByteBuffer.allocate(4 << 20);   // 4 MiB on the heap
+            while (heap.hasRemaining()) {
+                out.write(heap);
+            }
+            pool("after writing a 4 MiB heap buffer");
+        }
+    }
+
+    static void show(String step, ByteBuffer b) {
+        System.out.printf("%-13s position %2d  limit %2d  capacity %2d"
+                + "  remaining %2d%n",
+                step, b.position(), b.limit(), b.capacity(), b.remaining());
+    }
+
+    /** The direct pool as the MXBean sees it, and native memory as NMT sees it. */
+    static void pool(String when) throws IOException {
+        System.out.println(when + ":");
+        for (BufferPoolMXBean p
+                : ManagementFactory.getPlatformMXBeans(BufferPoolMXBean.class)) {
+            if (p.getName().equals("direct")) {
+                System.out.printf("  BufferPoolMXBean direct: %d buffer(s),"
+                        + " %,d bytes%n", p.getCount(), p.getMemoryUsed());
+            }
+        }
+        long pid = ProcessHandle.current().pid();             // needs NMT switched on
+        Process jcmd = new ProcessBuilder("jcmd", Long.toString(pid),
+                "VM.native_memory", "summary").start();
+        for (String line : new String(jcmd.getInputStream().readAllBytes())
+                .split("\n")) {
+            if (line.contains("Other (")) {
+                System.out.println("  native memory, "
+                        + line.replace("-", "").trim());
+            }
+        }
+    }
+
+    static void drain(SocketChannel in, ByteBuffer buffer) {
+        try {
+            while (in.read(buffer.clear()) >= 0) {
+                // discard
+            }
+        } catch (IOException e) {
+            // closed
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of BufferBasics (Java 25.0.5.1, macOS, arm64, Native Memory Tracking on)}
+\label{lst:ch4-bytebuffer-output}
+\begin{minted}[linenos=false]{text}
+allocate(16)  position  0  limit 16  capacity 16  remaining 16
+put 5 bytes   position  5  limit 16  capacity 16  remaining 11
+flip          position  0  limit  5  capacity 16  remaining  5
+get 3 bytes   position  3  limit  5  capacity 16  remaining  2
+compact       position  2  limit 16  capacity 16  remaining 14
+clear         position  0  limit 16  capacity 16  remaining 16
+putInt(1) big-endian:    00000001
+putInt(1) little-endian: 01000000
+default order BIG_ENDIAN, native order LITTLE_ENDIAN
+at start:
+  BufferPoolMXBean direct: 0 buffer(s), 0 bytes
+after allocateDirect(1 MiB):
+  BufferPoolMXBean direct: 1 buffer(s), 1,048,576 bytes
+  native memory, Other (reserved=1024KB, committed=1024KB)
+after writing a 4 MiB heap buffer:
+  BufferPoolMXBean direct: 1 buffer(s), 1,048,576 bytes
+  native memory, Other (reserved=5154KB, committed=5154KB)
+\end{minted}
+\end{listing}
+
+\subsection{Byte Order}
+
+A \texttt{ByteBuffer} is big-endian by default, whatever the processor: \texttt{putInt(1)} writes \texttt{00 00 00 01}, the network byte order of every \gls{ietf} protocol. \texttt{order(ByteOrder.LITTLE\_ENDIAN)} changes it for that buffer only, and \texttt{ByteOrder.nativeOrder()} returns the processor's order, which is little-endian on this arm64 Mac as on x86 (Listing~\ref{lst:ch4-bytebuffer-output}). Formats that come from a little-endian world, such as some file formats and the Protocol Buffers fixed-size fields, need the change; a buffer that was switched and passed to code that expects network order is a classic bug. Chapter~\ref{sec:ch9-interop} returns to byte order between languages.
+
+\subsection{Heap and Direct Buffers}
+
+\texttt{ByteBuffer.allocate} returns a \textbf{heap buffer}, backed by a Java \texttt{byte[]} that the garbage collector manages and may move. \texttt{allocateDirect} returns a \textbf{direct buffer}, whose memory is outside the heap and does not move, so the kernel can read from it and write into it directly. Direct memory is limited by \texttt{-XX:MaxDirectMemorySize}, which defaults to the maximum heap size; it is freed only when the buffer object is collected, which makes direct buffers expensive to allocate and better kept and reused (Chapter~\ref{sec:ch6-cs} builds a pool of them).
+
+A system call cannot use a heap array that the collector may move, so when a program writes a heap buffer to a channel, the \gls{jdk} first copies it into a temporary direct buffer. The \gls{jdk}~25 source (\texttt{sun.nio.ch.Util} and \texttt{IOUtil}) shows the details: the temporary buffer is as large as the bytes remaining in the heap buffer, it is cached per thread for the next write, and it is allocated with \texttt{Unsafe.allocateMemory} rather than \texttt{allocateDirect}. The last line of Listing~\ref{lst:ch4-bytebuffer-output} shows the consequence. After a 4~MiB heap buffer was written, the \texttt{BufferPoolMXBean} for direct memory still reported one buffer of 1~MiB, the one that the program allocated itself, while Native Memory Tracking showed the category \texttt{Other} grown from 1~MiB to about 5~MiB: the 4~MiB temporary buffer is invisible to the MXBean, is not counted against \texttt{MaxDirectMemorySize}, and stays cached for the life of the thread. A server that writes large heap buffers from many threads can hold that much native memory per thread. The system property \texttt{jdk.nio.maxCachedBufferSize} limits the size of the cached buffers (by default there is no limit); writing from direct buffers, or in pieces of bounded size, avoids the copy altogether.
+
+\subsection{A Frame Decoder}
+
+Section~\ref{sec:ch4-partial} read frames with blocking streams, which wait inside \texttt{readFully} until a frame is complete. A program that reads from channels, and in Chapter~\ref{sec:ch5-nio} from many channels with one thread, cannot wait: it must keep whatever has arrived and decode as much as it can. Listing~\ref{lst:ch4-decoder} does this with one \texttt{ByteBuffer}. After each read, it flips the buffer, peeks at the length with the absolute \texttt{getInt(index)}, which does not move the position, takes the frame only if all of it is there, and compacts the rest for the next read. The sender writes 2000 frames as one stream, cut into pieces of random size.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Length-prefixed frames decoded from a ByteBuffer, whatever the reads return}
+\label{lst:ch4-decoder}
+\begin{minted}{java}
+package com.net.ch4;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ProtocolException;
+import java.nio.ByteBuffer;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.util.Random;
+
+/** Length-prefixed frames decoded from a ByteBuffer, whatever the reads return. */
+public class FrameDecoder {
+
+    static final int CAPACITY = 8 * 1024;
+    static final int MAX_FRAME = CAPACITY - 4;            // a whole frame must fit
+    static final int FRAMES = 2_000;
+
+    public static void main(String[] args) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocketChannel listener = ServerSocketChannel.open()
+                    .bind(new InetSocketAddress(loopback, 0));
+                SocketChannel out = SocketChannel.open(listener.getLocalAddress());
+                SocketChannel in = listener.accept()) {
+            Thread.ofVirtual().start(() -> send(out));
+
+            ByteBuffer buf = ByteBuffer.allocate(CAPACITY);   // write mode
+            Random sizes = new Random(42);                    // same as the sender
+            int reads = 0, frames = 0, split = 0;
+            while (in.read(buf) >= 0) {
+                reads++;
+                buf.flip();                                   // read mode
+                while (buf.remaining() >= 4) {
+                    int length = buf.getInt(buf.position());  // peek, do not move
+                    if (length < 0 || length > MAX_FRAME) {
+                        throw new ProtocolException("frame length " + length);
+                    }
+                    if (buf.remaining() < 4 + length) {
+                        break;                                // wait for the rest
+                    }
+                    buf.position(buf.position() + 4);
+                    ByteBuffer payload = buf.slice(buf.position(), length);
+                    buf.position(buf.position() + length);
+                    check(payload, frames, sizes.nextInt(MAX_FRAME + 1));
+                    frames++;
+                }
+                if (buf.hasRemaining()) {
+                    split++;                                  // a frame continues
+                }
+                buf.compact();                                // back to write mode
+            }
+            System.out.printf("%d frames in %d reads; %d reads ended inside a frame;"
+                    + " every frame checked%n", frames, reads, split);
+        }
+    }
+
+    static void check(ByteBuffer payload, int index, int expectedLength) {
+        if (payload.remaining() != expectedLength) {
+            throw new IllegalStateException("frame " + index + ": wrong length");
+        }
+        while (payload.hasRemaining()) {
+            if (payload.get() != (byte) index) {
+                throw new IllegalStateException("frame " + index + ": wrong byte");
+            }
+        }
+    }
+
+    /** Writes the frames as one stream, in pieces of random size. */
+    static void send(SocketChannel out) {
+        Random sizes = new Random(42), pieces = new Random(7);
+        ByteBuffer stream = ByteBuffer.allocate(FRAMES * (MAX_FRAME + 4));
+        for (int i = 0; i < FRAMES; i++) {
+            int length = sizes.nextInt(MAX_FRAME + 1);
+            stream.putInt(length);
+            for (int j = 0; j < length; j++) {
+                stream.put((byte) i);
+            }
+        }
+        stream.flip();
+        try (out) {
+            while (stream.hasRemaining()) {
+                int n = Math.min(stream.remaining(), 1 + pieces.nextInt(3_000));
+                ByteBuffer piece = stream.slice(stream.position(), n);
+                while (piece.hasRemaining()) {
+                    out.write(piece);
+                }
+                stream.position(stream.position() + n);
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of FrameDecoder (Java 25.0.5.1, macOS)}
+\label{lst:ch4-decoder-output}
+\begin{minted}[linenos=false]{text}
+2000 frames in 1445 reads; 1444 reads ended inside a frame; every frame checked
+\end{minted}
+\end{listing}
+
+All 2000 frames were decoded and checked, although all but one of the 1445 reads ended in the middle of a frame (Listing~\ref{lst:ch4-decoder-output}). Two details are easy to get wrong. The maximum frame size must be at most the capacity minus the header, or a frame that is too large for the buffer is never complete, and the decoder waits for ever on a full buffer. And \texttt{slice} returns a view that shares the buffer's memory: a frame handed to another thread must be copied before \texttt{compact} overwrites it.
+
+\subsection{Stale Bytes: an Over-Read in Java}
+\label{sec:ch4-overread}
+
+Java checks every array index, so it cannot read outside an array the way C can. It can still read stale data inside one. Heartbleed (CVE-2014-0160) was a missing length check: a \gls{tls} heartbeat request carries its own \texttt{payload\_length}, which OpenSSL trusted, so a request of a few bytes that claimed 64~KiB was answered with 64~KiB of the server's memory, keys and passwords included. \gls{rfc}~6520 requires the check that was missing: a heartbeat whose \texttt{payload\_length} is too large ``MUST be discarded silently'' (Section~4). Listing~\ref{lst:ch4-overread} reproduces the bug in Java with a pooled buffer. A login record from Alice passes through the buffer first; then a client sends an echo request whose payload is \texttt{hi} but which claims 40 bytes.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A Heartbleed-style over-read of a reused buffer, and its fix}
+\label{lst:ch4-overread}
+\begin{minted}{java}
+package com.net.ch4;
+
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+
+/** A Heartbleed-style over-read of a reused buffer, and its fix. */
+public class BufferOverRead {
+
+    static final byte LOGIN = 1, ECHO = 2;
+    static final ByteBuffer POOLED = ByteBuffer.allocate(1024); // reused
+
+    public static void main(String[] args) throws Exception {
+        for (boolean fixed : new boolean[] {false, true}) {
+            System.out.println(fixed ? "fixed server:" : "vulnerable server:");
+            InetAddress loopback = InetAddress.getLoopbackAddress();
+            try (ServerSocket listener = new ServerSocket(0, 50, loopback)) {
+                Thread server =
+                        Thread.ofVirtual().start(() -> serve(listener, fixed));
+                send(listener, LOGIN, "user=alice;password=correct horse", 0);
+                send(listener, ECHO, "hi", 40);       // claims 40 bytes, sends 2
+                server.join();
+            }
+        }
+    }
+
+    /** Record: [length u16][type u8][claimed u16][payload]. */
+    static void send(ServerSocket listener, byte type, String text, int claimed)
+            throws IOException {
+        byte[] payload = text.getBytes(StandardCharsets.US_ASCII);
+        ByteBuffer r = ByteBuffer.allocate(5 + payload.length);
+        int stated = claimed > 0 ? claimed : payload.length;
+        r.putShort((short) (3 + payload.length)).put(type)
+                .putShort((short) stated).put(payload);
+        int port = listener.getLocalPort();
+        try (Socket s = new Socket(listener.getInetAddress(), port)) {
+            OutputStream out = s.getOutputStream();
+            out.write(r.array());
+            s.shutdownOutput();
+            byte[] reply = s.getInputStream().readAllBytes();
+            if (type == ECHO) {
+                System.out.println("  echo reply: \""
+                        + new String(reply, StandardCharsets.ISO_8859_1)
+                                .replaceAll("[^\\x20-\\x7e]", ".") + "\"");
+            }
+        }
+    }
+
+    static void serve(ServerSocket listener, boolean fixed) {
+        for (int i = 0; i < 2; i++) {
+            try (Socket s = listener.accept()) {
+                DataInputStream in = new DataInputStream(s.getInputStream());
+                int length = in.readUnsignedShort();
+                POOLED.clear();
+                in.readFully(POOLED.array(), 0, length);   // record into the pool
+                POOLED.limit(length);
+                byte type = POOLED.get();
+                int claimed = POOLED.getShort() & 0xffff;
+                if (type == ECHO) {
+                    if (fixed && claimed > POOLED.remaining()) {
+                        System.out.println("  rejected: claimed " + claimed
+                                + " bytes, record holds " + POOLED.remaining());
+                        continue;
+                    }
+                    byte[] echo = Arrays.copyOfRange(POOLED.array(), 3, 3 + claimed);
+                    s.getOutputStream().write(echo);   // array() ignores the limit
+                }
+                if (fixed) {
+                    Arrays.fill(POOLED.array(), (byte) 0); // nothing left behind
+                }
+            } catch (IOException e) {
+                System.out.println("  server: " + e);
+            }
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of BufferOverRead (Java 25.0.5.1, macOS)}
+\label{lst:ch4-overread-output}
+\begin{minted}[linenos=false]{text}
+vulnerable server:
+  echo reply: "hier=alice;password=correct horse......."
+fixed server:
+  rejected: claimed 40 bytes, record holds 2
+  echo reply: ""
+\end{minted}
+\end{listing}
+
+The vulnerable server answered with \texttt{hi} followed by the rest of Alice's login record, password included (Listing~\ref{lst:ch4-overread-output}). No exception, no index out of bounds: the bytes were inside the array. The buffer's own limit would have stopped the read, but the handler copied from \texttt{array()}, which ignores position and limit, a common shortcut for speed. The fixed server does two things, each of which is enough here, and both of which belong in production code: it checks the claimed length against the bytes that the record actually holds, the check that \gls{rfc}~6520 requires, and it clears the buffer when it is done, so that a reused buffer carries nothing from one request to the next. A buffer pool that hands out buffers that held secrets, keys or passwords, must clear them on return; \texttt{Arrays.fill} on the backing array, or \gls{bc}'s \texttt{org.bouncycastle.util.Arrays.clear}, does it for heap buffers.
+
+\section{Zero-Copy}
+\label{sec:ch4-zerocopy}
+
+A server that sends a file with a read-and-write loop moves every byte four times: the kernel copies it from the disk into the page cache, \texttt{read} copies it into the program's array, \texttt{write} copies it into the socket's send buffer, and the network card copies it out (Figure~\ref{fig:ch4-zerocopy}). The two copies in the middle cross the boundary between the kernel and the program, and cost two system calls per buffer. \texttt{FileChannel.transferTo} asks the kernel to move the bytes from the page cache to the socket itself. The \gls{jdk}~25 source shows how: on macOS, \texttt{transferTo0} calls \texttt{sendfile}; on Linux, it tries \texttt{copy\_file\_range}, which does not accept a socket, and falls back to \texttt{sendfile}.
+
+\begin{figure}[H]
+\caption{Sending a file: a copy loop moves each byte through the program; transferTo keeps it in the kernel}
+\label{fig:ch4-zerocopy}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \fill[blue!5] (-0.8,0.9) rectangle (13.6,2.1);
+  \node[anchor=west,gray] at (-0.7,1.9) {user space};
+  \node[anchor=west,gray] at (-0.7,0.7) {kernel};
+  \node[ddata] (d1) at (0.6,0) {disk};
+  \node[dkey] (p1) at (2.9,0) {page cache};
+  \node[dfn] (u1) at (5.2,1.5) {\texttt{byte[]}};
+  \node[dkey] (s1) at (5.2,-0.9) {send buffer};
+  \draw[->,thick] (d1) -- (p1);
+  \draw[->,thick,red!70!black] (p1) -- node[left] {\texttt{read}} (u1);
+  \draw[->,thick,red!70!black] (u1) -- node[right] {\texttt{write}} (s1);
+  \node[anchor=north] at (2.9,-1.5) {copy loop: two copies through the program};
+  \node[ddata,minimum width=1.4cm] (d2) at (7.4,0) {disk};
+  \node[dkey] (p2) at (9.4,0) {page cache};
+  \node[dkey] (s2) at (12.5,0) {send buffer};
+  \draw[->,thick] (d2) -- (p2);
+  \draw[->,thick,blue!70!black] (p2) -- node[below,font=\scriptsize\ttfamily] {sendfile} (s2);
+  \node[anchor=north] at (10.0,-1.5) {\texttt{transferTo}: no copy through the program};
+\end{tikzpicture}
+\end{figure}
+
+Listing~\ref{lst:ch4-zerocopy} sends a 512~MiB file over loopback in three ways: a stream copy with an 8~KiB array, a channel copy through a 64~KiB direct buffer, and \texttt{transferTo}. It measures the median of five runs, and the \gls{cpu} time of the sending thread, which shows the work that each method costs the program.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Sending a file three ways, with time and CPU time measured}
+\label{lst:ch4-zerocopy}
+\begin{minted}{java}
+package com.net.ch4;
+
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadMXBean;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Arrays;
+
+/** Sends a file three ways and measures time and the sender's CPU time. */
+public class ZeroCopy {
+
+    static final long SIZE = 512L << 20;                   // 512 MiB
+    static final ThreadMXBean THREADS = ManagementFactory.getThreadMXBean();
+
+    interface Sender {
+        void send(Path file, SocketChannel out) throws IOException;
+    }
+
+    public static void main(String[] args) throws Exception {
+        Path file = Files.createTempFile("zerocopy", ".bin");
+        try (FileChannel f = FileChannel.open(file, StandardOpenOption.WRITE)) {
+            ByteBuffer block = ByteBuffer.allocate(1 << 20);
+            for (long i = 0; i < SIZE; i += block.capacity()) {
+                f.write(block.clear());
+            }
+        }
+        try {
+            measure("stream copy, 8 KiB array", file, ZeroCopy::streamCopy);
+            measure("channel copy, 64 KiB direct", file, ZeroCopy::channelCopy);
+            measure("FileChannel.transferTo", file, ZeroCopy::transferTo);
+        } finally {
+            Files.delete(file);
+        }
+    }
+
+    static void streamCopy(Path file, SocketChannel out) throws IOException {
+        try (InputStream in = new FileInputStream(file.toFile())) {
+            OutputStream sock = out.socket().getOutputStream();
+            byte[] buf = new byte[8 * 1024];
+            for (int n; (n = in.read(buf)) > 0; ) {
+                sock.write(buf, 0, n);                    // file -> heap -> kernel
+            }
+        }
+    }
+
+    static void channelCopy(Path file, SocketChannel out) throws IOException {
+        try (FileChannel in = FileChannel.open(file)) {
+            ByteBuffer buf = ByteBuffer.allocateDirect(64 * 1024);
+            while (in.read(buf.clear()) > 0) {
+                buf.flip();
+                while (buf.hasRemaining()) {
+                    out.write(buf);
+                }
+            }
+        }
+    }
+
+    static void transferTo(Path file, SocketChannel out) throws IOException {
+        try (FileChannel in = FileChannel.open(file)) {
+            long position = 0, size = in.size();
+            while (position < size) {                         // may send less
+                position += in.transferTo(position, size - position, out);
+            }
+        }
+    }
+
+    static void measure(String name, Path file, Sender sender) throws Exception {
+        double[] wall = new double[5], cpu = new double[5];
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        for (int run = 0; run < 5; run++) {
+            try (ServerSocketChannel listener = ServerSocketChannel.open()
+                        .bind(new InetSocketAddress(loopback, 0));
+                    SocketChannel out =
+                            SocketChannel.open(listener.getLocalAddress());
+                    SocketChannel in = listener.accept()) {
+                Thread reader = Thread.ofPlatform().start(() -> discard(in));
+                long t0 = System.nanoTime(), c0 = THREADS.getCurrentThreadCpuTime();
+                sender.send(file, out);
+                out.shutdownOutput();
+                reader.join();
+                wall[run] = (System.nanoTime() - t0) / 1e6;
+                cpu[run] = (THREADS.getCurrentThreadCpuTime() - c0) / 1e6;
+            }
+        }
+        Arrays.sort(wall);
+        Arrays.sort(cpu);
+        System.out.printf("%-29s median %5.0f ms, %5.0f MiB/s, sender CPU %4.0f ms%n",
+                name, wall[2], (SIZE >> 20) / (wall[2] / 1000), cpu[2]);
+    }
+
+    static void discard(SocketChannel in) {
+        ByteBuffer buf = ByteBuffer.allocateDirect(1 << 20);
+        try {
+            while (in.read(buf.clear()) >= 0) {
+                // discard
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of ZeroCopy (Java 25.0.5.1, macOS, 512 MiB file in the page cache)}
+\label{lst:ch4-zerocopy-output}
+\begin{minted}[linenos=false]{text}
+stream copy, 8 KiB array      median   370 ms,  1385 MiB/s, sender CPU  351 ms
+channel copy, 64 KiB direct   median   137 ms,  3731 MiB/s, sender CPU  133 ms
+FileChannel.transferTo        median    68 ms,  7584 MiB/s, sender CPU   65 ms
+\end{minted}
+\end{listing}
+
+\texttt{transferTo} was about twice as fast as the direct-buffer copy and five times as fast as the stream copy, and used a fifth of its \gls{cpu} time (Listing~\ref{lst:ch4-zerocopy-output}). The measurement favours all three methods in the same way: the file had just been written, so it was in the page cache and no disk was read, and loopback has no network card. On a real network the link is usually slower than any of the three, and the gain of zero-copy shows up as \gls{cpu} time saved for other connections rather than as a faster transfer. Three limits apply:
+\begin{itemize}
+    \item \textbf{transferTo may move fewer bytes than asked}, as \texttt{write} may, so it must be called in a loop, as \texttt{transferTo} in the listing does.
+    \item \textbf{Encryption ends it.} Bytes that must be encrypted have to pass through the program, or through a kernel that encrypts (kernel \gls{tls} on Linux), so \texttt{sendfile} does not combine with \texttt{SSLSocket} (\vthree{tls}). For this reason a secure file transfer, like the one of Chapter~\ref{sec:ch10-sec}, uses the copy loop.
+    \item \textbf{The file can change.} The kernel sends what the file holds at the moment of sending; a file that another program truncates or rewrites during the transfer sends a mixture, or fewer bytes. A protocol that sends a length first and the file after must check that the two agree.
+\end{itemize}
+
+\section{Security: Attacks on Buffers and Framing}
+\label{sec:ch4-security}
+
+The layer of this chapter is where a protocol first touches bytes that an attacker controls, before any authentication or decryption. Table~\ref{tab:ch4-attacks} gathers the attacks of the chapter and their defences.
+
+\begin{table}[H]
+\caption{Attacks on buffers and framing, and their defences}
+\label{tab:ch4-attacks}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{5.2cm}>{\raggedright\arraybackslash}p{5.2cm}}
+\hline
+\textbf{Attack} & \textbf{How it works} & \textbf{Defence} \\ \hline\hline
+Lying length & A header claims a negative, huge or just-too-large size & Unsigned check against a maximum before allocating (Section~\ref{sec:ch4-framing}) \\ \hline
+Endless message & A line or a varint that never ends & A maximum for every element: line length, varint bytes, object size \\ \hline
+Slow reader & A zero window holds the send buffer and a thread (RFC~6429) & A deadline for the whole write (Section~\ref{sec:ch4-backpressure}) \\ \hline
+Slow sender & A request sent one byte at a time & A deadline for the whole read (Section~\ref{sec:ch3-timeouts}) \\ \hline
+Smuggling & Two programs frame the same bytes differently & Strict framing; reject bare \texttt{CR} and \texttt{LF} (RFC~5321, RFC~9112) \\ \hline
+Over-read & A claimed length larger than the data returns stale bytes & Check claimed against actual length; clear reused buffers \\ \hline
+Truncation & The connection is cut and a partial message looks complete & Length-prefixed or explicitly ended messages, not the end of the stream \\ \hline
+Two encodings & A value has several valid encodings, so filters and signatures disagree & Canonical formats (\gls{der}); re-encode and compare \\ \hline
+\end{tabular}
+\end{table}
+
+Two points cut across the table. First, every limit must hold for the whole connection, not only for one message: a server that limits frames to 1~MiB but allows a thousand frames in flight per connection, or a thousand connections per client, has only moved the problem (Chapters~\ref{sec:ch6-cs} and~\ref{sec:ch7-scale}). Second, framing gives no integrity. A man in the middle can change a length, cut a stream, or insert a frame, and the checks of this chapter only make the receiver fail cleanly. Only cryptography makes such changes detectable: the secure channel of Chapter~\ref{sec:ch10-sec} authenticates every frame, its length and its position in the stream, and marks the last frame so that truncation is detected.
+
+\section{Choosing}
+\label{sec:ch4-choosing}
+
+\begin{itemize}
+    \item \textbf{Leave the socket buffers alone} unless a measurement shows a need; on Linux, setting them switches auto-tuning off. Read back what you set.
+    \item \textbf{Keep back-pressure.} Block, drop or fail when the next stage is full; never put an unbounded queue between a socket and a worker.
+    \item \textbf{Put a deadline on every write} that a peer can stall, by closing the socket from a watchdog or, in Chapter~\ref{sec:ch5-nio}, with a selector.
+    \item \textbf{One message, one write.} Assemble the message in an array or a buffer and write it once, or use a \texttt{BufferedOutputStream} and flush once per message.
+    \item \textbf{Avoid \texttt{PrintWriter} on sockets}, or call \texttt{checkError} after every message.
+    \item \textbf{Read fixed-size fields with \texttt{readNBytes} or \texttt{readFully}}, never with a single \texttt{read}.
+    \item \textbf{Prefer a length prefix to a delimiter} for new binary protocols; for text protocols, accept only \texttt{CR LF} and limit the line length.
+    \item \textbf{Check every length} as an unsigned number against a maximum before allocating; allocate as the bytes arrive.
+    \item \textbf{Pass a limit to \gls{bc}'s \texttt{ASN1InputStream}} and use \texttt{Streams.pipeAllLimited} or \texttt{readAllLimited} for bodies that end with the stream.
+    \item \textbf{Use direct buffers for channels, and reuse them}; write heap buffers in bounded pieces, or set \texttt{jdk.nio.maxCachedBufferSize}.
+    \item \textbf{Clear pooled buffers} that held secrets, and never copy from \texttt{array()} beyond the limit.
+    \item \textbf{Use \texttt{transferTo}} for unencrypted file transfer, in a loop.
+\end{itemize}
+
+\section{Summary}
+\begin{itemize}
+    \item A \texttt{write} copies bytes into the kernel's send buffer, a \texttt{read} takes them from the receive buffer. The receive window is the free space of the receiver's buffer; when it is zero, the sender stops and its \texttt{write} blocks, in the state \texttt{RUNNABLE}.
+    \item A zero window may last for ever: \gls{rfc}~9293 requires probes and forbids \gls{tcp} from closing the connection, so a peer that never reads can hold a writer indefinitely. Java has no write timeout; a watchdog that closes the socket provides a deadline.
+    \item Blocking writes are back-pressure; unbounded queues destroy it.
+    \item Each \texttt{write} on a socket stream is a system call; \texttt{writeBytes} makes one per character. \texttt{flush} moves bytes into the kernel, not to the peer. \texttt{PrintWriter} hides write errors.
+    \item \texttt{read} returns any number of bytes from one; fixed-size fields need \texttt{readNBytes}, \texttt{readFully} or \gls{bc}'s \texttt{Streams.readFully}.
+    \item Messages are framed by delimiters, length prefixes, self-describing encodings or the end of the stream. Lenient delimiters enable smuggling; unchecked lengths exhaust memory; the end of the stream cannot detect truncation.
+    \item QUIC integers allow non-minimal encodings; \gls{der} allows exactly one. \gls{bc}'s \texttt{ASN1InputStream} parses BER, checks lengths against a limit that defaults to the maximum heap, and allocates as bytes arrive.
+    \item A \texttt{ByteBuffer} has position, limit and capacity; \texttt{flip}, \texttt{compact} and \texttt{clear} move them without erasing bytes. It is big-endian by default.
+    \item Writing a heap buffer to a channel copies it into a per-thread temporary direct buffer that the \texttt{BufferPoolMXBean} does not see.
+    \item Reused buffers carry stale data: a trusted claimed length leaks it, as Heartbleed did.
+    \item \texttt{transferTo} uses \texttt{sendfile} on macOS and Linux and was twice as fast as a direct-buffer copy, with half the \gls{cpu} time.
+\end{itemize}
+
+\section{Further Reading}
+\begingroup\raggedright
+\begin{itemize}
+    \item \href{https://www.rfc-editor.org/rfc/rfc9293}{\gls{rfc}~9293}, Transmission Control Protocol, Section~3.8.6 (Managing the Window); \href{https://www.rfc-editor.org/rfc/rfc6429}{\gls{rfc}~6429}, \gls{tcp} Sender Clarification for Persist Condition.
+    \item \href{https://www.rfc-editor.org/rfc/rfc5321}{\gls{rfc}~5321}, Simple Mail Transfer Protocol, Sections~2.3.8 and~4.5.3.1; \href{https://www.rfc-editor.org/rfc/rfc9112}{\gls{rfc}~9112}, HTTP/1.1, Section~2.2; \href{https://nvd.nist.gov/vuln/detail/CVE-2023-51764}{CVE-2023-51764}, SMTP smuggling in Postfix.
+    \item \href{https://www.rfc-editor.org/rfc/rfc9000}{\gls{rfc}~9000}, QUIC: A UDP-Based Multiplexed and Secure Transport, Section~16 and Appendix~A.1; \href{https://protobuf.dev/programming-guides/encoding/}{Encoding}, Protocol Buffers documentation.
+    \item \href{https://www.itu.int/rec/T-REC-X.690}{ITU-T X.690}, \gls{asn1} encoding rules: BER, CER and \gls{der}, Sections~8.1.3 and~10.1.
+    \item \href{https://www.rfc-editor.org/rfc/rfc9846}{\gls{rfc}~9846}, The Transport Layer Security (TLS) Protocol Version 1.3, Section~5; \href{https://www.rfc-editor.org/rfc/rfc9113}{\gls{rfc}~9113}, HTTP/2, Section~4; \href{https://www.rfc-editor.org/rfc/rfc4253}{\gls{rfc}~4253}, The Secure Shell (SSH) Transport Layer Protocol, Section~6.
+    \item \href{https://www.rfc-editor.org/rfc/rfc6520}{\gls{rfc}~6520}, \gls{tls} and \gls{dtls} Heartbeat Extension; \href{https://nvd.nist.gov/vuln/detail/CVE-2014-0160}{CVE-2014-0160} (Heartbleed); \href{https://cwe.mitre.org/data/definitions/789.html}{CWE-789}, Memory Allocation with Excessive Size Value.
+    \item \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/ByteBuffer.html}{\texttt{ByteBuffer}}, \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/channels/FileChannel.html}{\texttt{FileChannel}}, \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/io/InputStream.html}{\texttt{InputStream}} and \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/BufferPoolMXBean.html}{\texttt{BufferPoolMXBean}}, Java SE 25 \gls{api} documentation; \href{https://docs.oracle.com/en/java/javase/25/vm/native-memory-tracking.html}{Native Memory Tracking}, Java Virtual Machine Guide.
+    \item \href{https://github.com/openjdk/jdk25u/blob/master/src/java.base/share/classes/sun/nio/ch/Util.java}{\texttt{sun.nio.ch.Util}} (temporary direct buffers) and \href{https://github.com/openjdk/jdk25u/blob/master/src/java.base/macosx/native/libnio/ch/FileDispatcherImpl.c}{\texttt{FileDispatcherImpl.c}} (\texttt{sendfile} on macOS), \gls{jdk}~25 source.
+    \item \href{https://www.kernel.org/doc/html/latest/networking/ip-sysctl.html}{IP Sysctl}, Linux kernel documentation (\texttt{tcp\_rmem}, \texttt{tcp\_wmem}, \texttt{tcp\_moderate\_rcvbuf}); \href{https://man7.org/linux/man-pages/man7/socket.7.html}{\texttt{socket(7)}}, Linux manual page (\texttt{SO\_RCVBUF}, \texttt{SO\_SNDBUF}).
+    \item \href{https://www.bouncycastle.org/documentation/}{Bouncy Castle documentation}; the classes \texttt{org.bouncycastle.asn1.ASN1InputStream}, \texttt{org.bouncycastle.util.io.Streams} and \texttt{org.bouncycastle.util.Pack} in \texttt{bcprov-jdk18on}.
+\end{itemize}
+\endgroup
+
+\subsection{Books}
+\begin{itemize}
+    \item W.~Richard Stevens, Bill Fenner and Andrew M.~Rudoff, \emph{UNIX Network Programming, Volume 1: The Sockets Networking API}, 3rd edition, Addison-Wesley, 2003. Its functions \texttt{readn}, \texttt{writen} and \texttt{readline} solve the partial reads and writes of this chapter in C, and the chapter on socket options covers the buffer sizes.
+    \item Kevin R.~Fall and W.~Richard Stevens, \emph{TCP/IP Illustrated, Volume 1: The Protocols}, 2nd edition, Addison-Wesley, 2011. Chapter~15 covers \gls{tcp} data flow and window management, including the persist timer and silly window syndrome.
+    \item Ron Hitchens, \emph{Java NIO}, O'Reilly, 2002. Its chapter on buffers covers position, limit, capacity, direct buffers and byte order.
+\end{itemize}
+
+\subsection{Videos}
+\begin{itemize}
+    \item \href{https://gaia.cs.umass.edu/kurose_ross/online_lectures.htm}{Computer Networking: a Top-Down Approach, video lectures} by Jim Kurose; Chapter~3 covers \gls{tcp} flow control and the receive window.
+\end{itemize}
+
+\subsection{Online Courses}
+\begin{itemize}
+    \item \href{https://www.coursera.org/learn/computer-networking}{The Bits and Bytes of Computer Networking}, Google, on Coursera; its transport-layer module covers \gls{tcp} segments and flow control at an introductory level.
+\end{itemize}
+
+\subsection{Practice}
+\begin{itemize}
+    \item Change \texttt{WindowFill} to set no buffer sizes, and compare the bytes written before the writer blocks; on Linux, compare with and without \texttt{SO\_RCVBUF}.
+    \item Make the client of \texttt{WriteDeadline} read one byte per second, and check that the deadline still stops the server.
+    \item Add a \texttt{BufferedOutputStream} to \texttt{StreamStack} under \texttt{PrintWriter} and count the calls again.
+    \item Extend \texttt{LengthFraming} with a limit on the number of frames per connection and on their total size.
+    \item Add 64-bit varints to \texttt{Varints}, with the ten-byte limit, and test them with values near $2^{63}$.
+    \item Make \texttt{DerFraming} accept only \gls{der}: re-encode each object and reject it if the bytes differ.
+    \item Rewrite \texttt{FrameDecoder} with a direct buffer and a \texttt{SocketChannel} in non-blocking mode; Chapter~\ref{sec:ch5-nio} gives the missing selector.
+\end{itemize}
+All links were checked when this chapter was written. The Linux buffer sizes come from the kernel documentation, not from a run; the macOS values from \texttt{sysctl} and from the programs above. The \gls{jdk} and \gls{bc} behaviour described from source was read in the \gls{jdk}~25 sources and in \texttt{bcprov-jdk18on}~1.87.
