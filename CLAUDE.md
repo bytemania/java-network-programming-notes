@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-LaTeX study notes: **Java Network Programming**, volume 2 of a series of three. Volume 1 is `../java_security` (Java Security: cryptography with the JCA, JCE and Bouncy Castle). Volume 3 is `../java_network_protocols` (Java Network Protocols: CMS, OpenPGP, TLS, HTTP, mail, file transfer and cloud storage). This volume is the foundation between them: a deep course in network programming with Java, with the security side done with Bouncy Castle. It is currently a **draft**: the full structure, with chapters 1 to 4 written. It was split from the protocols book in December 2026; the history of chapters 1-3 is in this repository.
+LaTeX study notes: **Java Network Programming**, volume 2 of a series of three. Volume 1 is `../java_security` (Java Security: cryptography with the JCA, JCE and Bouncy Castle). Volume 3 is `../java_network_protocols` (Java Network Protocols: CMS, OpenPGP, TLS, HTTP, mail, file transfer and cloud storage). This volume is the foundation between them: a deep course in network programming with Java, with the security side done with Bouncy Castle. It is currently a **draft**: the full structure, with chapters 1 to 5 written. It was split from the protocols book in December 2026; the history of chapters 1-3 is in this repository.
 
 ## Commands
 
@@ -15,13 +15,13 @@ LaTeX study notes: **Java Network Programming**, volume 2 of a series of three. 
 - `preamble/`: packages, styles, title and watermark. `covers.tex` holds what the two covers share (colours, Fira fonts, background, lattice, padlock). Copied from volume 1: keep the three volumes in step when one changes. `series.tex` maps the chapters and parts of volume 3 for cross-references (see Cross-references).
 - `sections/front/`: cover, introduction, acronyms, table of contents and the lists of figures, tables and listings (in that order).
 - `sections/main/`: chapters (see Chapter order).
-- `sections/back/`: appendices (`installation.tex`, `app:installation`: Java, the Bouncy Castle modules with Gradle, Maven and the class path, and the tools).
+- `sections/back/`: appendices (`installation.tex`, `app:installation`: Java, the Bouncy Castle modules with Gradle, Maven and the class path, and the tools; `httpserver.tex`, `app:http`: a small HTTP/1.1 server built twice, with `Socket` and virtual threads and with a `Selector`, package `com.net.appb`).
 - `sections/end/`: `conclusion.tex` and `backcover.tex`.
 - `examples/`: files printed in the notes.
 
 ## Chapter order (approved)
 
-Chapters 1 to 4 are written; the other chapters are empty files with only `\chapter` and `\label`. Fill them in this order. Each depends only on earlier ones.
+Chapters 1 to 5 are written; the other chapters are empty files with only `\chapter` and `\label`. Fill them in this order. Each depends only on earlier ones.
 
 | Ch | Title | File | Label |
 |---|---|---|---|
@@ -48,15 +48,15 @@ The user wants this volume to be a deep course in network programming with Java:
 
 **Relevance rule.** This volume covers only what the protocols of volume 3 need. All of them run over TCP, so UDP, multicast, peer-to-peer networking and Unix-domain sockets were removed by the user's choice; do not add them back.
 
-**Exclusion rule.** Anything that belongs to a protocol of volume 3 stays out of this volume: HTTP (keep-alive, `HttpClient`, `URLConnection`), TLS (`SSLSocket`, `SSLEngine`, `javax.net.debug`), DNS protocol internals (only Java name resolution and caching), FTP/SFTP, SSH, SMTP, STUN/TURN internals. At most name them once with a `\vthree` reference.
+**Exclusion rule.** Anything that belongs to a protocol of volume 3 stays out of this volume: HTTP (keep-alive, `HttpClient`, `URLConnection`), TLS (`SSLSocket`, `SSLEngine`, `javax.net.debug`), DNS protocol internals (only Java name resolution and caching), FTP/SFTP, SSH, SMTP, STUN/TURN internals. At most name them once with a `\vthree` reference. One exception, asked for by the user: the appendix `app:http`, which explains only as much HTTP as its server needs.
 
-Planned content (chapters 1 to 4 are written; refine each next chapter with the user):
+Planned content (chapters 1 to 5 are written; refine each next chapter with the user):
 
 1. **Getting Started**: layers and encapsulation, map of `java.net` and `java.nio.channels`, first TCP echo, how the volume is organised.
 2. **Network Addressing**: IPv4/IPv6, CIDR, `InetAddress`, `Inet6Address` scopes, `NetworkInterface`, loopback/wildcard/link-local, `java.net.preferIPv4Stack`/`preferIPv6Addresses`, name resolution and the JVM cache (`networkaddress.cache.ttl`, `InetAddressResolver` SPI, JEP 418), ports and the ephemeral range, NAT.
 3. **TCP Sockets in Depth**: header field by field, handshake, sequence and acknowledgement numbers, the state machine and TIME_WAIT (TikZ), FIN vs RST, half-close, `Socket`/`ServerSocket` lifecycle, backlog, connect vs read timeouts, options (`TCP_NODELAY` and Nagle measured, `SO_RCVBUF`/`SO_SNDBUF`, `SO_LINGER`, `SO_REUSEADDR`/`SO_REUSEPORT`, `IP_TOS`), **keep-alive** (`SO_KEEPALIVE`, `jdk.net.ExtendedSocketOptions.TCP_KEEPIDLE/INTERVAL/COUNT`, NAT idle timeouts, application heartbeats), **file descriptors** (`ulimit -n`, `lsof`, leaks, `UnixOperatingSystemMXBean`), attacks on TCP (SYN cookies with BC SipHash, blind resets, SACK Panic).
 4. **Buffers, Streams and Framing**: kernel buffers, flow-control window, back-pressure, stream stack and `flush`, partial reads, framing (delimiter, length prefix, maximum size), `ByteBuffer` heap/direct and flip/compact, zero-copy `FileChannel.transferTo` measured. The window is shown with Java and `netstat`, without a capture (user's choice). BC role (user's choice): `Streams.readFully`/`pipeAllLimited`/`readAllLimited`, `Pack` for big-endian integers, and DER length framing with `ASN1InputStream` and its limit.
-5. **NIO**: `SocketChannel`, the `Selector` loop, `OP_WRITE` and partial writes, `AsynchronousSocketChannel`.
+5. **NIO**: `SocketChannel`, the `Selector` loop, `OP_WRITE` and partial writes, `AsynchronousSocketChannel`; also non-blocking connect, a framed server with water marks and deadlines, scatter/gather. BC role (user's choice): Argon2id (`Argon2BytesGenerator`) on the loop against a worker pool with `wakeup`. The kernel side is shown with `lsof` and the JDK source, without a system call trace (user's choice). Added at the user's request: a gathering/scattering diagram, a section on big-endian and little-endian (`sec:ch5-order`, with BC `Pack`), and a section comparing selectors with sockets on virtual threads (`sec:ch5-versus`: `VirtualFrameServer`, the same protocol and attack clients as `FrameServer`, pros and cons). Their performance is measured in chapter 7, not here.
 6. **Client/Server and Pools**: server designs (iterative, thread per connection), **thread pools** (`ThreadPoolExecutor`, bounded queues, rejection policies, sizing; virtual threads and why they are not pooled), **connection pools** (borrow/return, validation, idle eviction, maximum lifetime, interplay with keep-alive and NAT), **buffer pools** (direct-buffer reuse, `BufferPoolMXBean`), graceful shutdown, a small request/response protocol.
 7. **Scalability**: C10K and beyond, virtual threads vs selectors measured, accept queue, ephemeral-port exhaustion, TIME_WAIT, descriptor limits, a load generator, latency percentiles.
 8. **Debugging and Observing**: exceptions reproduced (refused, connect/read timeouts, reset, broken pipe, bind, unknown host), `jdk.includeInExceptions`, `netstat`/`lsof`/`nc`/`tcpdump`/`tshark` (macOS and Linux table; captures that need root are run by the user), a Java wiretap hexdump proxy (reused in chapter 10), a fault-injection proxy, JFR `jdk.SocketRead`/`jdk.SocketWrite`, `jcmd` thread dumps.

@@ -1,0 +1,1195 @@
+\chapter{A Small HTTP Server with Sockets and with NIO}
+\label{app:http}
+
+% ---- Styles for the diagrams of this appendix ----
+\tikzset{
+  dbox/.style={draw,rounded corners=2pt,minimum height=0.75cm,minimum width=1.9cm,align=center,font=\small},
+  ddata/.style={dbox,fill=green!15},
+  dkey/.style={dbox,fill=yellow!30},
+  dfn/.style={dbox,fill=blue!15,thick},
+  dout/.style={dbox,fill=orange!20},
+  dgray/.style={dbox,fill=gray!15},
+}
+
+This appendix puts the sockets of Chapters~\ref{sec:ch3-tcp} to \ref{sec:ch5-nio} to work on a protocol that everybody knows. It builds a small \gls{http}/1.1 server twice: once with \texttt{ServerSocket}, \texttt{Socket} and virtual threads, and once with a \texttt{Selector} and non-blocking channels. Both serve files from a folder and answer \texttt{POST /echo}, and both can be opened with a browser or with \texttt{curl}.
+
+\gls{http} itself is the subject of \vthree{http}, and only the part that such a server cannot do without is explained here: how a request is delimited, when a connection can be used again, and what must be refused. The programs are for learning. Section~\ref{sec:apphttp-missing} lists what a real server has and these do not.
+
+The code is in package \texttt{com.net.appb}, uses only the \gls{jdk}, and listens only on the loopback interface. The outputs come from Java 25.0.5.1 on macOS 26.6.2.
+
+\section{What HTTP Asks of a Socket}
+\label{sec:apphttp-rules}
+
+An \gls{http}/1.1 message uses both kinds of framing of Section~\ref{sec:ch4-framing}. The \textbf{head} is text: a request line and header fields, each ended by \texttt{CR LF}, and an empty line at the end. The \textbf{body} is a number of bytes, announced in the head by \texttt{Content-Length}. A request without that field, and without \texttt{Transfer-Encoding}, has no body. The next request on the connection begins directly after the last byte. Two programs that disagree on where that is see different requests in the same bytes, and that is the attack called \emph{request smuggling}. 
+
+A connection stays open after a response, unless one side has sent \texttt{Connection: close} or the client speaks \gls{http}/1.0 (\gls{rfc}~9112, Section~9.3). A client may also send several requests without waiting (\emph{pipelining}); the responses must come back in the same order. After an error in the framing, the server must not guess where the next request begins. It answers and closes. Table~\ref{tab:apphttp-rules} lists the rules that the servers enforce.
+
+\begin{table}[H]
+\caption{Rules for requests, and the status that refuses a violation}
+\label{tab:apphttp-rules}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{8.0cm}>{\raggedright\arraybackslash}p{2.0cm}>{\raggedright\arraybackslash}p{3.4cm}}
+\hline
+\textbf{Rule} & \textbf{Status} & \textbf{Source} \\ \hline\hline
+Lines end with \texttt{CR LF}; a lone \texttt{CR} is invalid (a lone \texttt{LF} may be accepted, but is refused here) & 400 & RFC 9112, 2.2 \\ \hline
+The request line has a method, a target and a version & 400, 505 & RFC 9112, 3 \\ \hline
+A request line of 8000 bytes should be accepted; a longer target can be refused & 414 & RFC 9112, 3 \\ \hline
+\texttt{HTTP/1.1} requests have exactly one \texttt{Host} & 400 & RFC 9112, 3.2 \\ \hline
+No space between a field name and the colon & 400 & RFC 9112, 5.1 \\ \hline
+\texttt{Content-Length} is a decimal number and is unambiguous & 400 & RFC 9112, 6.3 \\ \hline
+\texttt{Transfer-Encoding} together with \texttt{Content-Length} is treated as an error & 400 & RFC 9112, 6.1, 6.3 \\ \hline
+\texttt{GET} and \texttt{HEAD} must be supported; a \texttt{HEAD} response has no content & 501, 405 & RFC 9110, 9.1, 9.3.2 \\ \hline
+A request must arrive in reasonable time and size & 408, 413, 431 & RFC 9110, 15.5; RFC 6585, 5 \\ \hline
+\end{tabular}
+\end{table}
+
+\section{One Protocol, Two Servers}
+
+The rules above concern bytes, not sockets. The code therefore has two layers (Figure~\ref{fig:apphttp-layers}). Three classes know \gls{http} and never wait for the network. The two servers move bytes between a connection and a \texttt{ByteBuffer}, and know nothing about header fields. This separation is what makes it possible to use the same parser in a blocking and in a non-blocking server, and to test it without a network.
+
+\begin{figure}[H]
+\caption{The protocol classes in the middle are shared; only the way of waiting differs}
+\label{fig:apphttp-layers}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn,minimum width=13.4cm] (s) at (6,2.0) {\texttt{SocketHttpServer}: one virtual thread per connection, blocking \texttt{read} and \texttt{write}};
+  \node[dgray,minimum width=2.1cm,minimum height=1.05cm,font=\scriptsize] (in) at (0.35,0) {\texttt{ByteBuffer}\\received bytes};
+  \node[ddata,minimum width=2.7cm,minimum height=1.05cm,font=\scriptsize] (p) at (3.9,0) {\texttt{HttpRequest}\\\texttt{parse}};
+  \node[ddata,minimum width=2.7cm,minimum height=1.05cm,font=\scriptsize] (f) at (7.6,0) {\texttt{FileSite}\\\texttt{answer}};
+  \node[ddata,minimum width=2.7cm,minimum height=1.05cm,font=\scriptsize] (r) at (11.3,0) {\texttt{HttpResponse}\\head, body or file};
+  \node[dout,minimum width=13.4cm] (n) at (6,-2.0) {\texttt{NioHttpServer}: one selector, one thread, a state per connection};
+  \draw[->,thick] (in) -- (p);
+  \draw[->,thick] (p) -- (f);
+  \draw[->,thick] (f) -- (r);
+  \draw[->] (s.south -| in) -- node[right] {fill} (in);
+  \draw[->] (n.north -| in) -- node[right] {fill} (in);
+  \draw[->] (r) -- node[right] {send} (s.south -| r);
+  \draw[->] (r) -- node[right] {send} (n.north -| r);
+\end{tikzpicture}
+\end{figure}
+
+\section{The Shared Part}
+
+\subsection{Parsing a Request}
+
+\texttt{HttpRequest.parse} (Listing~\ref{lst:apphttp-request}) looks at the bytes received so far and has three possible results: a request, whose bytes are then consumed; \texttt{null}, if more bytes are needed, and nothing is consumed; or the exception \texttt{Rejected} with a status.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A strict parser for HTTP/1.1 requests}
+\label{lst:apphttp-request}
+\begin{minted}{java}
+package com.net.appb;
+
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+
+/** One HTTP/1.1 request, and a strict parser that knows nothing about sockets. */
+record HttpRequest(String method, String target, int minor,
+        Map<String, String> headers, byte[] body) {
+
+    static final int MAX_LINE = 8_000;           // RFC 9112, 3: at least 8000
+    static final int MAX_HEAD = 16 * 1024;
+    static final int MAX_BODY = 16 * 1024;
+    static final int MAX_SIZE = MAX_HEAD + MAX_BODY;
+
+    /** The request is refused with this status, and the connection must end. */
+    static final class Rejected extends Exception {
+        private static final long serialVersionUID = 1;
+        final int status;
+
+        Rejected(int status) {
+            super("status " + status);
+            this.status = status;
+        }
+    }
+
+    /** Takes one request out of the buffer, or returns null if it is not complete. */
+    static HttpRequest parse(ByteBuffer in) throws Rejected {
+        while (in.remaining() >= 2 && in.getShort(in.position()) == 0x0D0A) {
+            in.position(in.position() + 2);      // empty lines before a request
+        }
+        int size = headSize(in);
+        if (size < 0) {
+            return null;
+        }
+        byte[] head = new byte[size];
+        in.get(in.position(), head);             // does not move the position
+        String[] lines = new String(head, StandardCharsets.ISO_8859_1).split("\r\n");
+
+        String[] first = lines[0].split(" ", -1);
+        require(first.length == 3 && token(first[0]) && !first[1].isEmpty()
+                && first[2].matches("HTTP/[0-9]\\.[0-9]"), 400);
+        require(first[2].charAt(5) == '1', 505);
+        int minor = first[2].charAt(7) == '0' ? 0 : 1;
+
+        Map<String, String> headers = new HashMap<>();
+        for (int i = 1; i < lines.length; i++) {
+            int colon = lines[i].indexOf(':');
+            require(colon > 0 && token(lines[i].substring(0, colon)), 400);
+            String name = lines[i].substring(0, colon).toLowerCase(Locale.ROOT);
+            String value = lines[i].substring(colon + 1).strip();
+            String before = headers.put(name, value);
+            if (before != null) {
+                require(!name.equals("host") && !name.equals("content-length"), 400);
+                headers.put(name, before + ", " + value);
+            }
+        }
+        String host = headers.get("host");
+        require(host == null ? minor == 0 : host.matches("[\\w.:\\[\\]-]*"), 400);
+
+        int length = bodyLength(headers, minor);
+        if (in.remaining() < size + length) {
+            return null;
+        }
+        byte[] body = new byte[length];
+        in.position(in.position() + size).get(body);
+        return new HttpRequest(first[0], first[1], minor, headers, body);
+    }
+
+    boolean keepAlive() {
+        String options = headers.getOrDefault("connection", "");
+        return minor == 1 && !options.toLowerCase(Locale.ROOT)
+                .matches("(.*,)?\\s*close\\s*(,.*)?");
+    }
+
+    /** The bytes up to and including the empty line, or -1 if it is not there yet. */
+    private static int headSize(ByteBuffer in) throws Rejected {
+        int start = in.position(), line = start;
+        byte last = 0;
+        for (int i = start; i < in.limit(); i++) {
+            byte b = in.get(i);
+            require((b == '\n') == (last == '\r'), 400);       // only CR LF pairs
+            require(b < 0 || b >= ' ' && b != 0x7F
+                    || b == '\t' || b == '\r' || b == '\n', 400);
+            if (b == '\n') {
+                if (i - line == 1) {
+                    return i + 1 - start;
+                }
+                line = i + 1;
+            }
+            require(line > start || i - start < MAX_LINE, 414);
+            require(i - start < MAX_HEAD, 431);
+            last = b;
+        }
+        return -1;
+    }
+
+    /** RFC 9112, 6.3. This server reads no chunked bodies. */
+    private static int bodyLength(Map<String, String> h, int minor) throws Rejected {
+        String length = h.get("content-length");
+        if (h.containsKey("transfer-encoding")) {
+            throw new Rejected(length == null && minor == 1 ? 411 : 400);
+        }
+        if (length == null) {
+            return 0;
+        }
+        require(length.matches("[0-9]+"), 400);
+        require(length.length() < 10 && Integer.parseInt(length) <= MAX_BODY, 413);
+        require(!h.containsKey("expect"), 417);  // the client repeats without it
+        return Integer.parseInt(length);
+    }
+
+    private static boolean token(String s) {     // RFC 9110, 5.6.2
+        return s.matches("[!#$%&'*+.^_`|~0-9A-Za-z-]+");
+    }
+
+    static void require(boolean condition, int status) throws Rejected {
+        if (!condition) {
+            throw new Rejected(status);
+        }
+    }
+}
+\end{minted}
+
+Four decisions in it matter for security:
+\begin{itemize}
+    \item \textbf{Bytes first, text later.} The end of the head is searched in the bytes, as Section~2.2 of \gls{rfc}~9112 demands. Only then is the head turned into text, with ISO-8859-1, which maps every byte to one character and cannot fail.
+    \item \textbf{Limits come before memory.} The length of the line, the head and the body are checked as soon as they are known. A body of 1~MB is refused after its head has been read, not after a megabyte.
+    \item \textbf{No repair.} A space before the colon, a sign in the length or two different \texttt{Host} fields end the connection. Being generous here helps attackers more than clients.
+    \item \textbf{What is not implemented is refused.} The parser does not read chunked bodies. Skipping the field would turn the body into the next request. Status 411 tells the client to send a length, which Section~6.3 allows; still, \gls{rfc}~9112 requires a recipient to be able to decode chunked bodies, so this server is not fully conformant.
+\end{itemize}
+
+The parser starts from the beginning of the head each time more bytes arrive. That is quadratic for a client that sends single bytes, but the head is limited to 16~KiB and the time to two seconds. A parser for heavy use would remember where it stopped.
+
+\subsection{Building a Response}
+
+Listing~\ref{lst:apphttp-response} creates the head. Small bodies go into the same buffer as the head, so that they need one write; a file stays an open \texttt{FileChannel}, and each server sends it in its own way.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The head, a small body or an open file, and the time the client may take}
+\label{lst:apphttp-response}
+\begin{minted}{java}
+package com.net.appb;
+
+import java.io.Closeable;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+
+/** A response: a head with a small body, or a head followed by an open file. */
+final class HttpResponse implements Closeable {
+
+    private static final DateTimeFormatter DATE = DateTimeFormatter
+            .ofPattern("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US)
+            .withZone(ZoneOffset.UTC);
+    private static final Map<Integer, String> REASONS = Map.ofEntries(
+            Map.entry(200, "OK"), Map.entry(400, "Bad Request"),
+            Map.entry(404, "Not Found"), Map.entry(405, "Method Not Allowed"),
+            Map.entry(408, "Request Timeout"), Map.entry(411, "Length Required"),
+            Map.entry(413, "Content Too Large"), Map.entry(414, "URI Too Long"),
+            Map.entry(417, "Expectation Failed"),
+            Map.entry(431, "Request Header Fields Too Large"),
+            Map.entry(500, "Internal Server Error"),
+            Map.entry(501, "Not Implemented"),
+            Map.entry(505, "HTTP Version Not Supported"));
+
+    final int status;
+    final FileChannel file;                      // null when there is none to send
+    final long length;                           // of the content, sent or not
+    private final byte[] small;
+    private final String type, allow;
+
+    private HttpResponse(int status, String type, String allow, byte[] small,
+            FileChannel file, long length) {
+        this.status = status;
+        this.type = type;
+        this.allow = allow;
+        this.small = small;
+        this.file = file;
+        this.length = length;
+    }
+
+    static HttpResponse bytes(String type, byte[] body) {
+        return new HttpResponse(200, type, null, body, null, body.length);
+    }
+
+    static HttpResponse file(String type, FileChannel file) throws IOException {
+        return new HttpResponse(200, type, null, new byte[0], file, file.size());
+    }
+
+    static HttpResponse error(int status, String allow) {
+        byte[] text = (status + " " + REASONS.get(status) + "\n")
+                .getBytes(StandardCharsets.US_ASCII);
+        return new HttpResponse(status, "text/plain; charset=utf-8", allow, text,
+                null, text.length);
+    }
+
+    /** The same head without the content, for HEAD. */
+    HttpResponse headOnly() throws IOException {
+        close();
+        return new HttpResponse(status, type, allow, new byte[0], null, length);
+    }
+
+    /** The head and the small body in one buffer, so that they need one write. */
+    ByteBuffer start(boolean last) {
+        byte[] head = ("HTTP/1.1 " + status + " " + REASONS.get(status) + "\r\n"
+                + "Date: " + DATE.format(Instant.now()) + "\r\n"
+                + "Content-Type: " + type + "\r\n"
+                + "Content-Length: " + length + "\r\n"
+                + "X-Content-Type-Options: nosniff\r\n"
+                + (allow == null ? "" : "Allow: " + allow + "\r\n")
+                + (last ? "Connection: close\r\n" : "")
+                + "\r\n").getBytes(StandardCharsets.US_ASCII);
+        return ByteBuffer.allocate(head.length + small.length)
+                .put(head).put(small).flip();
+    }
+
+    /** The client gets 5 seconds, and more for a file: at least 100 kB per second. */
+    long budgetNanos() {
+        return TimeUnit.SECONDS.toNanos(5)
+                + (file == null ? 0 : TimeUnit.MILLISECONDS.toNanos(length / 100));
+    }
+
+    @Override
+    public void close() throws IOException {
+        if (file != null) {
+            file.close();
+        }
+    }
+}
+\end{minted}
+
+Three details:
+\begin{itemize}
+    \item \textbf{The date.} \texttt{DateTimeFormatter.RFC\_1123\_DATE\_TIME} looks right, but it writes the 3rd of June as \texttt{3 Jun}. \gls{http} requires two digits, \texttt{03 Jun}, so the class has its own pattern, with a fixed locale.
+    \item \textbf{The length of a file} is read once, when the file is opened, and exactly that many bytes are sent, even if the file grows in the meantime. One byte more would be read as the beginning of the next response.
+    \item \textbf{The time budget} replaces a fixed write timeout. A fixed one is either too short for a large file or too long for a small page; here a client must take at least 100~kB per second, after five seconds that everybody gets.
+\end{itemize}
+
+\subsection{Finding a File}
+
+The target of a request is chosen by the client, and it becomes a path on the disk. Listing~\ref{lst:apphttp-site} decodes it first and checks it afterwards, because \texttt{\%2e\%2e} is \texttt{..} in disguise.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{From the target of a request to a file below the root}
+\label{lst:apphttp-site}
+\begin{minted}{java}
+package com.net.appb;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
+import java.util.Map;
+import java.util.Set;
+
+/** What the server offers: the files below one folder, and POST /echo. */
+final class FileSite {
+
+    private static final Map<String, String> TYPES = Map.of(
+            "html", "text/html; charset=utf-8", "txt", "text/plain; charset=utf-8",
+            "css", "text/css", "js", "text/javascript", "png", "image/png");
+
+    private final Path root;
+
+    FileSite(Path root) throws IOException {
+        this.root = root.toRealPath();
+    }
+
+    HttpResponse answer(HttpRequest request) throws HttpRequest.Rejected {
+        try {
+            HttpResponse response = route(request);
+            return request.method().equals("HEAD") ? response.headOnly() : response;
+        } catch (IOException e) {
+            return HttpResponse.error(500, null);
+        }
+    }
+
+    private HttpResponse route(HttpRequest request)
+            throws IOException, HttpRequest.Rejected {
+        String method = request.method();
+        if (!Set.of("GET", "HEAD", "POST").contains(method)) {
+            return HttpResponse.error(501, null);
+        }
+        String path = path(request.target());
+        if (path.equals("/echo")) {
+            return method.equals("POST")
+                    ? HttpResponse.bytes("application/octet-stream", request.body())
+                    : HttpResponse.error(405, "POST");
+        }
+        if (method.equals("POST")) {
+            return HttpResponse.error(405, "GET, HEAD");
+        }
+        Path file = find(path);
+        return file == null ? HttpResponse.error(404, null)
+                : HttpResponse.file(type(file), FileChannel.open(file));
+    }
+
+    /** The decoded path of the target; the query is ignored. */
+    private static String path(String target) throws HttpRequest.Rejected {
+        try {
+            URI uri = new URI(target.startsWith("/") ? "http://a" + target : target);
+            HttpRequest.require("http".equalsIgnoreCase(uri.getScheme())
+                    && uri.getPath() != null && uri.getRawFragment() == null, 400);
+            return uri.getPath().isEmpty() ? "/" : uri.getPath();
+        } catch (URISyntaxException e) {
+            throw new HttpRequest.Rejected(400);
+        }
+    }
+
+    /** The file for a path, or null. Nothing outside the root is ever returned. */
+    private Path find(String path) throws IOException {
+        try {
+            Path file = root.resolve(path.substring(1)).normalize();
+            if (!file.startsWith(root)) {
+                return null;                     // ../ or an absolute path
+            }
+            for (Path name : root.relativize(file)) {
+                if (name.toString().startsWith(".")) {
+                    return null;                 // .git, .env and the like
+                }
+            }
+            if (Files.isDirectory(file)) {
+                file = file.resolve("index.html");
+            }
+            if (!Files.isRegularFile(file) || !Files.isReadable(file)) {
+                return null;
+            }
+            file = file.toRealPath();            // follows symbolic links
+            return file.startsWith(root) ? file : null;
+        } catch (InvalidPathException e) {
+            return null;                         // for example a zero byte
+        }
+    }
+
+    private static String type(Path file) {
+        String name = file.getFileName().toString();
+        return TYPES.getOrDefault(name.substring(name.lastIndexOf('.') + 1),
+                "application/octet-stream");
+    }
+}
+\end{minted}
+
+The check has several steps, since each stops something else. \texttt{normalize} and \texttt{startsWith} stop \texttt{..} and also \texttt{//etc/passwd}, which becomes an absolute path when the first slash is removed: \texttt{resolve} with an absolute path ignores the root. \texttt{toRealPath} follows symbolic links and stops those that lead outside. Names that begin with a dot are hidden, and everything that is not a regular file, such as a device or a named pipe, is refused. All these cases give 404, so the answer does not reveal what exists. Between the check and the \texttt{open} there is still a short moment in which somebody who can write to the folder could exchange the file; the folder must therefore not be writable for strangers.
+
+\section{The Server with Sockets}
+
+Listing~\ref{lst:apphttp-sockets} is the design of \texttt{VirtualFrameServer} (Section~\ref{sec:ch5-versus}) with another protocol. \texttt{serve} can be read from top to bottom: take a request, answer it, repeat until one is the last.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The HTTP server with blocking sockets and virtual threads}
+\label{lst:apphttp-sockets}
+\begin{minted}{java}
+package com.net.appb;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
+import java.nio.file.Path;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+
+/** An HTTP/1.1 server with blocking sockets and one virtual thread per connection. */
+public class SocketHttpServer implements Runnable {
+
+    static final int MAX_CONNECTIONS = 1_000;
+    static final int REQUEST_MS = 2_000;         // from the first byte to the last
+    static final int IDLE_MS = 5_000;            // between two requests
+    static final int DRAIN_MS = 1_000;           // after the last response
+
+    final ServerSocket listener;
+    private final FileSite site;
+    private final Semaphore free = new Semaphore(MAX_CONNECTIONS);
+    private final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(
+            1, Thread.ofPlatform().daemon().factory());
+
+    SocketHttpServer(FileSite site, int port) throws IOException {
+        this.site = site;
+        listener = new ServerSocket(port, 128, InetAddress.getLoopbackAddress());
+        timer.setRemoveOnCancelPolicy(true);
+    }
+
+    @Override
+    public void run() {
+        try {
+            while (true) {
+                Socket s = listener.accept();
+                if (free.tryAcquire()) {
+                    Thread.ofVirtual().start(() -> handle(s));
+                } else {
+                    s.close();
+                }
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("the listener failed", e);
+        }
+    }
+
+    private void handle(Socket s) {
+        try (s) {
+            s.setTcpNoDelay(true);
+            serve(s);
+        } catch (IOException e) {
+            // the client is gone or too slow; only this connection ends
+        } finally {
+            free.release();
+        }
+    }
+
+    private void serve(Socket s) throws IOException {
+        ByteBuffer in = ByteBuffer.allocate(HttpRequest.MAX_SIZE);
+        boolean last = false;
+        while (!last) {
+            HttpResponse response;
+            try {
+                HttpRequest request = next(s, in);
+                if (request == null) {
+                    return;                      // end of stream, or idle too long
+                }
+                response = site.answer(request);
+                last = !request.keepAlive();
+            } catch (HttpRequest.Rejected e) {
+                response = HttpResponse.error(e.status, null);
+                last = true;                     // the framing cannot be trusted
+            }
+            try (HttpResponse r = response) {
+                send(s, r, last);
+            }
+        }
+        drain(s);
+    }
+
+    /** Reads until the buffer holds a complete request. */
+    private HttpRequest next(Socket s, ByteBuffer in)
+            throws IOException, HttpRequest.Rejected {
+        long deadline = 0;                       // 0: no byte of a request yet
+        while (true) {
+            HttpRequest request = HttpRequest.parse(in.flip());
+            in.compact();
+            if (request != null) {
+                return request;
+            }
+            long left = IDLE_MS;
+            if (in.position() > 0) {
+                deadline = deadline != 0 ? deadline
+                        : System.nanoTime() + REQUEST_MS * 1_000_000L;
+                left = (deadline - System.nanoTime()) / 1_000_000;
+                HttpRequest.require(left > 0, 408);
+            }
+            try {
+                s.setSoTimeout((int) left);
+                int n = s.getInputStream().read(in.array(), in.position(),
+                        in.remaining());
+                if (n < 0) {
+                    return null;
+                }
+                in.position(in.position() + n);
+            } catch (SocketTimeoutException e) {
+                HttpRequest.require(in.position() == 0, 408);
+                return null;
+            }
+        }
+    }
+
+    private void send(Socket s, HttpResponse r, boolean last) throws IOException {
+        ScheduledFuture<?> alarm = timer.schedule(() -> {
+            s.close();                           // a write has no timeout of its own
+            return null;
+        }, r.budgetNanos(), TimeUnit.NANOSECONDS);
+        try {
+            OutputStream out = s.getOutputStream();
+            ByteBuffer start = r.start(last);
+            out.write(start.array(), 0, start.limit());
+            if (r.file == null) {
+                return;
+            }
+            ByteBuffer chunk = ByteBuffer.allocate(64 * 1024);
+            for (long left = r.length; left > 0; left -= chunk.position()) {
+                chunk.clear().limit((int) Math.min(left, chunk.capacity()));
+                if (r.file.read(chunk) < 0) {
+                    throw new IOException("the file became shorter");
+                }
+                out.write(chunk.array(), 0, chunk.position());
+            }
+        } finally {
+            alarm.cancel(false);
+        }
+    }
+
+    /** RFC 9112, 9.6: a close with unread input could destroy the last response. */
+    private static void drain(Socket s) throws IOException {
+        s.shutdownOutput();
+        byte[] rest = new byte[8 * 1024];
+        long end = System.nanoTime() + DRAIN_MS * 1_000_000L;
+        long left;
+        while ((left = (end - System.nanoTime()) / 1_000_000) > 0) {
+            s.setSoTimeout((int) left);
+            if (s.getInputStream().read(rest) < 0) {
+                return;
+            }
+        }
+    }
+
+    public static void main(String[] args) throws IOException {
+        SocketHttpServer server = new SocketHttpServer(
+                new FileSite(Path.of(args[0])), Integer.parseInt(args[1]));
+        System.out.println("http:/" + server.listener.getLocalSocketAddress());
+        server.run();
+    }
+}
+\end{minted}
+
+There are three deadlines: for a request that has begun, which ends with 408; for an idle connection, which is closed without a word; and for a response, where an alarm closes the socket, because a blocked \texttt{write} has no timeout.
+
+\texttt{drain} deserves an explanation. If a server closes a connection while bytes of the client are still arriving, the kernel answers them with \texttt{RST}, and the reset can destroy the response before the client has read it (Section~9.6 of \gls{rfc}~9112). The server therefore closes only its own direction, and reads and throws away what still comes, for at most a second. The effect was measured with a client that sends a body of 1~MB, gets 413 and reads only after sending. With \texttt{drain}, 100 of 100 clients sent everything and read the 413. Without it, the \texttt{write} of 98 clients failed (94 with the server of the next section) with ``Broken pipe'' or ``Connection reset by peer'', so a client that gives up at that point never learns the reason. On this Mac those that read anyway still found the 413; the \gls{rfc} warns not to rely on that.
+
+\section{The Server with NIO}
+
+In the non-blocking server, the position in \texttt{serve} becomes a field: the state of the connection (Figure~\ref{fig:apphttp-states}). The state decides what the selector watches, and what it means when the deadline passes.
+
+\begin{figure}[H]
+\caption{The states of a connection in NioHttpServer}
+\label{fig:apphttp-states}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[ddata,minimum width=3.0cm,minimum height=1.1cm] (r) at (0,0) {\textbf{READING}\\\texttt{OP\_READ}};
+  \node[dkey,minimum width=3.0cm,minimum height=1.1cm] (w) at (5.8,0) {\textbf{RESPONDING}\\\texttt{OP\_WRITE}};
+  \node[dout,minimum width=3.0cm,minimum height=1.1cm] (d) at (11.2,0) {\textbf{DRAINING}\\\texttt{OP\_READ}};
+  \node[dgray,minimum width=3.0cm] (c) at (5.8,-2.4) {closed};
+  \draw[->,thick] ([yshift=5pt]r.east) -- node[above,align=center] {request complete,\\refused, or late (408)} ([yshift=5pt]w.west);
+  \draw[->,thick] ([yshift=-5pt]w.west) -- node[below,align=center] {response sent,\\connection stays} ([yshift=-5pt]r.east);
+  \draw[->,thick] (w) -- node[above,align=center] {last response\\sent} (d);
+  \draw[->] (r.south) |- node[below,pos=0.75] {idle, or end of stream} (c.west);
+  \draw[->] (w) -- node[right] {too slow} (c);
+  \draw[->] (d.south) |- node[below,pos=0.75] {end of stream, or 1 s} (c.east);
+\end{tikzpicture}
+\end{figure}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The same HTTP server with a selector}
+\label{lst:apphttp-nio}
+\begin{minted}{java}
+package com.net.appb;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.StandardSocketOptions;
+import java.nio.ByteBuffer;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.nio.file.Path;
+
+/** The same HTTP/1.1 server with one selector and one thread. */
+public class NioHttpServer implements Runnable {
+
+    static final int CHUNK = 256 * 1024;         // of a file, per client and round
+
+    enum State { READING, RESPONDING, DRAINING }
+
+    /** One client. The state decides the interest set and what the deadline means. */
+    private final class Connection {
+        final SocketChannel channel;
+        final SelectionKey key;
+        final ByteBuffer in = ByteBuffer.allocate(HttpRequest.MAX_SIZE);
+        State state = State.READING;
+        boolean started, ended, last;            // begun, input over, last one
+        long deadline;
+        HttpResponse response;
+        ByteBuffer start;
+        long sent;                               // bytes of the file
+
+        Connection(SocketChannel channel) throws IOException {
+            this.channel = channel;
+            channel.configureBlocking(false);
+            channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
+            key = channel.register(selector, SelectionKey.OP_READ);
+            key.attach(this);
+            expireIn(SocketHttpServer.IDLE_MS);
+        }
+
+        void expireIn(long millis) {
+            deadline = System.nanoTime() + millis * 1_000_000;
+        }
+
+        void ready() throws IOException {
+            if (state == State.DRAINING) {
+                if (channel.read(in.clear()) < 0) {
+                    close(this);
+                }
+                return;
+            }
+            if (state == State.READING) {
+                ended = channel.read(in) < 0;
+            }
+            advance();
+        }
+
+        /** Goes on until the input or the send buffer stops it. */
+        void advance() throws IOException {
+            while (state == State.RESPONDING || nextRequest()) {
+                if (!send()) {
+                    key.interestOps(SelectionKey.OP_WRITE);
+                    return;
+                }
+                response.close();
+                key.interestOps(SelectionKey.OP_READ);
+                if (last) {
+                    channel.shutdownOutput();    // as in the blocking server
+                    state = State.DRAINING;
+                    expireIn(SocketHttpServer.DRAIN_MS);
+                    return;
+                }
+                state = State.READING;
+                started = false;
+                expireIn(SocketHttpServer.IDLE_MS);
+            }
+            if (ended) {
+                close(this);
+            }
+        }
+
+        boolean nextRequest() {
+            try {
+                HttpRequest request = HttpRequest.parse(in.flip());
+                in.compact();
+                if (request == null) {
+                    if (!started && in.position() > 0) {
+                        started = true;
+                        expireIn(SocketHttpServer.REQUEST_MS);
+                    }
+                    return false;
+                }
+                respond(site.answer(request), !request.keepAlive());
+            } catch (HttpRequest.Rejected e) {
+                respond(HttpResponse.error(e.status, null), true);
+            }
+            return true;
+        }
+
+        void respond(HttpResponse r, boolean isLast) {
+            response = r;
+            last = isLast;
+            start = r.start(isLast);
+            sent = 0;
+            state = State.RESPONDING;
+            deadline = System.nanoTime() + r.budgetNanos();
+        }
+
+        /** One step; returns true when the whole response is with the kernel. */
+        boolean send() throws IOException {
+            if (start.hasRemaining()) {
+                channel.write(start);
+            }
+            if (start.hasRemaining() || response.file == null) {
+                return !start.hasRemaining();
+            }
+            long n = response.file.transferTo(sent,
+                    Math.min(CHUNK, response.length - sent), channel);
+            if (n == 0 && response.file.size() < response.length) {
+                throw new IOException("the file became shorter");
+            }
+            sent += n;
+            return sent == response.length;
+        }
+
+        void expired() throws IOException {
+            if (state == State.READING && started) {
+                respond(HttpResponse.error(408, null), true);
+                advance();
+            } else {
+                close(this);
+            }
+        }
+    }
+
+    final ServerSocketChannel listener = ServerSocketChannel.open();
+    private final Selector selector = Selector.open();
+    private final FileSite site;
+    private int connections;
+
+    NioHttpServer(FileSite site, int port) throws IOException {
+        this.site = site;
+        listener.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), port),
+                128);
+        listener.configureBlocking(false);
+        listener.register(selector, SelectionKey.OP_ACCEPT);
+    }
+
+    @Override
+    public void run() {
+        long nextSweep = System.nanoTime();
+        try {
+            while (true) {
+                selector.select(key -> handle(key, false), 100);
+                long now = System.nanoTime();
+                if (now - nextSweep >= 0) {
+                    for (SelectionKey key : selector.keys()) {
+                        if (key.isValid() && key.attachment() instanceof Connection c
+                                && now - c.deadline > 0) {
+                            handle(key, true);
+                        }
+                    }
+                    nextSweep = now + 100_000_000;
+                }
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("the selector failed", e);
+        }
+    }
+
+    /** An exception ends one connection, never the loop. */
+    private void handle(SelectionKey key, boolean expired) {
+        Connection c = (Connection) key.attachment();
+        try {
+            if (c == null) {
+                accept();
+            } else if (expired) {
+                c.expired();
+            } else {
+                c.ready();
+            }
+        } catch (IOException | RuntimeException e) {
+            if (c != null) {
+                close(c);
+            }
+        }
+    }
+
+    private void accept() throws IOException {
+        SocketChannel ch;
+        while ((ch = listener.accept()) != null) {
+            if (connections >= SocketHttpServer.MAX_CONNECTIONS) {
+                ch.close();
+            } else {
+                new Connection(ch);
+                connections++;
+            }
+        }
+    }
+
+    private void close(Connection c) {
+        connections--;
+        try {
+            c.channel.close();
+            if (c.response != null) {
+                c.response.close();              // an open file, perhaps
+            }
+        } catch (IOException e) {
+            // the connection is gone either way
+        }
+    }
+
+    public static void main(String[] args) throws IOException {
+        NioHttpServer server = new NioHttpServer(
+                new FileSite(Path.of(args[0])), Integer.parseInt(args[1]));
+        System.out.println("http:/" + server.listener.getLocalAddress());
+        server.run();
+    }
+}
+\end{minted}
+
+Listing~\ref{lst:apphttp-nio} contains the lessons of Chapter~\ref{sec:ch5-nio}:
+\begin{itemize}
+    \item \textbf{No reading while responding.} One response at a time is in progress, so pipelined requests wait in the buffer or in the kernel. That keeps the order of the responses, and is the back-pressure as well.
+    \item \textbf{Look into your own buffer first.} \texttt{advance} parses again after each response, before it returns to the selector, because the next request may already be there.
+    \item \textbf{A file in steps.} \texttt{transferTo} sends at most 256~KiB per round, so a fast client with a large file does not hold up the others. Its result can be smaller than asked, even 0, and the next step goes on from \texttt{sent}.
+    \item \textbf{The disk still blocks.} A selector cannot wait for files. \texttt{FileChannel.open}, the checks of the path and the reading of the file run on the loop, and a slow disk or a network drive stops all clients. A server for such files needs the worker pool of Section~\ref{sec:ch5-offload}.
+\end{itemize}
+
+Without comments, blank lines and \texttt{main}, the server with sockets has 140 lines and the one with \gls{nio} has 187. The difference is the state: \texttt{response}, \texttt{start}, \texttt{sent}, \texttt{started} and \texttt{last} are fields here, and local variables or simply the place in the code there.
+
+\section{Running and Testing the Servers}
+
+Both programs take a folder and a port. Listing~\ref{lst:apphttp-curl-output} is a conversation between \texttt{curl} and \texttt{NioHttpServer}, with two requests on one connection.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Two requests of curl to NioHttpServer (selected lines)}
+\label{lst:apphttp-curl-output}
+\begin{minted}[linenos=false]{text}
+$ java -cp out com.net.appb.NioHttpServer www 8080 &
+$ curl -sv http://127.0.0.1:8080/ --next -sv -d hello http://127.0.0.1:8080/echo
+> GET / HTTP/1.1
+> Host: 127.0.0.1:8080
+> User-Agent: curl/8.7.1
+> Accept: */*
+> 
+< HTTP/1.1 200 OK
+< Date: Sat, 26 Dec 2026 23:04:48 GMT
+< Content-Type: text/html; charset=utf-8
+< Content-Length: 15
+< X-Content-Type-Options: nosniff
+< 
+<h1>Hello</h1>
+* Re-using existing connection with host 127.0.0.1
+> POST /echo HTTP/1.1
+> Host: 127.0.0.1:8080
+> User-Agent: curl/8.7.1
+> Accept: */*
+> Content-Length: 5
+> Content-Type: application/x-www-form-urlencoded
+> 
+< HTTP/1.1 200 OK
+< Date: Sat, 26 Dec 2026 23:04:48 GMT
+< Content-Type: application/octet-stream
+< Content-Length: 5
+< X-Content-Type-Options: nosniff
+< 
+hello
+\end{minted}
+
+The lines with \texttt{>} were sent and those with \texttt{<} received. The \texttt{Content-Length} of 15 tells \texttt{curl} where the page ends, and only because of it can the connection be used again.
+
+A browser and \texttt{curl} send correct requests. Listing~\ref{lst:apphttp-probes} sends mostly wrong ones, as raw bytes through a \texttt{Socket}, to both servers. It compares the complete answers, apart from the date. The last column is the \gls{jdk}'s own \texttt{SimpleFileServer}, for comparison. After that, 100 clients built with \texttt{HttpClient} send 20 small requests each and fetch a file of 2~MiB.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Twenty-seven probes and a hundred honest clients}
+\label{lst:apphttp-probes}
+\begin{minted}{java}
+package com.net.appb;
+
+import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.SimpleFileServer;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest.BodyPublishers;
+import java.net.http.HttpResponse.BodyHandlers;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Random;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/** Sends the same bytes to both servers, and to the server of the JDK. */
+public class HttpProbes {
+
+    static final String GET = "GET / HTTP/1.1\r\nHost: a\r\n";
+    static final String POST = "POST /echo HTTP/1.1\r\nHost: a\r\n";
+    static final String CLOSE = "Connection: close\r\n\r\n";
+
+    static final String[][] PROBES = {
+        {"GET, then close", GET + CLOSE},
+        {"HEAD", "HEAD / HTTP/1.1\r\nHost: a\r\n" + CLOSE},
+        {"three requests at once", GET + "\r\n" + POST + "Content-Length: 2\r\n\r\nok"
+                + GET + CLOSE},
+        {"HEAD /echo, then GET", "HEAD /echo HTTP/1.1\r\nHost: a\r\n\r\n"
+                + GET + CLOSE},
+        {"absolute URL", "GET http://a/ HTTP/1.1\r\nHost: a\r\n" + CLOSE},
+        {"HTTP/1.0 without Host", "GET / HTTP/1.0\r\n\r\n"},
+        {"no such file", "GET /none HTTP/1.1\r\nHost: a\r\n" + CLOSE},
+        {"/../secret.txt", "GET /../secret.txt HTTP/1.1\r\nHost: a\r\n" + CLOSE},
+        {"/%2e%2e/secret.txt",
+                "GET /%2e%2e/secret.txt HTTP/1.1\r\nHost: a\r\n" + CLOSE},
+        {"//etc/passwd", "GET //etc/passwd HTTP/1.1\r\nHost: a\r\n" + CLOSE},
+        {"link out of the root", "GET /link HTTP/1.1\r\nHost: a\r\n" + CLOSE},
+        {"/.env", "GET /.env HTTP/1.1\r\nHost: a\r\n" + CLOSE},
+        {"POST to a file", "POST / HTTP/1.1\r\nHost: a\r\n" + CLOSE},
+        {"DELETE", "DELETE / HTTP/1.1\r\nHost: a\r\n" + CLOSE},
+        {"no Host", "GET / HTTP/1.1\r\n" + CLOSE},
+        {"two Hosts", GET + "Host: b\r\n" + CLOSE},
+        {"space before the colon", GET + "Content-Length : 0\r\n" + CLOSE},
+        {"line ends with LF only", "GET / HTTP/1.1\nHost: a\nConnection: close\n\n"},
+        {"length and chunked", POST + "Content-Length: 5\r\n"
+                + "Transfer-Encoding: chunked\r\n" + CLOSE + "0\r\n\r\n"},
+        {"two different lengths", POST + "Content-Length: 5\r\n"
+                + "Content-Length: 6\r\n" + CLOSE + "hello!"},
+        {"length +5", POST + "Content-Length: +5\r\n" + CLOSE + "hello"},
+        {"chunked", POST + "Transfer-Encoding: chunked\r\n" + CLOSE
+                + "0\r\n\r\n"},
+        {"body of 1 MB", POST + "Content-Length: 1000000\r\n" + CLOSE
+                + "x".repeat(1_000_000)},
+        {"target of 9000 bytes", "GET /" + "x".repeat(9_000) + " HTTP/1.1\r\n"
+                + "Host: a\r\n" + CLOSE},
+        {"headers of 20 kB", GET + "X: " + "x".repeat(20_000) + "\r\n" + CLOSE},
+        {"HTTP/3.0", "GET / HTTP/3.0\r\nHost: a\r\n" + CLOSE},
+        {"half a request", "GET / HTT"},
+    };
+
+    public static void main(String[] args) throws Exception {
+        Path base = Files.createTempDirectory("site");
+        Path root = Files.createDirectory(base.resolve("root"));
+        Files.writeString(base.resolve("secret.txt"), "outside");
+        Files.writeString(root.resolve("index.html"), "<h1>Hello</h1>\n");
+        Files.writeString(root.resolve(".env"), "PASSWORD=x");
+        Files.createSymbolicLink(root.resolve("link"), base.resolve("secret.txt"));
+        byte[] big = new byte[2 << 20];
+        new Random(1).nextBytes(big);
+        Files.write(root.resolve("big.bin"), big);
+
+        SocketHttpServer sockets = new SocketHttpServer(new FileSite(root), 0);
+        NioHttpServer nio = new NioHttpServer(new FileSite(root), 0);
+        Thread.ofPlatform().daemon().start(sockets);
+        Thread.ofPlatform().daemon().start(nio);
+        HttpServer jdk = SimpleFileServer.createFileServer(new InetSocketAddress(
+                InetAddress.getLoopbackAddress(), 0), root.toRealPath(),
+                SimpleFileServer.OutputLevel.NONE);
+        jdk.start();
+        int[] ports = {sockets.listener.getLocalPort(),
+            nio.listener.socket().getLocalPort(), jdk.getAddress().getPort()};
+
+        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            System.out.printf("%-24s %-13s %-13s %-6s %s%n",
+                    "request", "sockets", "NIO", "equal", "JDK");
+            List<Future<String>> lines = new ArrayList<>();
+            for (String[] probe : PROBES) {
+                lines.add(pool.submit(() -> {
+                    String a = send(ports[0], probe[1]), b = send(ports[1], probe[1]);
+                    return String.format("%-24s %-13s %-13s %-6s %s", probe[0],
+                            codes(a), codes(b), a.equals(b) ? "yes" : "NO",
+                            codes(send(ports[2], probe[1])));
+                }));
+            }
+            for (Future<String> line : lines) {
+                System.out.println(line.get());
+            }
+            for (int i = 0; i < 2; i++) {
+                int port = ports[i];
+                List<Future<Integer>> clients = new ArrayList<>();
+                for (int c = 0; c < 100; c++) {
+                    clients.add(pool.submit(() -> client(port, big)));
+                }
+                int correct = 0;
+                for (Future<Integer> f : clients) {
+                    correct += f.get();
+                }
+                System.out.println((i == 0 ? "sockets" : "NIO") + ": 100 clients, "
+                        + correct + " of 2100 answers correct");
+            }
+        }
+        jdk.stop(0);
+    }
+
+    /** Sends raw bytes and reads until the server closes or 7 seconds pass. */
+    static String send(int port, String request) {
+        ByteArrayOutputStream answer = new ByteArrayOutputStream();
+        try (Socket s = new Socket(InetAddress.getLoopbackAddress(), port)) {
+            s.setSoTimeout(7_000);
+            Thread writer = Thread.ofVirtual().start(() -> {
+                try {
+                    s.getOutputStream().write(
+                            request.getBytes(StandardCharsets.ISO_8859_1));
+                } catch (IOException e) {
+                    // the server has refused the rest
+                }
+            });
+            s.getInputStream().transferTo(answer);
+            writer.join();
+        } catch (IOException | InterruptedException e) {
+            answer.writeBytes("!".getBytes(StandardCharsets.US_ASCII));
+        }
+        return answer.toString(StandardCharsets.ISO_8859_1)
+                .replaceAll("Date: [^\r]*", "Date: ...");
+    }
+
+    /** The status codes; "!" is a reset or a timeout instead of a clean end. */
+    static String codes(String answer) {
+        Matcher m = Pattern.compile("HTTP/1.1 (\\d+)|(!)$").matcher(answer);
+        List<String> codes = new ArrayList<>();
+        while (m.find()) {
+            codes.add(m.group(1) != null ? m.group(1) : "!");
+        }
+        return codes.isEmpty() ? "none" : String.join(" ", codes);
+    }
+
+    /** One client of the JDK: 20 small answers and a file, on one connection. */
+    static int client(int port, byte[] big) throws Exception {
+        int correct = 0;
+        String base = "http://127.0.0.1:" + port;
+        try (HttpClient http = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1).build()) {
+            var post = java.net.http.HttpRequest.newBuilder(
+                    URI.create(base + "/echo"));
+            for (int i = 0; i < 20; i++) {
+                String text = "message " + i;
+                String answer = http.send(post.POST(BodyPublishers.ofString(text))
+                        .build(), BodyHandlers.ofString()).body();
+                correct += answer.equals(text) ? 1 : 0;
+            }
+            var get = java.net.http.HttpRequest.newBuilder(
+                    URI.create(base + "/big.bin"));
+            byte[] file = http.send(get.build(), BodyHandlers.ofByteArray()).body();
+            correct += Arrays.equals(big, file) ? 1 : 0;
+        }
+        return correct;
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of HttpProbes (Java 25.0.5.1, macOS)}
+\label{lst:apphttp-probes-output}
+\begin{minted}[linenos=false]{text}
+request                  sockets       NIO           equal  JDK
+GET, then close          200           200           yes    200
+HEAD                     200           200           yes    200
+three requests at once   200 200 200   200 200 200   yes    200 405 200
+HEAD /echo, then GET     405 200       405 200       yes    404 200
+absolute URL             200           200           yes    200
+HTTP/1.0 without Host    200           200           yes    200
+no such file             404           404           yes    404
+/../secret.txt           404           404           yes    404
+/%2e%2e/secret.txt       404           404           yes    404
+//etc/passwd             404           404           yes    400
+link out of the root     404           404           yes    404
+/.env                    404           404           yes    404
+POST to a file           405           405           yes    405
+DELETE                   501           501           yes    405
+no Host                  400           400           yes    400
+two Hosts                400           400           yes    400
+space before the colon   400           400           yes    400
+line ends with LF only   400           400           yes    200
+length and chunked       400           400           yes    400
+two different lengths    400           400           yes    400
+length +5                400           400           yes    405
+chunked                  411           411           yes    405
+body of 1 MB             413           413           yes    405
+target of 9000 bytes     414           414           yes    404
+headers of 20 kB         431           431           yes    200
+HTTP/3.0                 505           505           yes    200
+half a request           408           408           yes    !
+sockets: 100 clients, 2100 of 2100 answers correct
+NIO: 100 clients, 2100 of 2100 answers correct
+\end{minted}
+\end{listing}
+
+The two servers gave the same bytes for every probe, and all answers to the honest clients were correct (Listing~\ref{lst:apphttp-probes-output}). The comparison with the \gls{jdk} shows where a server has a choice:
+\begin{itemize}
+    \item It accepts lines that end with \texttt{LF} only, which \gls{rfc}~9112 permits, a head of 20~kB, and the version \texttt{HTTP/3.0} in a request line.
+    \item It has no \texttt{/echo}, so most of the faulty \texttt{POST} requests get 405 for their method.
+    \item Half a request got no answer within seven seconds (shown as \texttt{!}\ in its line). By default the \gls{jdk}'s server does not limit the time for a request; the system property \texttt{sun.net.httpserver.maxReqTime} sets a limit.
+\end{itemize}
+
+Three further tests are not in the listing. A client that sent requests and never read an answer was closed after 5.2~seconds by the first server and after 5.3 by the second. An idle connection was closed after five seconds. After 50 clients had each asked for a file and left at once, \texttt{lsof} showed no open file and no open connection in the process.
+
+\section{What Is Missing}
+\label{sec:apphttp-missing}
+
+\begin{itemize}
+    \item \textbf{Encryption and authentication.} Everything is readable on the way. A public server needs \gls{tls} (\vthree{https}).
+    \item \textbf{Chunked bodies}, in both directions, and \texttt{100 Continue}. Instead of the latter, the servers answer 417, after which a client should repeat the request without \texttt{Expect}.
+    \item \textbf{Caching, ranges and compression}: \texttt{ETag}, \texttt{Last-Modified}, \texttt{Range}, \texttt{Accept-Encoding}.
+    \item \textbf{A check of the Host.} The syntax is checked, but any name is accepted. A server that builds links from \texttt{Host}, or that chooses a site by it, must compare it with a list.
+    \item \textbf{Limits per client address}, an access log and an orderly shutdown.
+    \item \textbf{HTTP/2 and HTTP/3}, which frame their messages in binary form (\vthree{http}).
+\end{itemize}
+
+\section{Choosing}
+\begin{itemize}
+    \item \textbf{Do not put a server of your own on the Internet.} Use one that has been attacked for years, such as Jetty, Tomcat or a server built on Netty. Write your own to understand them, or for a test.
+    \item \textbf{For a quick local file server}, the \gls{jdk} has the command \texttt{jwebserver} (Java~18, \gls{jep}~408) and the package \texttt{com.sun.net.httpserver}. They too are meant for testing and development.
+    \item \textbf{Between the two designs}, take sockets with virtual threads: the code is shorter, and slow files do no harm to other clients. The selector is worth its price when the memory per connection or many idle connections decide (Section~\ref{sec:ch5-versus}).
+    \item \textbf{In both, keep the protocol apart from the waiting}, refuse what is ambiguous, and give every wait a limit.
+\end{itemize}
+
+\section{Summary}
+\begin{itemize}
+    \item An \gls{http}/1.1 request is a head of \texttt{CR LF} lines, an empty line, and a body whose size the head announces. The connection can be used again only if both sides agree on where it ends.
+    \item A parser that works on a buffer, and returns ``not complete yet'', serves blocking and non-blocking servers alike.
+    \item After a framing error, answer and close; never look for the next request.
+    \item Decode a path first, then normalise it, compare it with the root, and follow symbolic links before the last comparison.
+    \item Closing with unread input can cost the client the response. Close the output first, and read the rest for a short time.
+    \item The blocking server keeps its state on the stack; the server with a selector has a state machine with three states and one deadline.
+\end{itemize}
+
+\section{Further Reading}
+\begingroup\raggedright
+\begin{itemize}
+    \item \href{https://www.rfc-editor.org/rfc/rfc9112}{\gls{rfc}~9112}, HTTP/1.1: message parsing (2.2), message body length (6.3), persistence and tear-down (9), request smuggling (11.2); \href{https://www.rfc-editor.org/rfc/rfc9110}{\gls{rfc}~9110}, HTTP Semantics: methods (9), status codes (15), attacks based on file and path names (17.3); \href{https://www.rfc-editor.org/rfc/rfc6585}{\gls{rfc}~6585}, Additional HTTP Status Codes (431).
+    \item \href{https://docs.oracle.com/en/java/javase/25/docs/api/jdk.httpserver/com/sun/net/httpserver/SimpleFileServer.html}{\texttt{SimpleFileServer}} and the \href{https://docs.oracle.com/en/java/javase/25/docs/api/jdk.httpserver/module-summary.html}{module \texttt{jdk.httpserver}} with its system properties, Java SE 25 \gls{api} documentation; \href{https://openjdk.org/jeps/408}{\gls{jep}~408}, Simple Web Server.
+    \item \href{https://cwe.mitre.org/data/definitions/22.html}{CWE-22}, path traversal, and \href{https://cwe.mitre.org/data/definitions/444.html}{CWE-444}, inconsistent interpretation of \gls{http} requests; \href{https://owasp.org/www-community/attacks/Path_Traversal}{Path Traversal}, OWASP; \href{https://portswigger.net/web-security/request-smuggling}{HTTP request smuggling}, PortSwigger, with exercises.
+\end{itemize}
+\endgroup
+
+\subsection{Practice}
+\begin{itemize}
+    \item Implement chunked request bodies in \texttt{HttpRequest}, with a limit on the total size, and add probes for a wrong chunk length.
+    \item Add \texttt{Last-Modified} and \texttt{If-Modified-Since} with status 304. Which part of the code changes, and does either server notice?
+    \item Remove \texttt{toRealPath} from \texttt{FileSite}, and see which probe finds it.
+    \item Move the call to \texttt{site.answer} in \texttt{NioHttpServer} to a pool of workers with \texttt{wakeup}.
+    \item Rewrite \texttt{SocketHttpServer} with a blocking \texttt{SocketChannel}, so that files are sent with \texttt{transferTo}.
+\end{itemize}
+
+All links were checked when this appendix was written.

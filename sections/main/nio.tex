@@ -1,2 +1,2360 @@
 \chapter{NIO Support for Networking}
 \label{sec:ch5-nio}
+
+% ---- Styles for the diagrams of this chapter ----
+\tikzset{
+  dbox/.style={draw,rounded corners=2pt,minimum height=0.75cm,minimum width=1.9cm,align=center,font=\small},
+  ddata/.style={dbox,fill=green!15},
+  dkey/.style={dbox,fill=yellow!30},
+  dfn/.style={dbox,fill=blue!15,thick},
+  dout/.style={dbox,fill=orange!20},
+  dgray/.style={dbox,fill=gray!15},
+}
+
+In the chapters so far, a thread that reads from a connection waits for that connection and can do nothing else. A server therefore needs one thread per client. This chapter turns the arrangement around: no operation waits, and one thread asks the kernel which of its connections have something to do. The \gls{jdk} calls the pieces channels and selectors, and the design is known as the \emph{reactor} or the \emph{event loop}. It is what Netty, and most servers built on it, use underneath.
+
+The price is that the program must do by itself what the blocked thread did for it. A blocked thread remembers, on its stack, how much of a message it has read and how much of an answer it has written. An event loop has to keep that state in objects, one per connection, and must cope with every operation stopping halfway. Most errors in \gls{nio} programs come from this, and most of this chapter is about it.
+
+The chapter covers:
+\begin{itemize}
+    \item channels, blocking and non-blocking modes, and what each operation returns when it cannot do its work now (Section~\ref{sec:ch5-channels});
+    \item non-blocking connects: many at once, under one deadline (Section~\ref{sec:ch5-connect});
+    \item the \texttt{Selector}: its key sets, level triggering, \texttt{wakeup}, and \texttt{kqueue} and \texttt{epoll} underneath (Section~\ref{sec:ch5-selector});
+    \item an echo server for a thousand connections on one thread (Section~\ref{sec:ch5-echo});
+    \item partial writes and the correct use of \texttt{OP\_WRITE} (Section~\ref{sec:ch5-partial});
+    \item a framed server with state, back-pressure and deadlines per connection, against hostile clients (Section~\ref{sec:ch5-frames});
+    \item work that must not run on the loop, shown with Argon2id from \gls{bc} (Section~\ref{sec:ch5-offload});
+    \item gathering writes and scattering reads (Section~\ref{sec:ch5-gather});
+    \item asynchronous channels and completion handlers (Section~\ref{sec:ch5-async});
+    \item a summary of the attacks and the classic bugs (Section~\ref{sec:ch5-security});
+    \item big-endian and little-endian numbers, and what happens when two peers disagree (Section~\ref{sec:ch5-order});
+    \item the framed server again with sockets and virtual threads, and the pros and cons of the two designs (Section~\ref{sec:ch5-versus}).
+\end{itemize}
+
+The programs are in package \texttt{com.net.ch5} and use only the loopback interface. Only \texttt{LoginServer} and \texttt{ByteOrders} need \gls{bc} (\texttt{bcprov-jdk18on} 1.87). The outputs come from macOS 26.6.2 on an Apple-silicon (arm64) Mac.
+
+\section{Channels and Blocking Modes}
+\label{sec:ch5-channels}
+
+A \texttt{SocketChannel} is a \gls{tcp} connection seen through \texttt{ByteBuffer}s instead of streams, and a \texttt{ServerSocketChannel} is a listening socket. Underneath they are the same sockets as in Chapter~\ref{sec:ch3-tcp}. Three things differ from \texttt{Socket}:
+\begin{itemize}
+    \item \textbf{One object, both directions.} A channel is read and written directly, without a separate input and output stream. One thread may read while another writes.
+    \item \textbf{Two modes.} A new channel is in \emph{blocking} mode and behaves like a stream. After \texttt{configureBlocking(false)}, no operation waits: each does what it can at once and reports how much that was. A selector accepts only channels in non-blocking mode.
+    \item \textbf{No read timeout.} \texttt{SO\_TIMEOUT} applies to the streams of a \texttt{Socket}, not to \texttt{SocketChannel.read}. In non-blocking mode the program keeps its own deadlines, as Section~\ref{sec:ch5-frames} does.
+\end{itemize}
+
+Everything in non-blocking mode depends on the return value (Table~\ref{tab:ch5-returns}). Listing~\ref{lst:ch5-basics} produces each case.
+
+\begin{table}[H]
+\caption{What a non-blocking operation returns}
+\label{tab:ch5-returns}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{2.8cm}>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}p{6.0cm}}
+\hline
+\textbf{Operation} & \textbf{Result} & \textbf{Meaning} \\ \hline\hline
+\texttt{accept} & a channel & A connection from the accept queue; it starts in blocking mode \\ \hline
+\texttt{accept} & \texttt{null} & The queue is empty \\ \hline
+\texttt{connect} & \texttt{false} & The handshake has started; \texttt{finishConnect} will tell the result \\ \hline
+\texttt{read} & $n > 0$ & $n$ bytes were placed in the buffer \\ \hline
+\texttt{read} & 0 & Nothing has arrived, \emph{or} the buffer has no room \\ \hline
+\texttt{read} & $-1$ & The peer has sent its \texttt{FIN}: the end of the stream \\ \hline
+\texttt{write} & less than \texttt{remaining}, even 0 & The send buffer is full; the rest is still in the \texttt{ByteBuffer} \\ \hline
+any & \texttt{IOException} & The connection is broken; close the channel \\ \hline
+\end{tabular}
+\end{table}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{What accept, read and write return when they cannot do their work now}
+\label{lst:ch5-basics}
+\begin{minted}{java}
+package com.net.ch5;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.channels.IllegalBlockingModeException;
+import java.nio.channels.Selector;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+
+/** What accept, read and write return when they cannot do their work now. */
+public class NonBlockingIo {
+
+    public static void main(String[] args) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocketChannel listener = ServerSocketChannel.open()
+                    .bind(new InetSocketAddress(loopback, 0));
+                Selector selector = Selector.open()) {
+            listener.configureBlocking(false);
+            System.out.println("accept, nobody connects:   " + listener.accept());
+
+            SocketChannel client = SocketChannel.open(listener.getLocalAddress());
+            SocketChannel server = acceptNow(listener);
+            System.out.println("accepted channel blocking: " + server.isBlocking());
+            try {
+                server.register(selector, SelectionKey.OP_READ);
+            } catch (IllegalBlockingModeException e) {
+                System.out.println("register while blocking:   " + e);
+            }
+            server.configureBlocking(false);
+
+            ByteBuffer in = ByteBuffer.allocate(1024);
+            System.out.println("read, nothing has arrived: " + server.read(in));
+            client.write(ByteBuffer.wrap("hello".getBytes()));
+            Thread.sleep(50);
+            System.out.println("read, 5 bytes arrived:     " + server.read(in));
+            in.position(in.limit());
+            System.out.println("read, buffer is full:      " + server.read(in));
+
+            ByteBuffer out = ByteBuffer.allocateDirect(4 << 20);
+            int first = server.write(out);
+            System.out.printf("write of %,d bytes:   %,d, then %d%n",
+                    out.capacity(), first, writeUntilZero(server, out));
+
+            client.close();                      // unread data: sends a reset
+            Thread.sleep(50);
+            in.clear();
+            try {
+                System.out.println("read, peer closed:         " + server.read(in));
+            } catch (IOException e) {
+                System.out.println("read, peer reset:          " + e);
+            }
+            server.close();
+
+            SocketChannel polite = SocketChannel.open(listener.getLocalAddress());
+            SocketChannel other = acceptNow(listener);
+            other.configureBlocking(false);
+            polite.close();                      // nothing unread: sends a FIN
+            Thread.sleep(50);
+            System.out.println("read, end of stream:       " + other.read(in));
+            other.close();
+
+            interruptCloses(listener);
+        }
+    }
+
+    static int writeUntilZero(SocketChannel channel, ByteBuffer out)
+            throws IOException {
+        int n = 1;
+        while (n > 0) {                          // the kernel may still grow buffers
+            n = channel.write(out);
+        }
+        return n;
+    }
+
+    static SocketChannel acceptNow(ServerSocketChannel listener) throws Exception {
+        SocketChannel accepted;
+        while ((accepted = listener.accept()) == null) {
+            Thread.sleep(1);
+        }
+        return accepted;
+    }
+
+    /** Interrupting a thread that is blocked on a channel closes the channel. */
+    static void interruptCloses(ServerSocketChannel listener) throws Exception {
+        try (SocketChannel client = SocketChannel.open(listener.getLocalAddress());
+                SocketChannel server = acceptNow(listener)) {
+            Thread reader = Thread.ofPlatform().start(() -> {
+                try {
+                    server.read(ByteBuffer.allocate(16));
+                } catch (IOException e) {
+                    System.out.println("interrupted blocking read: " + e);
+                }
+            });
+            Thread.sleep(100);
+            reader.interrupt();
+            reader.join();
+            System.out.println("channel open afterwards:   " + server.isOpen()
+                    + ", client: " + client.isOpen());
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of NonBlockingIo (Java 25.0.5.1, macOS)}
+\label{lst:ch5-basics-output}
+\begin{minted}[linenos=false]{text}
+accept, nobody connects:   null
+accepted channel blocking: true
+register while blocking:   java.nio.channels.IllegalBlockingModeException
+read, nothing has arrived: 0
+read, 5 bytes arrived:     5
+read, buffer is full:      0
+write of 4,194,304 bytes:   327,212, then 0
+read, peer reset:          java.net.SocketException: Connection reset
+read, end of stream:       -1
+interrupted blocking read: java.nio.channels.ClosedByInterruptException
+channel open afterwards:   false, client: true
+\end{minted}
+\end{listing}
+
+Four lines of Listing~\ref{lst:ch5-basics-output} deserve attention:
+\begin{itemize}
+    \item \textbf{An accepted channel is blocking}, even when the listener is not. Registering it with a selector throws \texttt{IllegalBlockingModeException}; the call to \texttt{configureBlocking(false)} must come first.
+    \item \textbf{A read of 0 has two causes.} Either nothing has arrived, or the buffer is full. A program that forgets to empty its buffer sees 0 for ever, on a channel that the selector keeps reporting as readable.
+    \item \textbf{A write takes what fits.} Of 4~MiB, the kernel took 327\,212 bytes and then nothing more. The buffer's position shows how far it got.
+    \item \textbf{An interrupt closes the channel.} Channels are \texttt{InterruptibleChannel}s: interrupting a thread that is blocked on one does not only wake the thread, it closes the connection, and the thread sees \texttt{ClosedByInterruptException}. The reason is that nobody could say how much of the operation had been done. A program that uses \texttt{interrupt} to cancel tasks, as \texttt{ExecutorService.shutdownNow} does, loses the connections that those tasks were blocked on.
+\end{itemize}
+
+\section{Connecting without Waiting}
+\label{sec:ch5-connect}
+
+In non-blocking mode, \texttt{connect} sends the \texttt{SYN} and returns \texttt{false}. When the handshake has succeeded or failed, the selector reports the channel as ready for \texttt{OP\_CONNECT}, and the program calls \texttt{finishConnect}, which returns \texttt{true} or throws the exception that a blocking \texttt{connect} would have thrown. Readiness therefore does not mean success, only that the answer is known.
+
+This makes it possible to try many addresses at the same time under a single deadline, for example every address of a name with several, or every node of a cluster. Listing~\ref{lst:ch5-connect} tries four: two open ports, a closed one, and one with a full accept queue, which drops the \texttt{SYN} as Section~\ref{sec:ch3-lifecycle} showed.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Many connects at once on one thread, all under one deadline}
+\label{lst:ch5-connect}
+\begin{minted}{java}
+package com.net.ch5;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
+import java.nio.channels.SocketChannel;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+/** Many connects at once on one thread, all under one deadline. */
+public class ConnectMany {
+
+    record Attempt(String name, InetSocketAddress address) { }
+
+    public static void main(String[] args) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket open = new ServerSocket(0, 50, loopback);
+                ServerSocket full = new ServerSocket(0, 1, loopback);
+                SocketChannel filler = SocketChannel.open()) {
+            filler.connect(full.getLocalSocketAddress());
+            int closedPort;
+            try (ServerSocket s = new ServerSocket(0, 50, loopback)) {
+                closedPort = s.getLocalPort();
+            }
+            List<Attempt> attempts = new ArrayList<>();
+            attempts.add(new Attempt("open port", address(open)));
+            attempts.add(new Attempt("closed port",
+                    new InetSocketAddress(loopback, closedPort)));
+            attempts.add(new Attempt("full backlog", address(full)));
+            attempts.add(new Attempt("open port", address(open)));
+            connectAll(attempts, 1_000);
+        }
+    }
+
+    static InetSocketAddress address(ServerSocket s) {
+        return (InetSocketAddress) s.getLocalSocketAddress();
+    }
+
+    static void connectAll(List<Attempt> attempts, long budgetMillis)
+            throws IOException {
+        long start = System.nanoTime();
+        long deadline = start + TimeUnit.MILLISECONDS.toNanos(budgetMillis);
+        try (Selector selector = Selector.open()) {
+            for (Attempt a : attempts) {
+                SocketChannel ch = SocketChannel.open();
+                ch.configureBlocking(false);
+                boolean done = ch.connect(a.address());
+                report(start, a, "connect returned " + done);
+                if (done) {                      // OP_CONNECT would never fire
+                    ch.close();
+                } else {
+                    ch.register(selector, SelectionKey.OP_CONNECT, a);
+                }
+            }
+            long left;
+            while ((left = TimeUnit.NANOSECONDS.toMillis(
+                    deadline - System.nanoTime())) > 0) {
+                selector.select(ConnectMany::finish, left);
+                selector.selectNow();            // drops the keys just cancelled
+                if (selector.keys().isEmpty()) {
+                    return;
+                }
+            }
+            for (SelectionKey key : selector.keys()) {
+                key.channel().close();           // gives up: the kernel stops too
+                report(start, (Attempt) key.attachment(), "deadline passed, closed");
+            }
+        }
+    }
+
+    static void finish(SelectionKey key) {
+        Attempt a = (Attempt) key.attachment();
+        try (SocketChannel ch = (SocketChannel) key.channel()) {
+            report(0, a, "ready, finishConnect returned " + ch.finishConnect());
+        } catch (IOException e) {
+            report(0, a, "ready, finishConnect threw: " + e.getMessage());
+        }
+    }
+
+    static void report(long start, Attempt a, String what) {
+        String at = start == 0 ? "" : String.format(" (%d ms)",
+                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+        System.out.printf("%-12s %s%s%n", a.name(), what, at);
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of ConnectMany (Java 25.0.5.1, macOS)}
+\label{lst:ch5-connect-output}
+\begin{minted}[linenos=false]{text}
+open port    connect returned false (2 ms)
+closed port  connect returned false (10 ms)
+full backlog connect returned false (10 ms)
+open port    connect returned false (10 ms)
+open port    ready, finishConnect returned true
+closed port  ready, finishConnect threw: Connection refused (connect failed)
+open port    ready, finishConnect returned true
+full backlog deadline passed, closed (1001 ms)
+\end{minted}
+\end{listing}
+
+The three attempts that got an answer were settled as soon as it came, and the fourth was given up after one second (Listing~\ref{lst:ch5-connect-output}). Done one after another with blocking connects, the hanging address would have delayed the ones after it. Three rules follow from the documentation and the source of \texttt{SocketChannel}:
+\begin{itemize}
+    \item \textbf{Check the return value of \texttt{connect}.} It may be \texttt{true} for a local address. In that case no connection is pending, and \texttt{OP\_CONNECT} is never reported.
+    \item \textbf{Remove \texttt{OP\_CONNECT} after \texttt{finishConnect}}, by setting the interest to \texttt{OP\_READ} or \texttt{OP\_WRITE} (here the channel is closed instead).
+    \item \textbf{A channel that failed to connect is closed.} A second attempt needs a new channel. To give up on a connect, close the channel; there is no other way to cancel it.
+\end{itemize}
+
+\section{The Selector}
+\label{sec:ch5-selector}
+
+\subsection{Keys and Their Three Sets}
+
+\texttt{channel.register(selector, ops, attachment)} connects a channel to a selector and returns a \texttt{SelectionKey}. The key holds four things: the channel, the \textbf{interest set} (what the program wants to know about), the \textbf{ready set} (what the last selection found), and an \textbf{attachment}, any object, in which the program keeps the state of the connection. The four operations are \texttt{OP\_ACCEPT}, \texttt{OP\_CONNECT}, \texttt{OP\_READ} and \texttt{OP\_WRITE}.
+
+The selector keeps its keys in three sets (Figure~\ref{fig:ch5-selector}): the \textbf{key set} with every registration, the \textbf{selected-key set} with the keys that were found ready, and the \textbf{cancelled-key set} with the keys that are to be removed.
+
+\begin{figure}[H]
+\caption{A selector: registrations, the selection, and the loop that handles the ready keys}
+\label{fig:ch5-selector}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[ddata,minimum width=2.7cm] (c0) at (0,1.8) {listener\\\texttt{OP\_ACCEPT}};
+  \node[ddata,minimum width=2.7cm] (c1) at (0,0.6) {connection 1\\\texttt{OP\_READ}};
+  \node[ddata,minimum width=2.7cm] (c2) at (0,-0.6) {connection 2\\\texttt{OP\_READ}};
+  \node[ddata,minimum width=2.7cm] (c3) at (0,-1.8) {connection 3\\\texttt{OP\_WRITE}};
+  \node[dkey,minimum width=2.6cm,minimum height=4.4cm] (ks) at (3.8,0) {\textbf{key set}\\[3pt]all registrations\\[8pt]\texttt{kqueue} or\\\texttt{epoll}\\in the kernel};
+  \foreach \i in {0,1,2,3} \draw[->] (c\i.east) -- (c\i.east -| ks.west);
+  \node[dout,minimum width=3.0cm,minimum height=1.1cm] (sel) at (8.5,1.3) {\textbf{selected-key set}\\found ready};
+  \node[dgray,minimum width=3.0cm,minimum height=1.1cm] (can) at (8.5,-1.5) {\textbf{cancelled-key set}\\closed or cancelled};
+  \node[dfn,minimum width=2.2cm,minimum height=1.1cm] (loop) at (12.1,1.3) {the loop\\handles each};
+  \draw[->,thick] (ks.east |- sel) -- node[above] {\texttt{select}} (sel);
+  \draw[->,thick] (sel) -- (loop);
+  \draw[->,thick] (loop.south) |- node[below,pos=0.75] {\texttt{close}, \texttt{cancel}} (can.east);
+  \draw[->,thick] (can.west) -- node[below,align=center] {removed by\\next \texttt{select}} (ks.east |- can);
+\end{tikzpicture}
+\end{figure}
+
+A selection operation has three steps: remove the cancelled keys, ask the kernel, and remove the keys cancelled in the meantime. There are two styles:
+\begin{itemize}
+    \item \texttt{select()}, \texttt{select(timeout)} and \texttt{selectNow()} add the ready keys to the selected-key set and return how many were \emph{updated}. The selector adds keys to this set but never takes them out. The program must remove each key it has handled, with \texttt{Iterator.remove} or \texttt{clear}.
+    \item \texttt{select(Consumer)} and its variants, since Java~11, call an action for each ready key and leave the selected-key set alone. There is nothing to remove, and so nothing to forget. The servers of this chapter use this form.
+\end{itemize}
+
+Listing~\ref{lst:ch5-keys} watches the sets of one connection through a series of selections.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The key sets, level triggering, wakeup, and the descriptors underneath}
+\label{lst:ch5-keys}
+\begin{minted}{java}
+package com.net.ch5;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.nio.charset.StandardCharsets;
+
+/** The three key sets, level triggering, wakeup, and the descriptors underneath. */
+public class SelectorKeys {
+
+    public static void main(String[] args) throws Exception {
+        String before = descriptors();
+        try (Selector selector = Selector.open();
+                ServerSocketChannel listener = ServerSocketChannel.open()
+                    .bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+                SocketChannel client = SocketChannel.open(listener.getLocalAddress());
+                SocketChannel server = listener.accept()) {
+            System.out.println("selector:  " + selector.getClass().getSimpleName()
+                    + " from " + selector.provider().getClass().getSimpleName());
+            System.out.println("lsof:      " + before + " before, "
+                    + descriptors() + " after");
+
+            server.configureBlocking(false);
+            SelectionKey key = server.register(selector, SelectionKey.OP_READ);
+            show("nothing sent", selector.selectNow(), selector, key);
+
+            client.write(ByteBuffer.wrap("abcdef".getBytes()));
+            Thread.sleep(50);
+            show("6 bytes sent", selector.select(), selector, key);
+            long start = System.nanoTime();
+            show("again, key not removed", selector.select(1_000), selector, key);
+            System.out.printf("%-24s that select(1000) took %d ms%n", "",
+                    (System.nanoTime() - start) / 1_000_000);
+            selector.selectedKeys().clear();
+            show("again, key removed", selector.select(), selector, key);
+            selector.selectedKeys().clear();
+
+            server.read(ByteBuffer.allocate(4));
+            show("4 of 6 bytes read", selector.select(), selector, key);
+            selector.selectedKeys().clear();
+            server.read(ByteBuffer.allocate(4));
+            show("all bytes read", selector.selectNow(), selector, key);
+
+            key.interestOps(SelectionKey.OP_READ | SelectionKey.OP_WRITE);
+            show("OP_WRITE added", selector.selectNow(), selector, key);
+            selector.selectedKeys().clear();
+            key.interestOpsAnd(~SelectionKey.OP_WRITE);
+
+            Thread.ofPlatform().start(() -> selector.wakeup());
+            show("wakeup from a thread", selector.select(), selector, key);
+            selector.wakeup();                   // nobody is waiting: remembered
+            show("wakeup before select", selector.select(), selector, key);
+
+            key.cancel();
+            System.out.printf("%-24s valid %b, keys %d%n", "cancelled",
+                    key.isValid(), selector.keys().size());
+            selector.selectNow();
+            System.out.printf("%-24s valid %b, keys %d%n", "after the next select",
+                    key.isValid(), selector.keys().size());
+        }
+    }
+
+    static void show(String what, int returned, Selector selector, SelectionKey key) {
+        System.out.printf("%-24s returned %d, selected keys %d, ready %s%n", what,
+                returned, selector.selectedKeys().size(), names(key.readyOps()));
+    }
+
+    static String names(int ops) {
+        StringBuilder sb = new StringBuilder();
+        if ((ops & SelectionKey.OP_READ) != 0) {
+            sb.append("R");
+        }
+        if ((ops & SelectionKey.OP_WRITE) != 0) {
+            sb.append("W");
+        }
+        return sb.isEmpty() ? "-" : sb.toString();
+    }
+
+    /** Counts this process's kqueue and pipe descriptors with lsof. */
+    static String descriptors() throws IOException {
+        Process p = new ProcessBuilder("lsof", "-a", "-p",
+                Long.toString(ProcessHandle.current().pid()), "-d", "0-999").start();
+        try (InputStream in = p.getInputStream()) {
+            String out = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            long queues = out.lines().filter(l -> l.contains("KQUEUE")).count();
+            long pipes = out.lines().filter(l -> l.contains("PIPE")).count();
+            return queues + " KQUEUE and " + pipes + " PIPE";
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of SelectorKeys (Java 25.0.5.1, macOS)}
+\label{lst:ch5-keys-output}
+\begin{minted}[linenos=false]{text}
+selector:  KQueueSelectorImpl from KQueueSelectorProvider
+lsof:      0 KQUEUE and 3 PIPE before, 1 KQUEUE and 5 PIPE after
+nothing sent             returned 0, selected keys 0, ready -
+6 bytes sent             returned 1, selected keys 1, ready R
+again, key not removed   returned 0, selected keys 1, ready R
+                         that select(1000) took 0 ms
+again, key removed       returned 1, selected keys 1, ready R
+4 of 6 bytes read        returned 1, selected keys 1, ready R
+all bytes read           returned 0, selected keys 0, ready R
+OP_WRITE added           returned 1, selected keys 1, ready W
+wakeup from a thread     returned 0, selected keys 0, ready W
+wakeup before select     returned 0, selected keys 0, ready W
+cancelled                valid false, keys 1
+after the next select    valid false, keys 0
+\end{minted}
+\end{listing}
+
+\subsection{Readiness Is a Level, Not an Event}
+
+The middle of Listing~\ref{lst:ch5-keys-output} shows the most important property of a selector. After 4 of the 6 bytes were read, the next \texttt{select} reported the channel again, although nothing new had arrived. A selector is \textbf{level-triggered}: it reports a \emph{condition} (there are bytes to read, there is room to write) for as long as it holds, not the \emph{event} of a new segment. The program may therefore read as much or as little as it likes; whatever it leaves is reported again. The other side is that a condition which the program does not end is reported for ever, and the loop spins.
+
+The line ``again, key not removed'' is the classic form of that bug. The key was still in the selected-key set, so the selection found nothing to update: \texttt{select(1000)} returned 0, and it did so at once, not after a second. A loop that skips its work when \texttt{select} returns 0, and forgets to remove its keys, uses a whole processor core and never serves the connection.
+
+Two smaller points: the ready set is only valid just after a selection reported the key. After ``all bytes read'', nothing is selected, and yet \texttt{readyOps} still says \texttt{R}, left from before. And adding \texttt{OP\_WRITE} reports the channel immediately, because a send buffer with room is the normal state of a connection; Section~\ref{sec:ch5-partial} shows what that costs.
+
+\subsection{Other Threads: wakeup and cancel}
+
+A selector belongs to one thread, the one that runs the loop. The class is safe to use from other threads, but the selected-key set is not, and the state in the attachments is only simple because a single thread touches it. The usual rule is that other threads do two things only: put a task in a thread-safe queue, and call \texttt{wakeup}. The loop then returns from \texttt{select} and takes the task.
+
+\texttt{wakeup} cannot be lost. If no thread is waiting, the next \texttt{select} returns at once, as the line ``wakeup before select'' shows. The order ``queue first, then \texttt{wakeup}'' is therefore always safe. A changed interest set is a different matter: the documentation says that a change made during a selection is seen only by the \emph{next} one, so a thread that changes it from outside must also call \texttt{wakeup}.
+
+A cancelled key stays in the key set until the next selection, as the last two lines show. The same holds after closing a channel. An action may therefore meet keys that are no longer valid, and operations on such a key throw \texttt{CancelledKeyException}: check \texttt{isValid} wherever a key was kept for later.
+
+\subsection{kqueue and epoll}
+
+The selector is a thin layer over a kernel object that has a file descriptor of its own (Table~\ref{tab:ch5-kernel}). \texttt{lsof} showed what opening one costs on macOS: a \texttt{KQUEUE} descriptor and two \texttt{PIPE} descriptors. The pipe exists for \texttt{wakeup}, which writes one byte to it; the reading end is registered in the queue like any connection. A selector must therefore be closed like a socket, or it leaks three descriptors.
+
+\begin{table}[H]
+\caption{The selector on macOS and Linux (JDK 25 source)}
+\label{tab:ch5-kernel}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{4.9cm}>{\raggedright\arraybackslash}p{4.9cm}}
+\hline
+ & \textbf{macOS} & \textbf{Linux} \\ \hline\hline
+Class & \texttt{KQueueSelectorImpl} & \texttt{EPollSelectorImpl} \\ \hline
+Registration & \texttt{EV\_ADD}, \texttt{EV\_DELETE} with \texttt{EVFILT\_READ}, \texttt{EVFILT\_WRITE} & \texttt{epoll\_ctl} with \texttt{ADD}, \texttt{MOD}, \texttt{DEL} \\ \hline
+Waiting & \texttt{kevent} & \texttt{epoll\_wait} \\ \hline
+Triggering & Level (no \texttt{EV\_CLEAR}) & Level (no \texttt{EPOLLET}) \\ \hline
+\texttt{wakeup} & A pipe & An \texttt{eventfd} \\ \hline
+Events per call & At most 256 & At most 1024 \\ \hline
+\end{tabular}
+\end{table}
+
+Both systems keep the list of watched descriptors in the kernel, and a wait returns only the ready ones. The older calls \texttt{select} and \texttt{poll} received the whole list with every call and searched it, so that ten thousand idle connections cost time on every round. With \texttt{kqueue} and \texttt{epoll}, an idle connection costs memory and a descriptor, but no processor time. This is the reason why one thread can watch so many.
+
+\section{An Echo Server on One Thread}
+\label{sec:ch5-echo}
+
+Listing~\ref{lst:ch5-echo} is a complete server in the shape that all others in this chapter share: a loop that selects, a method that accepts, and a method that moves one connection forward by as much as is possible now.
+
+The method \texttt{echo} contains no waiting and no special cases. It reads what has arrived into the free part of the buffer, writes what the kernel takes, and then \emph{computes} the interest set from the state: read if there is room and the client has not ended, write if something is left to send. If neither holds, the connection is finished.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{An echo server for any number of connections, on one thread}
+\label{lst:ch5-echo}
+\begin{minted}{java}
+package com.net.ch5;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.SocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.util.Arrays;
+import java.util.Random;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/** An echo server for any number of connections, on one thread. */
+public class NioEchoServer implements Runnable {
+
+    /** The state of one connection. The buffer stays in write mode. */
+    static final class Echo {
+        final ByteBuffer buf = ByteBuffer.allocate(8 * 1024);
+        boolean ended;
+    }
+
+    final Selector selector = Selector.open();
+    final ServerSocketChannel listener = ServerSocketChannel.open();
+    int open, peak;
+    long selects, events;
+
+    NioEchoServer() throws IOException {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        listener.bind(new InetSocketAddress(loopback, 0), 128);
+        listener.configureBlocking(false);
+        listener.register(selector, SelectionKey.OP_ACCEPT);
+    }
+
+    @Override
+    public void run() {
+        try {
+            while (selector.isOpen()) {
+                selector.select(this::handle);
+                selects++;
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("the selector failed", e);
+        }
+    }
+
+    void handle(SelectionKey key) {
+        events++;
+        try {
+            if (key.isAcceptable()) {
+                accept();
+            } else {
+                echo(key);
+            }
+        } catch (IOException e) {
+            if (key.channel() != listener) {     // never close the listener
+                close(key);                      // this connection only
+            }
+        }
+    }
+
+    void accept() throws IOException {
+        SocketChannel ch;
+        while ((ch = listener.accept()) != null) {
+            ch.configureBlocking(false);
+            ch.register(selector, SelectionKey.OP_READ, new Echo());
+            peak = Math.max(peak, ++open);
+        }
+    }
+
+    void echo(SelectionKey key) throws IOException {
+        SocketChannel ch = (SocketChannel) key.channel();
+        Echo e = (Echo) key.attachment();
+        if (key.isReadable()) {
+            e.ended = ch.read(e.buf) < 0;
+        }
+        e.buf.flip();
+        ch.write(e.buf);                         // as much as the kernel takes
+        e.buf.compact();                         // 0..position waits to be sent
+        int ops = (!e.ended && e.buf.hasRemaining() ? SelectionKey.OP_READ : 0)
+                | (e.buf.position() > 0 ? SelectionKey.OP_WRITE : 0);
+        if (ops == 0) {                          // ended, and everything is sent
+            close(key);
+        } else {
+            key.interestOps(ops);
+        }
+    }
+
+    void close(SelectionKey key) {
+        try {
+            key.channel().close();               // also cancels the key
+        } catch (IOException e) {
+            // nothing is left to do for this connection
+        }
+        open--;
+    }
+
+    public static void main(String[] args) throws Exception {
+        NioEchoServer server = new NioEchoServer();
+        SocketAddress address = server.listener.getLocalAddress();
+        Thread loop = Thread.ofPlatform().daemon().name("loop").start(server);
+        AtomicInteger correct = new AtomicInteger();
+        long start = System.nanoTime();
+        try (ExecutorService clients = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 1_000; i++) {
+                int seed = i;
+                clients.submit(() -> {
+                    if (client(address, seed)) {
+                        correct.incrementAndGet();
+                    }
+                    return null;
+                });
+            }
+        }
+        System.out.printf("%d of 1000 clients got 100,000 bytes back in %d ms%n",
+                correct.get(), (System.nanoTime() - start) / 1_000_000);
+        Thread.sleep(100);
+        System.out.printf("server: 1 thread (%s), peak %d connections, %d open now%n",
+                loop.getName(), server.peak, server.open);
+        System.out.printf("%,d selects returned %,d events%n",
+                server.selects, server.events);
+    }
+
+    /** Sends and receives at the same time, as a slow echo must be read. */
+    static boolean client(SocketAddress address, int seed) throws Exception {
+        byte[] data = new byte[100_000];
+        new Random(seed).nextBytes(data);
+        try (Socket s = new Socket()) {
+            s.connect(address);
+            Thread.ofVirtual().start(() -> {
+                try {
+                    s.getOutputStream().write(data);
+                    s.shutdownOutput();
+                } catch (IOException e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+            return Arrays.equals(data, s.getInputStream().readAllBytes());
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of NioEchoServer (Java 25.0.5.1, macOS)}
+\label{lst:ch5-echo-output}
+\begin{minted}[linenos=false]{text}
+1000 of 1000 clients got 100,000 bytes back in 490 ms
+server: 1 thread (loop), peak 916 connections, 0 open now
+90 selects returned 14,037 events
+\end{minted}
+\end{listing}
+
+A thousand clients sent 100\,000 bytes each and got them back, over up to 916 connections at a time, served by one thread (Listing~\ref{lst:ch5-echo-output}). Each selection returned about 150 ready keys on average: under load, the loop makes fewer system calls per event, not more. Some details matter in every server of this kind:
+\begin{itemize}
+    \item \textbf{Back-pressure comes for free.} When a client does not read, its buffer fills, the interest in reading disappears, and the client's own writes block in turn (Section~\ref{sec:ch4-backpressure}). The memory per connection stays at 8~KiB.
+    \item \textbf{A half-closed connection is served to its end.} A client that has sent its \texttt{FIN} may still be waiting for the rest of its echo. The loop must also stop asking for \texttt{OP\_READ} then: the end of the stream is a level like any other, and a channel at its end is readable for ever.
+    \item \textbf{An exception ends one connection, not the loop.} One client's reset must not stop the other 999. The \texttt{catch} block is inside \texttt{handle}, around a single key.
+    \item \textbf{The listener survives a failed \texttt{accept}.} When the process has no free descriptor, \texttt{accept} throws an \texttt{IOException}, and closing ``the channel of the key'' would close the server.
+    \item \textbf{\texttt{accept} runs in a loop} until it returns \texttt{null}, so that a burst of connections is taken in one round.
+\end{itemize}
+
+\section{Partial Writes and OP\_WRITE}
+\label{sec:ch5-partial}
+
+A blocking \texttt{write} returns when everything is in the send buffer. A non-blocking one returns when the send buffer is full, and the caller must send the rest later. Listing~\ref{lst:ch5-partial} sends 16~MiB to a slow reader in four ways: once, ignoring the result; in a loop until it is done; with a selector, asking for \texttt{OP\_WRITE} only while data is left; and with a selector that never stops asking. The two selector variants then keep the connection open for one more second.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{One response of 16 MiB on a non-blocking channel, written in four ways}
+\label{lst:ch5-partial}
+\begin{minted}{java}
+package com.net.ch5;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.util.concurrent.TimeUnit;
+
+/** One response of 16 MiB on a non-blocking channel, written in four ways. */
+public class PartialWrites {
+
+    static final int SIZE = 16 << 20;
+
+    interface Writer {
+        long[] write(SocketChannel ch, ByteBuffer data) throws IOException;
+    }
+
+    public static void main(String[] args) throws Exception {
+        run("write once", PartialWrites::once);
+        run("loop until done", PartialWrites::spin);
+        run("OP_WRITE while needed", (ch, data) -> withSelector(ch, data, false));
+        run("OP_WRITE for ever", (ch, data) -> withSelector(ch, data, true));
+    }
+
+    static long[] once(SocketChannel ch, ByteBuffer data) throws IOException {
+        ch.write(data);                          // the return value is ignored
+        return new long[] {1, 0};
+    }
+
+    static long[] spin(SocketChannel ch, ByteBuffer data) throws IOException {
+        long calls = 0, zeros = 0;
+        while (data.hasRemaining()) {
+            calls++;
+            if (ch.write(data) == 0) {
+                zeros++;                         // burns the processor
+            }
+        }
+        return new long[] {calls, zeros};
+    }
+
+    /** Waits for room, then stays idle on the connection for one more second. */
+    static long[] withSelector(SocketChannel ch, ByteBuffer data, boolean forever)
+            throws IOException {
+        long calls = 0, idle = 0;
+        try (Selector selector = Selector.open()) {
+            SelectionKey key = ch.register(selector, SelectionKey.OP_WRITE);
+            long end = 0;
+            while (true) {
+                long left = end == 0 ? 0 : end - System.nanoTime();
+                if (end != 0 && left <= 0) {
+                    return new long[] {calls, idle};
+                }
+                selector.select(TimeUnit.NANOSECONDS.toMillis(left) + 1);
+                selector.selectedKeys().clear();
+                if (data.hasRemaining()) {
+                    calls++;
+                    ch.write(data);
+                } else {
+                    idle++;                      // woken with nothing to do
+                }
+                if (!data.hasRemaining() && end == 0) {
+                    end = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+                    if (!forever) {
+                        key.interestOps(SelectionKey.OP_READ);
+                    }
+                }
+            }
+        }
+    }
+
+    static void run(String name, Writer writer) throws Exception {
+        try (ServerSocketChannel listener = ServerSocketChannel.open()
+                    .bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+                SocketChannel client = SocketChannel.open(listener.getLocalAddress());
+                SocketChannel server = listener.accept()) {
+            long[] received = new long[1];
+            Thread reader = Thread.ofPlatform().start(() ->
+                    received[0] = slowRead(client));
+            server.configureBlocking(false);
+            long[] r = writer.write(server, ByteBuffer.allocateDirect(SIZE));
+            server.shutdownOutput();
+            reader.join();
+            System.out.printf("%-21s %,10d bytes arrived; %,7d writes, "
+                    + "%,9d useless%n", name, received[0], r[0], r[1]);
+        }
+    }
+
+    /** Reads about 64 KiB every millisecond. */
+    static long slowRead(SocketChannel ch) {
+        ByteBuffer buf = ByteBuffer.allocateDirect(64 << 10);
+        long total = 0;
+        try {
+            int n;
+            while ((n = ch.read(buf.clear())) >= 0) {
+                total += n;
+                Thread.sleep(1);
+            }
+        } catch (IOException | InterruptedException e) {
+            throw new IllegalStateException(e);
+        }
+        return total;
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of PartialWrites (Java 25.0.5.1, macOS)}
+\label{lst:ch5-partial-output}
+\begin{minted}[linenos=false]{text}
+write once               327,212 bytes arrived;       1 writes,         0 useless
+loop until done       16,777,216 bytes arrived; 771,570 writes,   771,524 useless
+OP_WRITE while needed 16,777,216 bytes arrived;     276 writes,         1 useless
+OP_WRITE for ever     16,777,216 bytes arrived;     260 writes, 2,538,489 useless
+\end{minted}
+\end{listing}
+
+The four results in Listing~\ref{lst:ch5-partial-output} are the four versions found in real code:
+\begin{itemize}
+    \item \textbf{Write once} loses data without an exception. Only 327\,212 bytes arrived, and the client saw a normal end of the stream. The bug hides in tests, because a small response always fits in the send buffer.
+    \item \textbf{Loop until done} is correct but spins: over 99.9\% of its 771\,570 calls wrote nothing. In an event loop it is worse than slow, because all other connections wait for this one, and a client that never reads stops the whole server.
+    \item \textbf{\texttt{OP\_WRITE} while needed} is the right one: 276 writes, each with room to fill.
+    \item \textbf{\texttt{OP\_WRITE} for ever} transfers the data just as well, and then woke up two and a half million times in one second to do nothing.
+\end{itemize}
+
+The rule is: try to write at once, since there is usually room; if something is left, keep it and add \texttt{OP\_WRITE}; when it is all sent, remove \texttt{OP\_WRITE}. Interest in writing means ``I have data that did not fit'', not ``I may want to write''.
+
+\section{A Framed Server with State}
+\label{sec:ch5-frames}
+
+\subsection{The State of a Connection}
+
+An echo server has little to remember. A real protocol has to assemble requests from pieces, queue several answers, and notice clients that misbehave. Listing~\ref{lst:ch5-frames} puts all of it in one class, \texttt{Connection}, which is the attachment of the key. The protocol is small: the request is a length-prefixed frame that holds a number $n$, and the answer is a frame of $n$ bytes. A request of 8 bytes can thus ask for 64~KiB, which gives an attacker something to work with.
+
+The input side is the decoder of Section~\ref{sec:ch4-bytebuffer}. The output side is a queue of buffers with a count of the bytes in it, and two limits, the \textbf{high-water mark} and the \textbf{low-water mark} (Figure~\ref{fig:ch5-water}). When more than 256~KiB are queued, the server stops decoding and removes \texttt{OP\_READ}. The client's next requests then stay in the kernel's buffers, and at some point its own writes block. When the queue has drained below 64~KiB, reading starts again. Two marks instead of one keep the connection from switching on and off with every write.
+
+\begin{figure}[H]
+\caption{Back-pressure per connection: the interest set follows the size of the output queue}
+\label{fig:ch5-water}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[ddata,minimum width=3.3cm,minimum height=1.1cm] (r) at (0,0) {\textbf{reading}\\\texttt{OP\_READ}};
+  \node[dkey,minimum width=3.3cm,minimum height=1.1cm] (rw) at (5.6,0) {\textbf{reading and writing}\\\texttt{OP\_READ | OP\_WRITE}};
+  \node[dout,minimum width=3.3cm,minimum height=1.1cm] (p) at (11.2,0) {\textbf{paused}\\\texttt{OP\_WRITE}};
+  \draw[->,thick] ([yshift=5pt]r.east) -- node[above,align=center] {answer did\\not fit} ([yshift=5pt]rw.west);
+  \draw[->,thick] ([yshift=-5pt]rw.west) -- node[below,align=center] {queue\\empty} ([yshift=-5pt]r.east);
+  \draw[->,thick] ([yshift=5pt]rw.east) -- node[above,align=center] {queue above\\256 KiB} ([yshift=5pt]p.west);
+  \draw[->,thick] ([yshift=-5pt]p.west) -- node[below,align=center] {queue below\\64 KiB} ([yshift=-5pt]rw.east);
+  \node[dgray,minimum width=3.3cm] (c) at (5.6,-2.5) {closed};
+  \draw[->] (r.south) |- node[below,pos=0.75] {idle, or half a frame too old} (c.west);
+  \draw[->] (rw.south) -- (c.north);
+  \draw[->] (p.south) |- node[below,pos=0.75] {oldest answer too old} (c.east);
+\end{tikzpicture}
+\end{figure}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A framed server with limits on size, time and queued output for every connection}
+\label{lst:ch5-frames}
+\begin{minted}{java}
+package com.net.ch5;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ProtocolException;
+import java.net.StandardSocketOptions;
+import java.nio.ByteBuffer;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Request: a length-prefixed frame with a 4-byte number n. Response: a frame of n
+ * bytes. Every connection has limits on size, time and queued output.
+ */
+public class FrameServer implements Runnable {
+
+    static final int MAX_REQUEST = 1024;
+    static final int MAX_RESPONSE = 64 * 1024;
+    static final int MAX_CONNECTIONS = 1_000;
+    static final int HIGH_WATER = 256 * 1024;    // stop reading above this
+    static final int LOW_WATER = 64 * 1024;      // and start again below this
+    static final long FRAME_NANOS = TimeUnit.SECONDS.toNanos(1);
+    static final long WRITE_NANOS = TimeUnit.SECONDS.toNanos(2);
+    static final long IDLE_NANOS = TimeUnit.SECONDS.toNanos(3);
+
+    record Pending(ByteBuffer bytes, long since) { }
+
+    /** Everything the server knows about one connection; the key's attachment. */
+    final class Connection {
+        final SocketChannel channel;
+        final SelectionKey key;
+        final ByteBuffer in = ByteBuffer.allocate(4 + MAX_REQUEST);
+        final Deque<Pending> out = new ArrayDeque<>();
+        int queued, maxQueued;
+        boolean paused;
+        long frameSince;                         // 0 when no frame is half read
+        long lastRequest = System.nanoTime();
+
+        Connection(SocketChannel channel) throws IOException {
+            this.channel = channel;
+            channel.configureBlocking(false);
+            channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
+            key = channel.register(selector, SelectionKey.OP_READ);
+            key.attach(this);
+        }
+
+        void ready() throws IOException {
+            if (key.isReadable() && channel.read(in) < 0) {
+                close(this, in.position() == 0 ? "end of stream" : "truncated frame");
+                return;
+            }
+            do {
+                decode();
+                flush();
+            } while (!paused && completeFrame()); // a pause may have left frames
+            key.interestOps((paused ? 0 : SelectionKey.OP_READ)
+                    | (out.isEmpty() ? 0 : SelectionKey.OP_WRITE));
+        }
+
+        boolean completeFrame() {
+            return in.position() >= 4 && in.position() >= 4 + in.getInt(0);
+        }
+
+        void decode() throws IOException {
+            in.flip();
+            while (!paused && in.remaining() >= 4) {
+                int length = in.getInt(in.position());
+                if (length != 4) {               // the only valid request length
+                    throw new ProtocolException("request length " + length);
+                }
+                if (in.remaining() < 4 + length) {
+                    break;
+                }
+                in.getInt();
+                answer(in.getInt());
+            }
+            in.compact();
+            boolean half = in.position() > 0 && !completeFrame();
+            frameSince = !half ? 0 : frameSince != 0 ? frameSince : System.nanoTime();
+        }
+
+        void answer(int n) throws IOException {
+            if (n < 0 || n > MAX_RESPONSE) {
+                throw new ProtocolException("response length " + n);
+            }
+            ByteBuffer frame = ByteBuffer.allocate(4 + n).putInt(n).clear();
+            lastRequest = System.nanoTime();
+            out.add(new Pending(frame, lastRequest));
+            queued += frame.remaining();
+            maxQueued = Math.max(maxQueued, queued);
+            paused = queued > HIGH_WATER;
+            requests++;
+        }
+
+        void flush() throws IOException {
+            while (!out.isEmpty()) {
+                ByteBuffer head = out.peek().bytes();
+                queued -= channel.write(head);
+                if (head.hasRemaining()) {
+                    break;                       // the send buffer is full
+                }
+                out.remove();
+            }
+            paused = paused && queued > LOW_WATER;
+        }
+
+        /** Returns why this connection must end, or null. */
+        String expired(long now) {
+            if (frameSince != 0 && now - frameSince > FRAME_NANOS) {
+                return "frame deadline, " + in.position() + " bytes of a frame";
+            }
+            if (!out.isEmpty() && now - out.peek().since() > WRITE_NANOS) {
+                return "write deadline, " + queued / 1024 + " KiB still queued";
+            }
+            return out.isEmpty() && now - lastRequest > IDLE_NANOS ? "idle" : null;
+        }
+    }
+
+    final Selector selector = Selector.open();
+    final ServerSocketChannel listener = ServerSocketChannel.open();
+    final long started = System.nanoTime();
+    int connections, refused;
+    long requests;
+
+    FrameServer() throws IOException {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        listener.bind(new InetSocketAddress(loopback, 0), 128);
+        listener.configureBlocking(false);
+        listener.register(selector, SelectionKey.OP_ACCEPT);
+    }
+
+    @Override
+    public void run() {
+        long nextSweep = System.nanoTime();
+        try {
+            while (selector.isOpen()) {
+                selector.select(this::handle, 100);
+                long now = System.nanoTime();
+                if (now - nextSweep >= 0) {      // at most ten sweeps a second
+                    sweep(now);
+                    nextSweep = now + TimeUnit.MILLISECONDS.toNanos(100);
+                }
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("the selector failed", e);
+        }
+    }
+
+    void handle(SelectionKey key) {
+        Connection c = (Connection) key.attachment();
+        try {
+            if (c == null) {
+                accept();
+            } else {
+                c.ready();
+            }
+        } catch (IOException | RuntimeException e) {
+            if (c != null) {
+                close(c, e.getMessage());
+            }
+        }
+    }
+
+    void accept() throws IOException {
+        SocketChannel ch;
+        while ((ch = listener.accept()) != null) {
+            if (connections >= MAX_CONNECTIONS) {
+                refused++;
+                ch.close();
+            } else {
+                connections++;
+                new Connection(ch);
+            }
+        }
+    }
+
+    void sweep(long now) {
+        for (SelectionKey key : selector.keys()) {
+            if (key.isValid() && key.attachment() instanceof Connection c) {
+                String why = c.expired(now);
+                if (why != null) {
+                    close(c, why);
+                }
+            }
+        }
+    }
+
+    void close(Connection c, String why) {
+        connections--;
+        try {
+            c.channel.close();
+        } catch (IOException e) {
+            // the connection is gone either way
+        }
+        if (!why.equals("end of stream")) {
+            System.out.printf("%.1f s: closed, %s (most queued: %d KiB)%n",
+                    (System.nanoTime() - started) / 1e9, why, c.maxQueued / 1024);
+        }
+    }
+}
+\end{minted}
+
+One line is easy to miss. After a pause, complete requests may already be waiting in the program's own buffer, where the selector cannot see them. If the server only turned \texttt{OP\_READ} on again, it would wait for new bytes that the client, itself waiting for answers, never sends. The loop in \texttt{ready} therefore decodes again whenever a flush has ended the pause. The general rule: a selector knows about the kernel's buffers, never about yours.
+
+\subsection{Deadlines without Threads}
+
+Section~\ref{sec:ch4-backpressure} needed a watchdog to stop a blocked \texttt{write}. Here no thread is blocked, so a deadline is only a comparison: \texttt{select} returns at least every 100~ms, and a sweep over the connections closes those that are late. There are three, one for each way to waste a server's time:
+\begin{itemize}
+    \item a \textbf{frame deadline} from the first byte of an incomplete request, against clients that send one byte at a time (\emph{slowloris});
+    \item a \textbf{write deadline} for the oldest queued answer, against clients that read slowly or not at all;
+    \item an \textbf{idle limit} since the last request, against connections that are opened and forgotten. The keep-alive of Section~\ref{sec:ch3-keepalive} does not catch these, because the peer's kernel answers it.
+\end{itemize}
+
+The first two measure from the \emph{start} of a message and not from the last byte, so slow progress does not extend them. The sweep visits every connection ten times a second, which is fine for a thousand; for many more, servers keep the deadlines in a priority queue or a timer wheel.
+
+Listing~\ref{lst:ch5-clients} attacks the server while it works. It starts 200 honest clients that check every answer, together with five others: one announces a frame of 2~GiB, one sends a byte every half second, one sends requests and never reads, one reads a byte every 10~ms, and one stays silent.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{200 honest clients and five hostile ones against one server}
+\label{lst:ch5-clients}
+\begin{minted}{java}
+package com.net.ch5;
+
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Random;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+
+/** 200 honest clients and five hostile ones against one server. */
+public class FrameClients {
+
+    interface Client {
+        void run(Socket s) throws Exception;
+    }
+
+    public static void main(String[] args) throws Exception {
+        FrameServer server = new FrameServer();
+        Thread.ofPlatform().daemon().start(server);
+        attack((InetSocketAddress) server.listener.getLocalAddress());
+        System.out.println("connections left: " + server.connections);
+    }
+
+    static void attack(InetSocketAddress server) throws Exception {
+        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            pool.submit(() -> connect(server, FrameClients::hugeLength));
+            pool.submit(() -> connect(server, FrameClients::byteByByte));
+            pool.submit(() -> connect(server, FrameClients::neverReads));
+            pool.submit(() -> connect(server, FrameClients::readsSlowly));
+            pool.submit(() -> connect(server, s -> s.getInputStream().read()));
+
+            List<Future<Long>> honest = new ArrayList<>();
+            for (int i = 0; i < 200; i++) {
+                int seed = i;
+                honest.add(pool.submit(() -> honest(server, seed)));
+            }
+            long worst = 0;
+            for (Future<Long> f : honest) {
+                worst = Math.max(worst, f.get());
+            }
+            System.out.printf("honest: 200 clients, 100 answers each, all correct; "
+                    + "slowest answer %d ms%n", worst / 1_000_000);
+        }
+        Thread.sleep(200);                       // let the server close the last
+    }
+
+    static Void connect(InetSocketAddress server, Client client) throws Exception {
+        try (Socket s = open(server)) {
+            client.run(s);
+        } catch (IOException e) {
+            // the server closed the connection, as it should
+        }
+        return null;
+    }
+
+    static Socket open(InetSocketAddress server) throws IOException {
+        return new Socket(server.getAddress(), server.getPort());
+    }
+
+    static byte[] request(int n) {
+        return ByteBuffer.allocate(8).putInt(4).putInt(n).array();
+    }
+
+    static long honest(InetSocketAddress server, int seed) throws Exception {
+        Random random = new Random(seed);
+        long worst = 0;
+        try (Socket s = open(server)) {
+            DataInputStream in = new DataInputStream(s.getInputStream());
+            for (int i = 0; i < 100; i++) {
+                int n = random.nextInt(FrameServer.MAX_RESPONSE + 1);
+                long start = System.nanoTime();
+                s.getOutputStream().write(request(n));
+                byte[] answer = new byte[in.readInt()];
+                in.readFully(answer);
+                worst = Math.max(worst, System.nanoTime() - start);
+                if (!Arrays.equals(answer, new byte[n])) {
+                    throw new IllegalStateException("wrong answer");
+                }
+            }
+        }
+        return worst;
+    }
+
+    static void hugeLength(Socket s) throws IOException {
+        s.getOutputStream().write(new byte[] {0x7f, -1, -1, -1});
+        s.getInputStream().read();
+    }
+
+    static void byteByByte(Socket s) throws Exception {
+        for (byte b : request(10)) {             // slowloris: 8 bytes in 4 seconds
+            s.getOutputStream().write(b);
+            Thread.sleep(500);
+        }
+    }
+
+    static void neverReads(Socket s) throws IOException {
+        while (true) {
+            s.getOutputStream().write(request(FrameServer.MAX_RESPONSE));
+        }
+    }
+
+    static void readsSlowly(Socket s) throws Exception {
+        for (int i = 0; i < 100; i++) {
+            s.getOutputStream().write(request(FrameServer.MAX_RESPONSE));
+        }
+        for (int i = 0; i < 300; i++) {          // one byte every 10 ms
+            s.getInputStream().read();
+            Thread.sleep(10);
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of FrameClients (Java 25.0.5.1, macOS)}
+\label{lst:ch5-clients-output}
+\begin{minted}[linenos=false]{text}
+0.0 s: closed, request length 2147483647 (most queued: 0 KiB)
+honest: 200 clients, 100 answers each, all correct; slowest answer 28 ms
+1.1 s: closed, frame deadline, 3 bytes of a frame (most queued: 0 KiB)
+2.1 s: closed, write deadline, 128 KiB still queued (most queued: 265 KiB)
+2.2 s: closed, write deadline, 280 KiB still queued (most queued: 280 KiB)
+3.1 s: closed, idle (most queued: 0 KiB)
+connections left: 0
+\end{minted}
+\end{listing}
+
+All 20\,000 honest answers were correct, and the slowest took 28~ms, while the hostile clients were removed one by one (Listing~\ref{lst:ch5-clients-output}). The false length was refused at once, before any memory was allocated for it. The byte-by-byte client had sent three bytes when its second was over. The two bad readers held at most 280~KiB. The limit is 320~KiB, the high-water mark plus one answer, because the check comes after an answer is queued. The most that all clients together can make this server queue is therefore known in advance: 320~KiB times \texttt{MAX\_CONNECTIONS}, or 320~MB. If that is too much, one of the three numbers must go down.
+
+\section{Keeping Work off the Loop}
+\label{sec:ch5-offload}
+
+The loop serves everybody, so whatever it waits for, everybody waits for. This is the main weakness of the design: with a thread per connection, a slow request delays one client; in an event loop it delays all of them. A handler must therefore never call anything that blocks, such as a database query, a file read, a host name lookup (Chapter~\ref{sec:ch2-addr}) or a contended lock, and must not compute for long.
+
+Checking a password is a good example, because it is slow on purpose. Argon2id (\gls{rfc}~9106, explained in Volume~1) uses much time and memory to make guessing expensive. The \gls{jdk} has no Argon2; \gls{bc} has it in \texttt{Argon2BytesGenerator}. With the parameters that the OWASP Password Storage Cheat Sheet gives as a minimum, 19~MiB of memory, two passes and one lane, one check takes about 20~ms on this Mac. An attacker needs no valid password to cause that work.
+
+Listing~\ref{lst:ch5-login} measures it. Its server answers two requests: a ping, which costs nothing, and a login, which costs one Argon2id. In one configuration the loop checks the password itself. In the other it hands the check to a pool of two threads, and the result comes back as Figure~\ref{fig:ch5-offload} shows. Four clients log in without pause, and a fifth measures how long a ping takes.
+
+\begin{figure}[H]
+\caption{A slow check outside the loop: the worker never touches the connection}
+\label{fig:ch5-offload}
+\centering
+\begin{tikzpicture}[font=\scriptsize,x=1cm,y=0.72cm]
+  \node[ddata] (a) at (0,0) {client};
+  \node[dfn] (b) at (4.3,0) {event loop};
+  \node[dkey] (q) at (8.6,0) {answer queue};
+  \node[dout] (w) at (12.6,0) {worker};
+  \foreach \n in {a,b,q,w} \draw[gray,dashed] (\n.south) -- ++(0,-6.0);
+  \draw[->,thick] (0,-1.3) -- node[above] {password} (4.3,-1.3);
+  \node[fill=white,draw=gray,inner sep=2pt] at (4.3,-2.0) {interest = 0};
+  \draw[->,thick] (4.3,-2.7) -- node[above,pos=0.3] {\texttt{execute}} (12.6,-2.7);
+  \node[fill=blue!10,draw,align=center,inner sep=3pt] at (4.3,-3.9) {serves the\\other clients};
+  \node[fill=orange!15,draw,inner sep=3pt] at (12.6,-3.6) {Argon2id};
+  \draw[->,thick] (12.6,-4.5) -- node[above] {\texttt{add}} (8.6,-4.5);
+  \draw[->,thick,blue!70!black] (12.6,-5.3) -- node[above,pos=0.25] {\texttt{wakeup}} (4.3,-5.3);
+  \draw[->,thick] (8.6,-6.0) -- node[above] {\texttt{poll}} (4.3,-6.0);
+  \draw[->,thick] (4.3,-6.5) -- node[above] {answer} (0,-6.5);
+\end{tikzpicture}
+\end{figure}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Argon2id on the event loop, and handed to a pool of workers}
+\label{lst:ch5-login}
+\begin{minted}{java}
+package com.net.ch5;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.security.SecureRandom;
+import java.util.Arrays;
+import java.util.Queue;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.bouncycastle.crypto.generators.Argon2BytesGenerator;
+import org.bouncycastle.crypto.params.Argon2Parameters;
+
+/**
+ * Requests are one length byte and that many bytes: none is a ping, anything else a
+ * password. The answer is one byte. Passwords are checked with Argon2id.
+ */
+public class LoginServer implements Runnable {
+
+    static final byte[] SALT = new SecureRandom().generateSeed(16);
+    static final byte[] STORED = argon2("correct horse".getBytes());
+
+    record Answer(SelectionKey key, char value) { }
+
+    final Selector selector = Selector.open();
+    final ServerSocketChannel listener = ServerSocketChannel.open();
+    final Queue<Answer> answers = new ConcurrentLinkedQueue<>();
+    final ExecutorService workers;               // null: check on the loop
+
+    LoginServer(ExecutorService workers) throws IOException {
+        this.workers = workers;
+        listener.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+        listener.configureBlocking(false);
+        listener.register(selector, SelectionKey.OP_ACCEPT);
+    }
+
+    static byte[] argon2(byte[] password) {
+        Argon2BytesGenerator generator = new Argon2BytesGenerator();
+        generator.init(new Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
+                .withMemoryAsKB(19 * 1024).withIterations(2).withParallelism(1)
+                .withSalt(SALT).build());
+        byte[] hash = new byte[32];
+        generator.generateBytes(password, hash);
+        return hash;
+    }
+
+    static char check(byte[] password) {
+        return org.bouncycastle.util.Arrays.constantTimeAreEqual(
+                STORED, argon2(password)) ? 'y' : 'n';
+    }
+
+    @Override
+    public void run() {
+        try {
+            while (true) {
+                selector.select(this::handle);
+                Answer a;
+                while ((a = answers.poll()) != null) {
+                    answer(a.key(), a.value());  // on the loop's thread
+                }
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("the selector failed", e);
+        }
+    }
+
+    void handle(SelectionKey key) {
+        try {
+            if (key.isAcceptable()) {
+                SocketChannel ch = listener.accept();
+                ch.configureBlocking(false);
+                ch.register(selector, SelectionKey.OP_READ, ByteBuffer.allocate(256));
+                return;
+            }
+            ByteBuffer in = (ByteBuffer) key.attachment();
+            int n = ((SocketChannel) key.channel()).read(in);
+            int whole = 1 + (in.get(0) & 0xff);
+            if (n < 0 || in.position() > whole) { // ended, or did not wait
+                close(key);
+            } else if (in.position() == whole) {
+                byte[] password = Arrays.copyOfRange(in.array(), 1, whole);
+                in.clear();
+                request(key, password);
+            }
+        } catch (IOException e) {
+            close(key);
+        }
+    }
+
+    void request(SelectionKey key, byte[] password) {
+        if (password.length == 0) {
+            answer(key, 'p');
+        } else if (workers == null) {
+            answer(key, check(password));        // every other client waits
+        } else {
+            key.interestOps(0);                  // no new request until answered
+            try {
+                workers.execute(() -> {
+                    answers.add(new Answer(key, check(password)));
+                    selector.wakeup();           // or the answer waits in select
+                });
+            } catch (RejectedExecutionException e) {
+                answer(key, 'b');                // the queue is full: busy
+            }
+        }
+    }
+
+    void answer(SelectionKey key, char value) {
+        try {
+            // One byte to a client that waits for it: the send buffer has room.
+            ((SocketChannel) key.channel()).write(
+                    ByteBuffer.wrap(new byte[] {(byte) value}));
+            key.interestOps(SelectionKey.OP_READ);
+        } catch (IOException e) {
+            close(key);
+        }
+    }
+
+    static void close(SelectionKey key) {
+        try {
+            key.channel().close();
+        } catch (IOException e) {
+            // nothing is left to do for this connection
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        for (int i = 0; i < 20; i++) {
+            check("warm up".getBytes());
+        }
+        measure("warm-up", null, 1);
+        measure("no logins", null, 0);
+        measure("checked on the loop", null, 4);
+        try (ThreadPoolExecutor pool = new ThreadPoolExecutor(2, 2, 0,
+                TimeUnit.SECONDS, new ArrayBlockingQueue<>(100))) {
+            measure("checked by 2 workers", pool, 4);
+        }
+    }
+
+    static void measure(String name, ExecutorService workers, int logins)
+            throws Exception {
+        LoginServer server = new LoginServer(workers);
+        Thread.ofPlatform().daemon().start(server);
+        int port = ((InetSocketAddress) server.listener.getLocalAddress()).getPort();
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        AtomicInteger done = new AtomicInteger();
+        Thread[] clients = new Thread[logins];
+        for (int i = 0; i < logins; i++) {
+            byte[] request = "?correct horse".getBytes();
+            request[0] = (byte) (request.length - 1);
+            clients[i] = Thread.ofVirtual().start(() ->
+                    calls(port, request, 'y', end, done));
+        }
+        long[] pings = calls(port, new byte[] {0}, 'p', end, new AtomicInteger());
+        for (Thread t : clients) {
+            t.join();
+        }
+        if (name.equals("warm-up")) {
+            return;
+        }
+        Arrays.sort(pings);
+        System.out.printf("%-21s ping median %6.2f ms, p99 %6.2f ms, max %6.2f ms;"
+                + " %3d logins%n", name, pings[pings.length / 2] / 1e6,
+                pings[pings.length * 99 / 100] / 1e6,
+                pings[pings.length - 1] / 1e6, done.get());
+    }
+
+    /** Sends the request again and again until the end; returns the latencies. */
+    static long[] calls(int port, byte[] request, char expected, long end,
+            AtomicInteger done) {
+        long[] times = new long[10_000];
+        int n = 0;
+        try (Socket s = new Socket(InetAddress.getLoopbackAddress(), port)) {
+            while (System.nanoTime() < end && n < times.length) {
+                long start = System.nanoTime();
+                s.getOutputStream().write(request);
+                if (s.getInputStream().read() != expected) {
+                    throw new IllegalStateException("unexpected answer");
+                }
+                times[n++] = System.nanoTime() - start;
+                done.incrementAndGet();
+                Thread.sleep(expected == 'p' ? 2 : 0);
+            }
+        } catch (IOException | InterruptedException e) {
+            throw new IllegalStateException(e);
+        }
+        return Arrays.copyOf(times, n);
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of LoginServer (Java 25.0.5.1, macOS, bcprov-jdk18on 1.87)}
+\label{lst:ch5-login-output}
+\begin{minted}[linenos=false]{text}
+no logins             ping median   0.20 ms, p99   3.34 ms, max   5.30 ms;   0 logins
+checked on the loop   ping median  56.46 ms, p99  62.26 ms, max  62.26 ms; 104 logins
+checked by 2 workers  ping median   0.17 ms, p99   0.38 ms, max   4.69 ms; 190 logins
+\end{minted}
+\end{listing}
+
+With four clients logging in, the median ping rose from 0.20~ms to 56~ms when the loop did the checking, and stayed at 0.17~ms when the workers did (Listing~\ref{lst:ch5-login-output}). Each ping had to wait for the logins that were ready before it; in other runs of the same program the median was as high as 118~ms. The number of logins almost doubled too, from 104 to 190, because two threads worked on them. The largest values vary from run to run, even without logins.
+
+The hand-over has four rules, all visible in the code:
+\begin{itemize}
+    \item \textbf{Only the loop touches the connection.} The worker computes, adds the answer to a thread-safe queue and calls \texttt{wakeup}. Without the \texttt{wakeup}, the answer would wait until some other client sends something.
+    \item \textbf{The connection pauses while its request is out.} The interest set is 0, so a second request cannot overtake the first, and one client cannot fill the workers' queue.
+    \item \textbf{The queue to the workers is bounded.} When it is full, the client is told that the server is busy. An unbounded queue would only move the overload into memory (Section~\ref{sec:ch4-backpressure}); Chapter~\ref{sec:ch6-cs} treats pools and their sizes.
+    \item \textbf{The comparison takes constant time}, with \gls{bc}'s \texttt{constantTimeAreEqual} (\texttt{MessageDigest.isEqual} in the \gls{jdk}).
+\end{itemize}
+
+The pool also limits the memory: two workers use at most two times 19~MiB for Argon2, however many clients log in. It does not solve the attack entirely. An attacker who sends logins without end still takes the workers' time away from honest users; that needs a limit on attempts per account and per address.
+
+\section{Gathering and Scattering}
+\label{sec:ch5-gather}
+
+A frame often has its parts in separate buffers: a header that was just built and a body that already exists. Two writes cost two system calls and, with \texttt{TCP\_NODELAY}, may send two segments. A \textbf{gathering write} passes an array of buffers to one call (\texttt{writev}), and a \textbf{scattering read} fills an array of buffers in order (\texttt{readv}). Figure~\ref{fig:ch5-gather} shows both directions. The boundary between the two buffers exists only in the programs: on the wire there is one stream, and the receiver may divide it differently.
+
+\begin{figure}[H]
+\caption{Gathering and scattering: several buffers, one system call, one stream of bytes}
+\label{fig:ch5-gather}
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+    gcell/.style={draw,minimum width=0.42cm,minimum height=0.55cm,inner sep=0pt,font=\ttfamily\scriptsize},
+    ghead/.style={gcell,fill=yellow!35},
+    gbody/.style={gcell,fill=green!18},
+    gfree/.style={gcell,fill=white},
+    gsent/.style={gcell,fill=gray!30,text=gray!80!black}]
+  % sender
+  \node[font=\small\bfseries] at (0.85,2.0) {gathering write};
+  \foreach \v [count=\i from 0] in {00,00,00,05} \node[ghead] (sh\i) at (0.42*\i,1.0) {\v};
+  \foreach \v [count=\i from 0] in {h,e,l,l,o} \node[gbody] (sb\i) at (0.42*\i,-1.0) {\v};
+  \node[above=1pt of sh0.north west,anchor=south west] {\texttt{parts[0]}: header};
+  \node[below=1pt of sb0.south west,anchor=north west] {\texttt{parts[1]}: body};
+  % the stream
+  \node[font=\small\bfseries] at (6.0,2.0) {TCP byte stream};
+  \foreach \v [count=\i from 0] in {00,00,00,05} \node[ghead] (w\i) at (4.32+0.42*\i,0) {\v};
+  \foreach \v [count=\i from 4] in {h,e,l,l,o} \node[gbody] (w\i) at (4.32+0.42*\i,0) {\v};
+  \node[below=3pt of w4] {9 bytes, no boundary inside};
+  % receiver
+  \node[font=\small\bfseries] at (11.35,2.0) {scattering read};
+  \foreach \v [count=\i from 0] in {00,00,00,05} \node[ghead] (rh\i) at (9.95+0.42*\i,1.0) {\v};
+  \foreach \v [count=\i from 0] in {h,e,l,l,o} \node[gbody] (rb\i) at (9.95+0.42*\i,-1.0) {\v};
+  \foreach \i in {5,6,7} \node[gfree] (rb\i) at (9.95+0.42*\i,-1.0) {};
+  \node[above=1pt of rh0.north west,anchor=south west] {header, 4 bytes: filled first};
+  \node[below=1pt of rb0.south west,anchor=north west] {body, 8 bytes: 3 still free};
+  % arrows
+  \draw[->,thick] (sh3.east) -- (w0.north west);
+  \draw[->,thick] (sb4.east) -- (w0.south west);
+  \node at (2.95,0) {\texttt{writev}};
+  \draw[->,thick] (w8.north east) -- (rh0.west);
+  \draw[->,thick] (w8.south east) -- (rb0.west);
+  \node at (9.0,0) {\texttt{readv}};
+  % partial write
+  \draw[gray,dashed] (-0.3,-2.05) -- (13.2,-2.05);
+  \node[anchor=west,align=left] at (-0.3,-3.0) {\textbf{A partial write}\\the call returned 6};
+  \foreach \v [count=\i from 0] in {00,00,00,05} \node[gsent] (ph\i) at (4.32+0.42*\i,-3.0) {\v};
+  \foreach \v [count=\i from 0] in {h,e} \node[gsent] (pb\i) at (6.9+0.42*\i,-3.0) {\v};
+  \foreach \v [count=\i from 2] in {l,l,o} \node[gbody] (pb\i) at (6.9+0.42*\i,-3.0) {\v};
+  \draw[<-] (ph3.south east) -- ++(0,-0.4) node[below,align=center] {position 4 = limit\\skipped next};
+  \draw[<-] (pb1.south east) -- ++(0,-0.4) node[below,align=center,xshift=5mm] {position 2\\next call starts here};
+  \node[anchor=west,align=left] at (9.95,-3.0) {gray: accepted by the kernel\\green: still to be written};
+\end{tikzpicture}
+\end{figure}
+
+Listing~\ref{lst:ch5-gather} runs the example of the figure, and times three ways to send 200\,000 frames.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Header and body in separate buffers, written and read with one call}
+\label{lst:ch5-gather}
+\begin{minted}{java}
+package com.net.ch5;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.StandardSocketOptions;
+import java.nio.ByteBuffer;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.util.Arrays;
+
+/** Header and body in separate buffers, written and read with one call. */
+public class ScatterGather {
+
+    static final int FRAMES = 200_000;
+
+    interface Sender {
+        void send(SocketChannel ch, ByteBuffer header, ByteBuffer body)
+                throws IOException;
+    }
+
+    public static void main(String[] args) throws Exception {
+        try (ServerSocketChannel listener = ServerSocketChannel.open()
+                    .bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+                SocketChannel out = SocketChannel.open(listener.getLocalAddress());
+                SocketChannel in = listener.accept()) {
+            ByteBuffer[] parts = {ByteBuffer.allocateDirect(4).putInt(5).flip(),
+                    ByteBuffer.allocateDirect(5).put("hello".getBytes()).flip()};
+            System.out.println("gathering write: " + out.write(parts) + " bytes");
+
+            ByteBuffer header = ByteBuffer.allocate(4), body = ByteBuffer.allocate(8);
+            System.out.println("scattering read: " + in.read(
+                    new ByteBuffer[] {header, body}) + " bytes, header "
+                    + header.flip().getInt() + ", body "
+                    + new String(body.array(), 0, body.position()));
+
+            ByteBuffer[] many = new ByteBuffer[3_000];
+            Arrays.setAll(many, i -> ByteBuffer.allocateDirect(1));
+            System.out.println("3000 one-byte buffers: one call wrote "
+                    + out.write(many));
+        }
+        ByteBuffer joined = ByteBuffer.allocateDirect(4 + 1024);
+        for (int round = 0; round < 2; round++) {            // the first warms up
+            time("two writes", round, (ch, header, body) -> {
+                writeFully(ch, header);
+                writeFully(ch, body);
+            });
+            time("copy, one write", round, (ch, header, body) -> writeFully(ch,
+                    joined.clear().put(header).put(body).flip()));
+            time("gathering write", round, (ch, header, body) -> {
+                ByteBuffer[] both = {header, body};
+                while (body.hasRemaining()) {                // the last buffer
+                    ch.write(both);
+                }
+            });
+        }
+    }
+
+    static void writeFully(SocketChannel ch, ByteBuffer b) throws IOException {
+        while (b.hasRemaining()) {
+            ch.write(b);
+        }
+    }
+
+    static void time(String name, int round, Sender sender) throws Exception {
+        try (ServerSocketChannel listener = ServerSocketChannel.open()
+                    .bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+                SocketChannel out = SocketChannel.open(listener.getLocalAddress());
+                SocketChannel in = listener.accept()) {
+            out.setOption(StandardSocketOptions.TCP_NODELAY, true);
+            Thread reader = Thread.ofPlatform().start(() -> discard(in));
+            ByteBuffer header = ByteBuffer.allocateDirect(4).putInt(1024).flip();
+            ByteBuffer body = ByteBuffer.allocateDirect(1024);
+            long start = System.nanoTime();
+            for (int i = 0; i < FRAMES; i++) {
+                sender.send(out, header.rewind(), body.rewind());
+            }
+            out.shutdownOutput();
+            reader.join();
+            if (round > 0) {
+                System.out.printf("%-16s %,d frames of 4 + 1024 bytes: %4d ms%n",
+                        name, FRAMES, (System.nanoTime() - start) / 1_000_000);
+            }
+        }
+    }
+
+    static void discard(SocketChannel in) {
+        ByteBuffer buf = ByteBuffer.allocateDirect(64 * 1024);
+        try {
+            while (in.read(buf.clear()) >= 0) { }
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of ScatterGather (Java 25.0.5.1, macOS)}
+\label{lst:ch5-gather-output}
+\begin{minted}[linenos=false]{text}
+gathering write: 9 bytes
+scattering read: 9 bytes, header 5, body hello
+3000 one-byte buffers: one call wrote 1024
+two writes       200,000 frames of 4 + 1024 bytes: 1529 ms
+copy, one write  200,000 frames of 4 + 1024 bytes:  788 ms
+gathering write  200,000 frames of 4 + 1024 bytes:  855 ms
+\end{minted}
+\end{listing}
+
+Two writes took almost twice as long as one (Listing~\ref{lst:ch5-gather-output}). Copying both parts into one buffer was as fast as the gathering write, at this size: copying one kibibyte costs far less than a system call. The advantage of gathering is that no copy and no extra buffer are needed, which counts when the body is large or is shared, for example one message sent to a thousand clients, each through its own \texttt{duplicate()}.
+
+A gathering write can also be partial. The loop in the listing handles that: each call goes on from the positions of the buffers, wherever the last one stopped (Figure~\ref{fig:ch5-gather}, bottom). One call also takes only a limited number of buffers. Of 3000 buffers it wrote 1024, the system's \texttt{IOV\_MAX}. Scattering reads are used less. They fit messages with a header of fixed size, but like any read they may stop in the middle of the header, so they do not replace a decoder.
+
+\section{Asynchronous Channels}
+\label{sec:ch5-async}
+
+Java~7 added a second model. A selector reports that an operation \emph{can} be done, and the program then does it: this is \textbf{readiness}, also called the reactor pattern. With an \texttt{AsynchronousSocketChannel}, the program starts the operation, and is told when it \emph{has been} done: this is \textbf{completion}, the proactor pattern (Table~\ref{tab:ch5-models}). The result arrives in a \texttt{CompletionHandler} or in a \texttt{Future}.
+
+\begin{table}[H]
+\caption{Readiness and completion}
+\label{tab:ch5-models}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{5.2cm}>{\raggedright\arraybackslash}p{5.2cm}}
+\hline
+ & \textbf{Selector (readiness)} & \textbf{Asynchronous channel (completion)} \\ \hline\hline
+The program learns & ``You can read now'' & ``These bytes were read'' \\ \hline
+Buffer & Needed only during the read & Given away until the operation completes \\ \hline
+Threads & The program's own loop & A group's pool, which calls the handlers \\ \hline
+Timeouts & The program's own & A parameter of \texttt{read} and \texttt{write} \\ \hline
+Pending operations & Not applicable & One read and one write per channel \\ \hline
+On macOS and Linux & \texttt{kqueue}, \texttt{epoll} & The same, with the read done by the \gls{jdk} \\ \hline
+\end{tabular}
+\end{table}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{An echo server with completion handlers and a timeout on every operation}
+\label{lst:ch5-async}
+\begin{minted}{java}
+package com.net.ch5;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.channels.AsynchronousChannelGroup;
+import java.nio.channels.AsynchronousServerSocketChannel;
+import java.nio.channels.AsynchronousSocketChannel;
+import java.nio.channels.CompletionHandler;
+import java.nio.channels.ReadPendingException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+/** An echo server with completion handlers and a timeout on every operation. */
+public class AsyncEcho {
+
+    /** Accepts one connection, and asks for the next one first. */
+    static final class Acceptor
+            implements CompletionHandler<AsynchronousSocketChannel, Void> {
+        final AsynchronousServerSocketChannel listener;
+
+        Acceptor(AsynchronousServerSocketChannel listener) {
+            this.listener = listener;
+        }
+
+        @Override
+        public void completed(AsynchronousSocketChannel ch, Void none) {
+            listener.accept(null, this);
+            new Echo(ch).read();
+        }
+
+        @Override
+        public void failed(Throwable e, Void none) {
+            System.out.println("accept: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /** One connection: read, write until the buffer is empty, read again. */
+    static final class Echo implements CompletionHandler<Integer, Boolean> {
+        final AsynchronousSocketChannel ch;
+        final ByteBuffer buf = ByteBuffer.allocateDirect(8 * 1024);
+
+        Echo(AsynchronousSocketChannel ch) {
+            this.ch = ch;
+        }
+
+        void read() {
+            ch.read(buf.clear(), 500, TimeUnit.MILLISECONDS, true, this);
+        }
+
+        @Override
+        public void completed(Integer n, Boolean reading) {
+            if (reading) {
+                System.out.println(Thread.currentThread().getName() + ": read " + n);
+                if (n < 0) {
+                    close();
+                    return;
+                }
+                buf.flip();
+            }
+            if (buf.hasRemaining()) {            // new data, or a partial write
+                ch.write(buf, 500, TimeUnit.MILLISECONDS, false, this);
+            } else {
+                read();
+            }
+        }
+
+        @Override
+        public void failed(Throwable e, Boolean reading) {
+            System.out.println((reading ? "read: " : "write: ")
+                    + e.getClass().getSimpleName());
+            try {
+                ch.read(ByteBuffer.allocate(1));
+            } catch (RuntimeException unusable) {
+                System.out.println("next read: " + unusable.getMessage());
+            }
+            close();
+        }
+
+        void close() {
+            try {
+                ch.close();
+            } catch (IOException e) {
+                // nothing is left to do
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        AsynchronousChannelGroup group = AsynchronousChannelGroup
+                .withFixedThreadPool(2, Executors.defaultThreadFactory());
+        AsynchronousServerSocketChannel listener =
+                AsynchronousServerSocketChannel.open(group)
+                    .bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+        listener.accept(null, new Acceptor(listener));
+        InetSocketAddress address = (InetSocketAddress) listener.getLocalAddress();
+
+        try (Socket s = new Socket(address.getAddress(), address.getPort())) {
+            for (String word : new String[] {"one", "three"}) {
+                s.getOutputStream().write(word.getBytes());
+                System.out.println("client: " + new String(
+                        s.getInputStream().readNBytes(word.length())));
+            }
+            System.out.println("silent client: read "
+                    + s.getInputStream().read());
+        }
+        try (AsynchronousSocketChannel ch = AsynchronousSocketChannel.open()) {
+            ch.connect(address).get();           // the Future style
+            ch.read(ByteBuffer.allocate(8));     // nothing will arrive
+            ch.read(ByteBuffer.allocate(8));
+        } catch (ReadPendingException e) {
+            System.out.println("two reads at once: " + e);
+        }
+        Thread.sleep(100);
+        group.shutdownNow();
+        System.out.println("group terminated: "
+                + group.awaitTermination(1, TimeUnit.SECONDS));
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of AsyncEcho (Java 25.0.5.1, macOS)}
+\label{lst:ch5-async-output}
+\begin{minted}[linenos=false]{text}
+pool-1-thread-1: read 3
+client: one
+pool-1-thread-2: read 5
+client: three
+read: InterruptedByTimeoutException
+next read: Reading not allowed due to timeout or cancellation
+silent client: read -1
+pool-1-thread-1: read -1
+two reads at once: java.nio.channels.ReadPendingException
+accept: AsynchronousCloseException
+group terminated: true
+\end{minted}
+\end{listing}
+
+Listing~\ref{lst:ch5-async-output} shows how the model behaves:
+\begin{itemize}
+    \item \textbf{A chain of handlers replaces the loop.} Each handler starts the next operation. There is one read at a time, so the handlers of one connection never overlap, although they run on different threads of the pool. State shared \emph{between} connections does need synchronisation, unlike in a single-threaded loop.
+    \item \textbf{Writes are still partial.} The handler must check whether the buffer is empty and write again if not.
+    \item \textbf{A timeout ends the connection.} After \texttt{InterruptedByTimeoutException}, the \gls{jdk} cannot promise that no bytes were read, and refuses any further read. The timeout is a deadline for giving up, not a way to look in from time to time. It also covers one operation, not a whole message, so it does not stop a client that sends one byte at a time.
+    \item \textbf{A second read while one is pending} is an error of the program: \texttt{ReadPendingException}, and \texttt{WritePendingException} for writes. Several answers need a queue here too.
+    \item \textbf{A handler must not block}, for the same reason as the loop: with a fixed pool of two threads, two blocked handlers stop the server.
+\end{itemize}
+
+On Windows, completion is what the kernel itself offers (I/O completion ports). On macOS and Linux, the \gls{jdk} builds it on \texttt{kqueue} and \texttt{epoll}: a thread of the group waits for readiness, does the read, and calls the handler. It is therefore not faster than a selector there. Few servers use it, and since virtual threads exist, code that needs its results ``later'' is easier to write as plain blocking code.
+
+\section{Security: Attacks and Classic Bugs}
+\label{sec:ch5-security}
+
+An event loop resists some attacks better than a thread per connection: an idle or slow client costs a few kilobytes and no thread. Slowloris, which keeps many connections open with unfinished requests (CVE-2007-6750 describes it for Apache~httpd), exhausts the threads of a thread-based server long before it troubles a loop. But the loop is a single point of failure. Table~\ref{tab:ch5-attacks} lists what can go wrong; most entries are bugs that an attacker can trigger on purpose.
+
+\begin{table}[H]
+\caption{Attacks on event loops, classic bugs, and their defences}
+\label{tab:ch5-attacks}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{5.2cm}>{\raggedright\arraybackslash}p{5.2cm}}
+\hline
+\textbf{Problem} & \textbf{How it works} & \textbf{Defence} \\ \hline\hline
+Blocked loop & One expensive request delays all clients & Hand work to a bounded pool (Section~\ref{sec:ch5-offload}) \\ \hline
+Spinning loop & A condition is reported for ever: a key not removed, \texttt{OP\_WRITE} left on, a full buffer, an unhandled end of stream & Compute the interest set from the state; use \texttt{select(Consumer)} \\ \hline
+Dead loop & An unexpected exception from one connection ends the loop's thread & Catch per key, including \texttt{RuntimeException}; close that connection only \\ \hline
+Output flood & Requests are sent and answers never read & Water marks and a write deadline (Section~\ref{sec:ch5-frames}) \\ \hline
+Slowloris & Many unfinished requests hold connections & A deadline per frame; a limit on connections \\ \hline
+Unfair client & One fast client keeps the loop busy & Read at most one buffer per round \\ \hline
+Lost bytes & The result of \texttt{write} is ignored & Keep the rest and ask for \texttt{OP\_WRITE} \\ \hline
+No descriptors & \texttt{accept} fails with ``Too many open files'' & Limit connections below \texttt{ulimit -n}; keep the listener \\ \hline
+Mixed-up buffers & A buffer is reused or changed while a write or a worker still uses it & One owner per buffer; copy what leaves the loop \\ \hline
+\end{tabular}
+\end{table}
+
+Some of these need a comment:
+\begin{itemize}
+    \item \textbf{Fairness.} The servers of this chapter call \texttt{read} once per round, not until it returns 0. With level triggering nothing is lost, since the rest is reported again, and one client that sends at full speed cannot keep the loop to itself.
+    \item \textbf{No descriptors.} When the limit is reached, \texttt{accept} throws an exception and does not say which connection it concerns. A test on macOS with a limit of 200 descriptors showed one failed \texttt{accept}, after which the listener was no longer ready: the waiting connection was gone. The \texttt{accept(2)} page of Linux lists the same error (\texttt{EMFILE}). If the connection stays in the queue there, a level-triggered listener is reported again and again, and the loop spins until a descriptor is free. The safe design is the one of \texttt{FrameServer}: count the connections and refuse them well below the limit.
+    \item \textbf{A spinning selector that is not your fault.} Early versions of Java on Linux had a bug in which \texttt{select} returned at once with nothing selected, again and again. Netty still carries the remedy in its \texttt{NioEventLoop}: after 512 such returns in a row, it opens a new selector and moves all channels to it. On a current \gls{jdk}, look for the reason in your own loop first.
+\end{itemize}
+
+As in Chapter~\ref{sec:ch4-buffers}, nothing here protects the content. A \texttt{SocketChannel} carries plain bytes; encrypting them in an event loop means keeping the state of the encryption per connection as well, partial records included. For \gls{tls} that is the task of \texttt{SSLEngine} (\vthree{tls}).
+
+\section{Byte Order: Big-Endian and Little-Endian}
+\label{sec:ch5-order}
+
+A \texttt{ByteBuffer} that is sent through a channel carries numbers as bytes, and a number of more than one byte can be laid out in two ways. \textbf{Big-endian} puts the most significant byte first, as we write numbers. \textbf{Little-endian} puts the least significant byte first (Figure~\ref{fig:ch5-order}). Appendix~B of \gls{rfc}~791 fixed big-endian for the Internet headers, so it is also called \emph{network byte order}. The common processors, x86-64 and arm64, work in little-endian order. Section~\ref{sec:ch4-bytebuffer} showed how a buffer is switched; this section shows what goes wrong when the two ends do not agree.
+
+\begin{figure}[H]
+\caption{The \texttt{int} \texttt{0x0A0B0C0D} in both byte orders; the byte at index 0 is sent first}
+\label{fig:ch5-order}
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+    cell/.style={draw,minimum width=1.3cm,minimum height=0.65cm,inner sep=0pt,font=\ttfamily\small}]
+  \node[anchor=east,align=right] at (-1.0,1.3) {the value};
+  \foreach \v/\c [count=\i from 0] in {0A/orange!45,0B/orange!25,0C/blue!12,0D/blue!28}
+    \node[cell,fill=\c] (v\i) at (1.9*\i,1.3) {\v};
+  \node[above=1pt of v0] {most significant};
+  \node[above=1pt of v3] {least significant};
+  \node[anchor=east,align=right] at (-1.0,0) {\textbf{big-endian}\\network order};
+  \foreach \v/\c [count=\i from 0] in {0A/orange!45,0B/orange!25,0C/blue!12,0D/blue!28}
+    \node[cell,fill=\c] (b\i) at (1.9*\i,0) {\v};
+  \foreach \i in {0,...,3} \draw[->] (v\i) -- (b\i);
+  \node[anchor=east,align=right] at (-1.0,-1.15) {\textbf{little-endian}\\x86-64, arm64};
+  \foreach \v/\c [count=\i from 0] in {0D/blue!28,0C/blue!12,0B/orange!25,0A/orange!45}
+    \node[cell,fill=\c] (l\i) at (1.9*\i,-1.15) {\v};
+  \foreach \i in {0,...,3} \node[below=1pt of l\i] {index \i};
+  \draw[->,thick] (-0.65,-2.0) -- node[below] {order on the wire} (6.35,-2.0);
+\end{tikzpicture}
+\end{figure}
+
+Listing~\ref{lst:ch5-order} prints numbers in both orders, sends three little-endian lengths to a reader that expects big-endian ones, and looks at what happens to the order when a buffer is duplicated.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Both byte orders, a disagreement on the wire, and the order of derived buffers}
+\label{lst:ch5-order}
+\begin{minted}{java}
+package com.net.ch5;
+
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
+import org.bouncycastle.util.Pack;
+
+/** The same number in both byte orders, and what happens when peers disagree. */
+public class ByteOrders {
+
+    static final HexFormat HEX = HexFormat.ofDelimiter(" ");
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("this processor: " + ByteOrder.nativeOrder());
+        for (ByteOrder order : new ByteOrder[] {
+                ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN}) {
+            ByteBuffer b = ByteBuffer.allocate(14).order(order);
+            b.putInt(0x0A0B0C0D).putShort((short) 443).putLong(1);
+            System.out.printf("%-13s  int %s | short %s | long %s%n", order,
+                    HEX.formatHex(b.array(), 0, 4), HEX.formatHex(b.array(), 4, 6),
+                    HEX.formatHex(b.array(), 6, 14));
+        }
+
+        System.out.println("-- the sender writes little-endian lengths");
+        try (ServerSocketChannel listener = ServerSocketChannel.open()
+                    .bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+                SocketChannel out = SocketChannel.open(listener.getLocalAddress());
+                SocketChannel in = listener.accept()) {
+            for (int length : new int[] {5, 200, 0x01000001}) {
+                out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+                        .putInt(length).flip());
+                ByteBuffer header = ByteBuffer.allocate(4);
+                while (header.hasRemaining() && in.read(header) >= 0) { }
+                System.out.printf("sent %d, wire %s, read as big %d, "
+                        + "as little %d%n", length,
+                        HEX.formatHex(header.array()), header.getInt(0),
+                        header.order(ByteOrder.LITTLE_ENDIAN).getInt(0));
+            }
+        }
+
+        System.out.println("-- the order belongs to the buffer object");
+        ByteBuffer little = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+        little.putInt(0, 5);
+        System.out.println("buffer:           " + little.getInt(0));
+        System.out.println("duplicate():      " + little.duplicate().getInt(0));
+        System.out.println("slice():          " + little.slice().getInt(0));
+        System.out.println("asReadOnlyBuffer: "
+                + little.asReadOnlyBuffer().getInt(0));
+        System.out.println("asIntBuffer():    " + little.asIntBuffer().get(0));
+
+        System.out.println("-- without a ByteBuffer");
+        System.out.println("BC Pack, little:  "
+                + HEX.formatHex(Pack.intToLittleEndian(0x0A0B0C0D)));
+        System.out.println("reverseBytes(5):  " + Integer.reverseBytes(5));
+        System.out.println("UTF-8 \"hello\":    "
+                + HEX.formatHex("hello".getBytes(StandardCharsets.UTF_8)));
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of ByteOrders (Java 25.0.5.1, macOS)}
+\label{lst:ch5-order-output}
+\begin{minted}[linenos=false]{text}
+this processor: LITTLE_ENDIAN
+BIG_ENDIAN     int 0a 0b 0c 0d | short 01 bb | long 00 00 00 00 00 00 00 01
+LITTLE_ENDIAN  int 0d 0c 0b 0a | short bb 01 | long 01 00 00 00 00 00 00 00
+-- the sender writes little-endian lengths
+sent 5, wire 05 00 00 00, read as big 83886080, as little 5
+sent 200, wire c8 00 00 00, read as big -939524096, as little 200
+sent 16777217, wire 01 00 00 01, read as big 16777217, as little 16777217
+-- the order belongs to the buffer object
+buffer:           5
+duplicate():      83886080
+slice():          83886080
+asReadOnlyBuffer: 83886080
+asIntBuffer():    5
+-- without a ByteBuffer
+BC Pack, little:  0d 0c 0b 0a
+reverseBytes(5):  83886080
+UTF-8 "hello":    68 65 6c 6c 6f
+\end{minted}
+\end{listing}
+
+Listing~\ref{lst:ch5-order-output} shows why this error is easy to make and hard to find:
+\begin{itemize}
+    \item \textbf{Nothing fails when the number is read.} The length 5 becomes 83\,886\,080, a valid \texttt{int}. A reader without a maximum frame size would now wait for 84~million bytes, and the connection would seem to hang. The limit of Section~\ref{sec:ch4-framing} turns the silent error into an exception.
+    \item \textbf{The wrong value can be negative.} Java's \texttt{int} is signed, and 200 arrives as $-939\,524\,096$. Check for \texttt{length < 0} as well as for the maximum, before any buffer is allocated.
+    \item \textbf{Some values hide the error.} \texttt{01 00 00 01} is the same number in both orders, and so is 0. Test with a number whose bytes all differ, such as \texttt{0x0A0B0C0D}.
+    \item \textbf{The order belongs to the buffer object, not to its bytes.} \texttt{duplicate}, \texttt{slice} and \texttt{asReadOnlyBuffer} return a buffer that is big-endian again, whatever the original was. This matters in this chapter, because \texttt{duplicate} is the usual way to send one message to many clients. Set the order again after each of these calls. Views such as \texttt{asIntBuffer} do keep the order that the buffer had when they were created.
+    \item \textbf{Only multi-byte numbers are affected.} The bytes of a UTF-8 text, a hash or a key have one order only, and the bits inside a byte are not reversed.
+\end{itemize}
+
+Without a \texttt{ByteBuffer}, \texttt{Pack} from \gls{bc} has a method for each order, and \texttt{Integer.reverseBytes} converts a number that was read the wrong way round. \texttt{ByteOrder.nativeOrder} is for data that stays on one machine, never for a protocol: the same program would then write different bytes on different processors.
+
+Little-endian is not wrong in itself, and cryptography uses it often. ChaCha20 (\gls{rfc}~8439), X25519 (\gls{rfc}~7748) and Argon2 (\gls{rfc}~9106), which Section~\ref{sec:ch5-offload} used, all define their numbers in little-endian order. A protocol can therefore have big-endian lengths around little-endian cryptography. The rules are simple: a specification names the order of every number, a new protocol uses big-endian unless there is a reason against it, and the code sets the order explicitly when it is not the default. Chapter~\ref{sec:ch9-interop} returns to this with peers in other languages.
+
+\section{Selectors or Sockets with Virtual Threads?}
+\label{sec:ch5-versus}
+
+A selector was once the only way to serve many thousands of connections in Java. Since Java~21 there is a second one: the plain \texttt{Socket} of Chapter~\ref{sec:ch3-tcp}, with a virtual thread for each connection (Listing~\ref{lst:ch1-vt}). This section builds \texttt{FrameServer} a second time in that style and compares the two.
+
+\subsection{Where the Event Loop Went}
+
+Virtual threads do not remove the event loop; they move it into the \gls{jdk} (Figure~\ref{fig:ch5-versus}). When a virtual thread reads from a socket that has no data, the \gls{jdk} registers the descriptor with a \emph{poller}, and the virtual thread leaves its \textbf{carrier}, the platform thread that was running it. The carrier runs other virtual threads. When data arrives, the poller makes the thread runnable again. A thread dump of a program with one blocked virtual thread shows it on this Mac: two platform threads, \texttt{Read-Poller} and \texttt{Write-Poller}, both inside \texttt{sun.nio.ch.KQueue.poll}, the same kernel mechanism that the selector uses. What differs is who keeps the state of the connection: your objects in one case, the stack of the thread in the other.
+
+\begin{figure}[H]
+\caption{Two servers on the same kernel mechanism; blue is your code, orange is the JDK}
+\label{fig:ch5-versus}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  % selector
+  \node[font=\small\bfseries] at (2.7,4.35) {Selector};
+  \foreach \i/\x in {1/0.8,2/2.7,3/4.6}
+    \node[ddata,minimum width=1.65cm,minimum height=0.95cm,font=\scriptsize] (s\i) at (\x,3.4) {state of\\client \i};
+  \node[dfn,minimum width=5.45cm,font=\scriptsize] (loop) at (2.7,1.7) {event loop: one platform thread};
+  \node[dgray,minimum width=5.45cm,font=\scriptsize] (k1) at (2.7,0) {\texttt{kqueue} or \texttt{epoll}};
+  \foreach \i in {1,2,3} \draw[<->] (s\i.south) -- (s\i.south |- loop.north);
+  \draw[->,thick] (k1) -- node[right] {ready keys} (loop);
+  % virtual threads
+  \node[font=\small\bfseries] at (10.5,4.35) {Sockets with virtual threads};
+  \foreach \i/\x in {1/8.6,2/10.5,3/12.4}
+    \node[dfn,minimum width=1.65cm,minimum height=0.95cm,font=\scriptsize] (t\i) at (\x,3.4) {thread \i\\its stack};
+  \node[dout,minimum width=2.5cm,font=\scriptsize] (po) at (9.0,1.7) {poller};
+  \node[dout,minimum width=2.5cm,font=\scriptsize] (ca) at (12.0,1.7) {carriers};
+  \node[dgray,minimum width=5.45cm,font=\scriptsize] (k2) at (10.5,0) {\texttt{kqueue} or \texttt{epoll}};
+  \draw[->,thick] (k2.north -| po) -- node[right] {ready} (po);
+  \draw[->,thick] (po) -- (ca);
+  \foreach \i in {1,2,3} \draw[->] (ca.north) -- (t\i.south);
+  \node[anchor=west] at (12.55,2.35) {run};
+\end{tikzpicture}
+\end{figure}
+
+\subsection{The Same Server, Written Twice}
+
+Listing~\ref{lst:ch5-vt} has the protocol and the limits of \texttt{FrameServer} (Listing~\ref{lst:ch5-frames}), and its \texttt{main} starts the clients of Listing~\ref{lst:ch5-clients}, honest and hostile, against it.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{FrameServer again, with blocking sockets and virtual threads}
+\label{lst:ch5-vt}
+\begin{minted}{java}
+package com.net.ch5;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ProtocolException;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+
+/** The protocol and the limits of FrameServer, with one virtual thread per client. */
+public class VirtualFrameServer implements Runnable {
+
+    final ServerSocket listener =
+            new ServerSocket(0, 128, InetAddress.getLoopbackAddress());
+    final Semaphore free = new Semaphore(FrameServer.MAX_CONNECTIONS);
+    final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1,
+            Thread.ofPlatform().daemon().factory());
+    final long started = System.nanoTime();
+
+    VirtualFrameServer() throws IOException {
+        timer.setRemoveOnCancelPolicy(true);     // do not collect old alarms
+    }
+
+    @Override
+    public void run() {
+        try {
+            while (true) {
+                Socket s = listener.accept();
+                if (free.tryAcquire()) {
+                    Thread.ofVirtual().start(() -> handle(s));
+                } else {
+                    s.close();
+                }
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("the listener failed", e);
+        }
+    }
+
+    void handle(Socket s) {
+        try (s) {
+            serve(s);
+        } catch (IOException e) {
+            System.out.printf("%.1f s: closed, %s%n",
+                    (System.nanoTime() - started) / 1e9, e.getMessage());
+        } finally {
+            free.release();
+        }
+    }
+
+    void serve(Socket s) throws IOException {
+        s.setTcpNoDelay(true);
+        byte[] request = new byte[8];
+        ByteBuffer view = ByteBuffer.wrap(request);
+        while (true) {
+            int got = first(s, request);
+            if (got < 0) {
+                return;                          // end of stream between requests
+            }
+            long deadline = System.nanoTime() + FrameServer.FRAME_NANOS;
+            fill(s, request, got, 4, deadline);
+            if (view.getInt(0) != 4) {
+                throw new ProtocolException("request length " + view.getInt(0));
+            }
+            fill(s, request, 4, 8, deadline);
+            answer(s, view.getInt(4));
+        }
+    }
+
+    /** Waits for the first bytes of a request, up to the idle limit. */
+    int first(Socket s, byte[] buf) throws IOException {
+        s.setSoTimeout((int) TimeUnit.NANOSECONDS.toMillis(FrameServer.IDLE_NANOS));
+        try {
+            return s.getInputStream().read(buf, 0, 4);
+        } catch (SocketTimeoutException e) {
+            throw new ProtocolException("idle");
+        }
+    }
+
+    /** Reads up to index end. The timeout shrinks: all reads share one deadline. */
+    void fill(Socket s, byte[] buf, int from, int end, long deadline)
+            throws IOException {
+        for (int at = from; at < end; ) {
+            long left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+            int n = 0;
+            try {
+                s.setSoTimeout((int) Math.max(1, left));
+                n = left <= 0 ? 0 : s.getInputStream().read(buf, at, end - at);
+            } catch (SocketTimeoutException e) {
+                left = 0;
+            }
+            if (n < 0) {
+                throw new ProtocolException("truncated frame");
+            }
+            at += n;
+            if (left <= 0) {
+                throw new ProtocolException("frame deadline, " + at
+                        + " bytes of a frame");
+            }
+        }
+    }
+
+    /** A write has no timeout: an alarm closes the socket under it. */
+    void answer(Socket s, int n) throws IOException {
+        if (n < 0 || n > FrameServer.MAX_RESPONSE) {
+            throw new ProtocolException("response length " + n);
+        }
+        byte[] frame = ByteBuffer.allocate(4 + n).putInt(n).array();
+        ScheduledFuture<?> alarm = timer.schedule(() -> closeQuietly(s),
+                FrameServer.WRITE_NANOS, TimeUnit.NANOSECONDS);
+        try {
+            s.getOutputStream().write(frame);
+        } catch (IOException e) {
+            throw alarm.getDelay(TimeUnit.NANOSECONDS) > 0 ? e
+                    : new ProtocolException("write deadline");
+        } finally {
+            alarm.cancel(false);
+        }
+    }
+
+    static void closeQuietly(Socket s) {
+        try {
+            s.close();
+        } catch (IOException e) {
+            // the connection is gone either way
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        VirtualFrameServer server = new VirtualFrameServer();
+        Thread.ofPlatform().daemon().start(server);
+        FrameClients.attack((InetSocketAddress)
+                server.listener.getLocalSocketAddress());
+        System.out.println("connections left: "
+                + (FrameServer.MAX_CONNECTIONS - server.free.availablePermits()));
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of VirtualFrameServer (Java 25.0.5.1, macOS)}
+\label{lst:ch5-vt-output}
+\begin{minted}[linenos=false]{text}
+0.0 s: closed, request length 2147483647
+honest: 200 clients, 100 answers each, all correct; slowest answer 45 ms
+1.0 s: closed, frame deadline, 3 bytes of a frame
+2.0 s: closed, write deadline
+2.1 s: closed, write deadline
+3.0 s: closed, idle
+connections left: 0
+\end{minted}
+\end{listing}
+
+It answers the honest clients correctly and closes the same five hostile ones for the same reasons (Listing~\ref{lst:ch5-vt-output}). Without comments, blank lines and \texttt{main}, it has 117 lines, and \texttt{FrameServer} has 180. The slowest answer says nothing here: over four runs of each server it varied from 26 to 53~ms with the selector and from 24 to 90~ms with virtual threads. Chapter~\ref{sec:ch7-scale} measures the two properly. Table~\ref{tab:ch5-versus} compares how each solves the same problems.
+
+\begin{table}[H]
+\caption{The same problems in FrameServer and in VirtualFrameServer}
+\label{tab:ch5-versus}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{5.4cm}>{\raggedright\arraybackslash}p{5.4cm}}
+\hline
+\textbf{Problem} & \textbf{Selector} & \textbf{Socket and virtual thread} \\ \hline\hline
+Half a request & Kept in \texttt{Connection.in}; the decoder starts again & The thread waits in \texttt{fill} \\ \hline
+Half an answer & Queue, \texttt{OP\_WRITE}, partial writes & \texttt{write} returns when all is accepted \\ \hline
+Back-pressure & Two water marks and a \texttt{paused} flag & None needed: a thread that writes does not read \\ \hline
+Read deadline & A comparison in the sweep & \texttt{setSoTimeout}, shortened before each read \\ \hline
+Write deadline & A comparison in the sweep & An alarm that closes the socket \\ \hline
+Shared counters & Plain fields: one thread uses them & \texttt{Semaphore}, atomics or locks \\ \hline
+Output held per client & Up to 320~KiB & One answer, 64~KiB \\ \hline
+Several answers in progress & Yes, up to the high-water mark & No; a second thread and a queue would be needed \\ \hline
+\end{tabular}
+\end{table}
+
+\Needspace{12\baselineskip}
+\subsection{Pros and Cons}
+
+\textbf{Pros of a selector with non-blocking channels:}
+\begin{itemize}
+    \item One thread can watch many connections and act on them together: many connects under one deadline, a proxy with two sides, a message for a thousand clients.
+    \item You decide what memory a connection costs. An idle one can be reduced to a key and a small object, and buffers can be shared.
+    \item All state belongs to one thread, so it needs no locks.
+    \item Deadlines for reads and writes work in the same way, and any number of them costs no extra thread.
+    \item It works on old versions too: selectors exist since Java~1.4, and \texttt{select(Consumer)} since Java~11.
+\end{itemize}
+\Needspace{5\baselineskip}
+\textbf{Cons of a selector with non-blocking channels:}
+\begin{itemize}
+    \item The program is a state machine. Every operation can stop halfway, and the logic of one request is spread over many calls.
+    \item The classic bugs of Table~\ref{tab:ch5-attacks} are yours to avoid: spinning, lost bytes, a dead loop.
+    \item One slow call delays every client (Section~\ref{sec:ch5-offload}), so libraries that block cannot be called on the loop.
+    \item One loop uses one processor core. More cores need more loops, and a way to share out the connections.
+    \item A thread dump shows only the loop, not what each client is waiting for.
+\end{itemize}
+
+\Needspace{5\baselineskip}
+\textbf{Pros of sockets with virtual threads:}
+\begin{itemize}
+    \item The code reads from top to bottom, and exceptions, \texttt{try} with resources and debuggers work as usual. The state of a connection is its local variables.
+    \item Libraries that block, such as database drivers and \texttt{SSLSocket} (\vthree{tls}), can be used as they are.
+    \item All processor cores are used without extra work.
+    \item A client that is slow, or whose handler fails, affects only its own thread.
+    \item Back-pressure is the default.
+\end{itemize}
+\Needspace{5\baselineskip}
+\textbf{Cons of sockets with virtual threads:}
+\begin{itemize}
+    \item Waiting for two things at once, for example to read and write independently, needs a second thread for the connection, and then coordination.
+    \item A write has no timeout. The deadline needs an alarm from outside, as in \texttt{answer}, and it can only close the socket.
+    \item Shared state needs locks or atomic variables again.
+    \item Long computations still do harm. Virtual threads are not interrupted to give others a turn (\gls{jep}~444), and by default there are as many carriers as processor cores. In a test on this 8-core Mac, eight virtual threads that computed for 500~ms delayed the start of a ninth by almost the same 500~ms. Argon2id therefore needs a limit here too, such as a \texttt{Semaphore} or the bounded pool of Listing~\ref{lst:ch5-login}.
+    \item Interrupting a virtual thread that is blocked on a plain \texttt{Socket} closes the socket, as it does for channels (Section~\ref{sec:ch5-channels}); a test ended with \texttt{SocketException: Closed by interrupt}. Cancelling a task therefore costs the connection.
+    \item Each connection has a stack on the heap, whose size depends on the depth of the calls, not on a decision of yours.
+    \item It needs Java~21, and Java~24 is better. Before \gls{jep}~491, a virtual thread that blocked inside \texttt{synchronized} kept its carrier.
+\end{itemize}
+
+Neither style changes what the network and the operating system impose. Each connection needs a descriptor and the kernel's buffers, half-open peers must be found, and connections must be limited.
+
+The two can be mixed. A \texttt{SocketChannel} in blocking mode works on a virtual thread, which gives simple code together with \texttt{ByteBuffer}s, gathering writes and \texttt{transferTo}. For a new server, begin with virtual threads, and change to a selector only when one of its advantages is really needed. Appendix~\ref{app:http} applies both designs to a protocol that everybody knows, with a small \gls{http} server.
+
+\section{Choosing}
+\label{sec:ch5-choosing}
+
+\begin{itemize}
+    \item \textbf{Start with blocking code and virtual threads.} Since Java~21 (\gls{jep}~444), the \gls{jdk} runs the event loop for you, and the state stays on the stack (Section~\ref{sec:ch5-versus}). Chapter~\ref{sec:ch7-scale} measures the two designs against each other.
+    \item \textbf{Use a selector} when one thread must watch several things at once, when memory per connection must be very small, when deadlines apply to many connects together, or when a library such as Netty already provides the loop. For a production server, prefer such a library to a loop of your own.
+    \item \textbf{Avoid asynchronous channels} in new code, unless an existing design is built on completion handlers.
+    \item \textbf{Use \texttt{select(Consumer)}}, not the selected-key set.
+    \item \textbf{One thread per selector.} Other threads use a queue and \texttt{wakeup}.
+    \item \textbf{Derive the interest set from the state} of the connection in one place, after every step.
+    \item \textbf{Give each connection limits}: frame size, queued bytes, a deadline per frame and per answer, an idle time, and a maximum number of connections.
+    \item \textbf{Never block or compute for long in the loop}, and hand the work to a bounded pool.
+    \item \textbf{Send header and body with one call}, gathered, or copied together when they are small.
+    \item \textbf{Send numbers in big-endian order}, and set the order again after \texttt{duplicate} or \texttt{slice} when a protocol is little-endian.
+    \item \textbf{Do not cancel channel operations with \texttt{interrupt}}, unless the connection may be lost.
+\end{itemize}
+
+\section{Summary}
+\begin{itemize}
+    \item A non-blocking operation does what it can and says how much: \texttt{accept} may return \texttt{null}, \texttt{read} 0 or $-1$, and \texttt{write} less than was asked. An accepted channel starts in blocking mode.
+    \item Interrupting a thread that is blocked on a channel closes the channel.
+    \item A non-blocking \texttt{connect} is finished by \texttt{finishConnect}, which reports success or throws. Giving up means closing the channel.
+    \item A selector has a key set, a selected-key set, which the program must empty, and a cancelled-key set. \texttt{select(Consumer)} avoids the selected-key set.
+    \item Selectors are level-triggered: they report a condition as long as it holds. A condition that is not dealt with makes the loop spin.
+    \item \texttt{wakeup} is remembered and cannot be lost. Only the loop's thread should touch keys and attachments.
+    \item On macOS a selector is a \texttt{kqueue} and a pipe, on Linux an \texttt{epoll} instance and an \texttt{eventfd}. Idle connections cost no processor time.
+    \item \texttt{OP\_WRITE} is requested only while data is left that did not fit.
+    \item A server keeps the state of each connection in the key's attachment: a decoder, an output queue with water marks, and deadlines that a sweep compares with the clock.
+    \item Slow work on the loop delays every client: Argon2id raised the median ping from 0.20~ms to 56~ms. With two workers, a queue and \texttt{wakeup} it stayed at 0.17~ms.
+    \item A gathering write sends several buffers with one system call, at most 1024 of them here, and can be partial.
+    \item Asynchronous channels report completion instead of readiness. After a timeout, the channel can no longer be read.
+    \item Network byte order is big-endian. A length read in the wrong order is a valid but wrong number, often huge or negative. The order belongs to the buffer object, and \texttt{duplicate}, \texttt{slice} and \texttt{asReadOnlyBuffer} reset it to big-endian.
+    \item With virtual threads, the \gls{jdk} runs the event loop and the stack keeps the state: shorter code and back-pressure by default, but no write timeout and no waiting for several things at once. A selector gives control over memory, deadlines and many connections together, at the price of a state machine.
+\end{itemize}
+
+\section{Further Reading}
+\begingroup\raggedright
+\begin{itemize}
+    \item \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/channels/Selector.html}{\texttt{Selector}}, \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/channels/SelectionKey.html}{\texttt{SelectionKey}}, \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/channels/SelectableChannel.html}{\texttt{SelectableChannel}}, \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/channels/SocketChannel.html}{\texttt{SocketChannel}} and \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/channels/InterruptibleChannel.html}{\texttt{InterruptibleChannel}}, Java SE 25 \gls{api} documentation. The page of \texttt{Selector} describes the selection operation step by step.
+    \item \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/channels/AsynchronousSocketChannel.html}{\texttt{AsynchronousSocketChannel}} and \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/channels/AsynchronousChannelGroup.html}{\texttt{AsynchronousChannelGroup}}, Java SE 25 \gls{api} documentation (timeouts, threading and shutdown).
+    \item \href{https://github.com/openjdk/jdk25u/blob/master/src/java.base/macosx/classes/sun/nio/ch/KQueueSelectorImpl.java}{\texttt{KQueueSelectorImpl.java}} and \href{https://github.com/openjdk/jdk25u/blob/master/src/java.base/linux/classes/sun/nio/ch/EPollSelectorImpl.java}{\texttt{EPollSelectorImpl.java}}, \gls{jdk}~25 source.
+    \item \href{https://man7.org/linux/man-pages/man7/epoll.7.html}{\texttt{epoll(7)}} (level-triggered and edge-triggered), \href{https://man7.org/linux/man-pages/man2/accept.2.html}{\texttt{accept(2)}} and \href{https://man7.org/linux/man-pages/man2/readv.2.html}{\texttt{readv(2)}}, Linux manual pages; \href{https://man.freebsd.org/cgi/man.cgi?query=kqueue&sektion=2}{\texttt{kqueue(2)}}, FreeBSD manual page (on macOS, \texttt{man 2 kqueue}).
+    \item \href{https://jcp.org/en/jsr/detail?id=51}{\gls{jsr}~51} (New I/O \glspl{api}) and \href{https://jcp.org/en/jsr/detail?id=203}{\gls{jsr}~203} (NIO.2); \href{https://openjdk.org/jeps/353}{\gls{jep}~353} (the \texttt{Socket} \gls{api} on the \gls{nio} implementation) and \href{https://openjdk.org/jeps/444}{\gls{jep}~444} (virtual threads) and \href{https://openjdk.org/jeps/491}{\gls{jep}~491} (\texttt{synchronized} without pinning); \href{https://docs.oracle.com/en/java/javase/25/core/virtual-threads.html}{Virtual Threads}, Java SE 25 Core Libraries guide.
+    \item \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/ByteOrder.html}{\texttt{ByteOrder}} and \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/ByteBuffer.html}{\texttt{ByteBuffer}}, Java SE 25 \gls{api} documentation; \href{https://www.rfc-editor.org/rfc/rfc791}{\gls{rfc}~791}, Appendix~B (data transmission order); \href{https://www.rfc-editor.org/rfc/rfc8439}{\gls{rfc}~8439} (ChaCha20) and \href{https://www.rfc-editor.org/rfc/rfc7748}{\gls{rfc}~7748} (X25519), which use little-endian numbers; Danny Cohen, \href{https://www.rfc-editor.org/ien/ien137.txt}{\emph{On Holy Wars and a Plea for Peace}}, IEN~137, 1980, which gave the two orders their names.
+    \item Douglas C.~Schmidt, \href{https://www.dre.vanderbilt.edu/~schmidt/PDF/reactor-siemens.pdf}{\emph{Reactor: An Object Behavioral Pattern for Demultiplexing and Dispatching Handles for Synchronous Events}}, 1995; Doug Lea, \href{https://gee.cs.oswego.edu/dl/cpjslides/nio.pdf}{\emph{Scalable IO in Java}} (slides), on reactors with one and with several threads.
+    \item \href{https://github.com/netty/netty/blob/4.1/transport/src/main/java/io/netty/channel/nio/NioEventLoop.java}{\texttt{NioEventLoop.java}}, Netty 4.1 source (the event loop of a production library, with the selector rebuild).
+    \item \href{https://www.rfc-editor.org/rfc/rfc9106}{\gls{rfc}~9106}, Argon2 Memory-Hard Function; \href{https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html}{Password Storage Cheat Sheet}, OWASP; \href{https://nvd.nist.gov/vuln/detail/CVE-2007-6750}{CVE-2007-6750} (Slowloris and Apache~httpd).
+\end{itemize}
+\endgroup
+
+\subsection{Books}
+\begin{itemize}
+    \item Ron Hitchens, \emph{Java NIO}, O'Reilly, 2002. Its chapters on channels and selectors describe the original design; asynchronous channels and \texttt{select(Consumer)} came later.
+    \item W.~Richard Stevens, Bill Fenner and Andrew M.~Rudoff, \emph{UNIX Network Programming, Volume 1: The Sockets Networking API}, 3rd edition, Addison-Wesley, 2003. It covers I/O multiplexing and non-blocking I/O in C, including non-blocking \texttt{connect} and \texttt{accept}.
+    \item Norman Maurer and Marvin Allen Wolfthal, \emph{Netty in Action}, Manning, 2015. The same ideas in the form of a library: event loops, channel handlers, codecs and water marks.
+\end{itemize}
+
+\subsection{Videos}
+\begin{itemize}
+    \item Two short lectures of Colorado State University on a server with \texttt{select}: \href{https://infospaces.cs.colostate.edu/watch.php?id=178}{the \gls{nio} objects}, and \href{https://infospaces.cs.colostate.edu/watch.php?id=180}{the select loop of the server}.
+\end{itemize}
+
+\subsection{Online Courses}
+\begin{itemize}
+    \item \href{https://learning.javaspecialists.eu/courses/java-nio/lectures/3527059}{Transmogrifier: Java NIO and Non-Blocking IO}, Heinz Kabutz, JavaSpecialists. It rewrites one small server step by step, from blocking \gls{nio} to polling and then to a selector.
+\end{itemize}
+
+\subsection{Practice}
+\begin{itemize}
+    \item In \texttt{NioEchoServer}, keep \texttt{OP\_READ} on after the end of the stream, and count the selections of a half-closed connection.
+    \item Remove the call to \texttt{wakeup} from \texttt{LoginServer}, stop the pings, and explain what happens to the logins.
+    \item Replace the sweep of \texttt{FrameServer} with a \texttt{PriorityQueue} of deadlines, and compute the timeout of \texttt{select} from its head.
+    \item Remove the loop from \texttt{ready} in \texttt{FrameServer}, and write a client that then waits for ever.
+    \item Add a limit on connections per remote address to \texttt{FrameServer}.
+    \item Let \texttt{VirtualFrameServer} read the next request while an answer is still being written. Compare the result with the output queue of \texttt{FrameServer}.
+    \item Send a frame whose length is little-endian to both frame servers. Then remove the check of the length, and watch what the client sees.
+\end{itemize}
+
+All links were checked when this chapter was written. The behaviour of the selector on Linux was read in the \gls{jdk}~25 sources and in the manual pages, not observed in a run; that of macOS was observed with the programs above.
