@@ -1,0 +1,2407 @@
+\chapter{Fairness}
+\label{sec:ch8-fair}
+
+% ---- Styles for the diagrams of this chapter ----
+\tikzset{
+  dbox/.style={draw,rounded corners=2pt,minimum height=0.75cm,minimum width=1.9cm,align=center,font=\small},
+  ddata/.style={dbox,fill=green!15},
+  dkey/.style={dbox,fill=yellow!30},
+  dfn/.style={dbox,fill=blue!15,thick},
+  dout/.style={dbox,fill=orange!20},
+  dgray/.style={dbox,fill=gray!15},
+}
+
+A bakery opens in the morning. The first customer wants 500 rolls, each packed separately. Behind this customer stand nine people who want one roll each. Everybody is served in the right order, and still nine people are angry.
+
+The same happens in a server. Chapter~\ref{sec:ch7-scale} asked how \emph{much} work a server can do. This chapter asks \emph{who} gets it. A server can be fast on average and still be useless for most of its clients, because one client takes everything. That client does not have to be an attacker. A faulty loop, a large import at night or a new customer with much data is enough.
+
+The chapter covers:
+\begin{itemize}
+    \item what ``fair'' means, and how to measure it (Section~\ref{sec:ch8-what});
+    \item a waiting line for each client (Section~\ref{sec:ch8-lines}), and turns that count bytes instead of messages (Section~\ref{sec:ch8-size});
+    \item an event loop that no client can keep for itself (Section~\ref{sec:ch8-loop});
+    \item rate limits with a token bucket (Section~\ref{sec:ch8-rate});
+    \item locks and pools that take turns (Section~\ref{sec:ch8-locks});
+    \item what \gls{tcp} considers fair (Section~\ref{sec:ch8-tcp});
+    \item a complete fair server, and fairness between many servers (Section~\ref{sec:ch8-server});
+    \item attackers who pretend to be many clients (Section~\ref{sec:ch8-security}).
+\end{itemize}
+
+The programs are in package \texttt{com.net.ch8} and use only the loopback interface. Only \texttt{Puzzle} needs \gls{bc} (\texttt{bcprov-jdk18on} 1.87). The outputs come from the same Mac as in Chapter~\ref{sec:ch7-scale}: eight processor cores, macOS 26.6.2. Read the measured numbers as comparisons.
+
+\section{What Is Fair?}
+\label{sec:ch8-what}
+
+\subsection{Many Places to Push Ahead}
+
+A request passes through several places in a server, and at each of them clients compete (Figure~\ref{fig:ch8-places}). A greedy client needs to win at only one of them. So fairness is not a switch that is turned on once. Each place needs its own rule, and the sections of this chapter go through them.
+
+\begin{figure}[H]
+\caption{Where a greedy client gets ahead of the others, and how it does that}
+\label{fig:ch8-places}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dkey,minimum width=2.2cm] (n0) at (0.00,0) {waiting line};
+  \node[align=center,text=red!70!black] at (0.00,-1.05) {many requests\\at once};
+  \node[align=center,text=gray!50!black] at (0.00,-1.75) {Section~\ref{sec:ch8-lines}};
+  \node[dfn,minimum width=2.2cm] (n1) at (2.90,0) {event loop};
+  \node[align=center,text=red!70!black] at (2.90,-1.05) {sends without\\a pause};
+  \node[align=center,text=gray!50!black] at (2.90,-1.75) {Section~\ref{sec:ch8-loop}};
+  \draw[->,thick] (n0) -- (n1);
+  \node[dgray,minimum width=2.2cm] (n2) at (5.80,0) {lock, pool};
+  \node[align=center,text=red!70!black] at (5.80,-1.05) {comes back\\at once};
+  \node[align=center,text=gray!50!black] at (5.80,-1.75) {Section~\ref{sec:ch8-locks}};
+  \draw[->,thick] (n1) -- (n2);
+  \node[dout,minimum width=2.2cm] (n3) at (8.70,0) {workers};
+  \node[align=center,text=red!70!black] at (8.70,-1.05) {large or slow\\requests};
+  \node[align=center,text=gray!50!black] at (8.70,-1.75) {Section~\ref{sec:ch8-size}};
+  \draw[->,thick] (n2) -- (n3);
+  \node[ddata,minimum width=2.2cm] (n4) at (11.60,0) {the line out};
+  \node[align=center,text=red!70!black] at (11.60,-1.05) {many\\connections};
+  \node[align=center,text=gray!50!black] at (11.60,-1.75) {Section~\ref{sec:ch8-tcp}};
+  \draw[->,thick] (n3) -- (n4);
+\end{tikzpicture}
+\end{figure}
+
+\subsection{Equal Is Not Always Fair}
+
+Four clients share a server that can do 12 units of work per second. A wants 1 unit, B wants 2, C wants 6 and D wants 20. What should each of them get?
+
+The first idea is a quarter for each, 3 units. But A needs only 1 and B only 2. Three units of work would be left over, while C and D are waiting. That is equal, but wasteful.
+
+A better rule is called \textbf{max-min fairness}. Imagine that the work is water, and each client is a glass that is as large as its wish (Figure~\ref{fig:ch8-water}). The water rises in all glasses at the same speed. When a glass is full, the rest flows into the others. At the end, A and B are full, and C and D have 4.5 units each.
+
+\begin{figure}[H]
+\caption{Max-min fairness: water flows into four glasses until the 12 units are used up}
+\label{fig:ch8-water}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[->] (0,0) -- (0,4.3) node[above] {units};
+  \draw (0,0) -- (9.4,0);
+  \draw (-0.08,0.00) -- (0.08,0.00) node[left=5pt] {0};
+  \draw (-0.08,0.62) -- (0.08,0.62) node[left=5pt] {1};
+  \draw (-0.08,1.24) -- (0.08,1.24) node[left=5pt] {2};
+  \draw (-0.08,1.86) -- (0.08,1.86) node[left=5pt] {3};
+  \draw (-0.08,2.48) -- (0.08,2.48) node[left=5pt] {4};
+  \draw (-0.08,3.10) -- (0.08,3.10) node[left=5pt] {5};
+  \draw (-0.08,3.72) -- (0.08,3.72) node[left=5pt] {6};
+  \fill[blue!25] (0.70,0) rectangle (2.20,0.62);
+  \draw[thick] (0.70,0.62) -- (0.70,0) -- (2.20,0) -- (2.20,0.62);
+  \draw[thick] (0.70,0.62) -- (2.20,0.62);
+  \node at (1.45,0.31) {gets 1};
+  \node[below] at (1.45,-0.05) {A wants 1};
+  \fill[blue!25] (2.85,0) rectangle (4.35,1.24);
+  \draw[thick] (2.85,1.24) -- (2.85,0) -- (4.35,0) -- (4.35,1.24);
+  \draw[thick] (2.85,1.24) -- (4.35,1.24);
+  \node at (3.60,0.62) {gets 2};
+  \node[below] at (3.60,-0.05) {B wants 2};
+  \fill[blue!25] (5.00,0) rectangle (6.50,2.79);
+  \draw[thick] (5.00,3.72) -- (5.00,0) -- (6.50,0) -- (6.50,3.72);
+  \draw[thick] (5.00,3.72) -- (6.50,3.72);
+  \node at (5.75,1.40) {gets 4.5};
+  \node[below] at (5.75,-0.05) {C wants 6};
+  \fill[blue!25] (7.15,0) rectangle (8.65,2.79);
+  \draw[thick] (7.15,3.97) -- (7.15,0) -- (8.65,0) -- (8.65,3.97);
+  \node at (7.90,1.40) {gets 4.5};
+  \node[below] at (7.90,-0.05) {D wants 20};
+  \draw[blue!70!black,dashed,thick] (0.2,2.79) -- (9.3,2.79) node[right,align=left] {water level:\\4.5 units};
+\end{tikzpicture}
+\end{figure}
+
+The rule has two good properties. Whoever wants little gets everything it wants. And the greedy clients share the rest equally, so \emph{asking for more does not help}. D would get 4.5 units even if it asked for 1000.
+
+\subsection{A Number for Fairness}
+
+Raj Jain, Dah-Ming Chiu and William Hawe proposed a number between 0 and 1 for the fairness of a system. For each client, divide what it got by what it should have got. Call the results $x_1$ to $x_n$. Then:
+\[
+  \text{fairness index} = \frac{(x_1 + x_2 + \dots + x_n)^2}{n \times (x_1^2 + x_2^2 + \dots + x_n^2)}
+\]
+The index is 1 if every client got its fair share. It is $1/n$ if one client got everything. An index of 0.25 with four clients therefore is the worst possible value. Listing~\ref{lst:ch8-shares} computes the fair shares and the index.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Max-min fair shares and Jain's index}
+\label{lst:ch8-shares}
+\begin{minted}{java}
+package com.net.ch8;
+
+import java.util.Arrays;
+
+/** Three ways to share 12 units among four clients. */
+public class Shares {
+
+    static final double CAPACITY = 12;
+
+    public static void main(String[] args) {
+        double[] wants = {1, 2, 6, 20};                    // sorted, smallest first
+        double[] fair = maxMin(wants);
+        System.out.println("wanted               " + Arrays.toString(wants));
+        print("greedy client first", new double[] {0, 0, 0, 12}, fair);
+        print("a quarter for each", new double[] {1, 2, 3, 3}, fair);
+        print("max-min fair", fair, fair);
+    }
+
+    /** No client gets more than it wants. What is left over goes to the others. */
+    static double[] maxMin(double[] wants) {
+        double[] gets = new double[wants.length];
+        double left = CAPACITY;
+        for (int i = 0; i < wants.length; i++) {
+            double equalShare = left / (wants.length - i);
+            gets[i] = Math.min(wants[i], equalShare);
+            left -= gets[i];
+        }
+        return gets;
+    }
+
+    /** Jain's index: 1 if all get their fair share, 1/n if one gets everything. */
+    static double jain(double[] gets, double[] fair) {
+        double sum = 0, squares = 0;
+        for (int i = 0; i < gets.length; i++) {
+            double x = gets[i] / fair[i];
+            sum += x;
+            squares += x * x;
+        }
+        return sum * sum / (gets.length * squares);
+    }
+
+    static void print(String name, double[] gets, double[] fair) {
+        System.out.printf("%-20s %-22s sum %4.1f  index %.2f%n", name,
+                Arrays.toString(gets), Arrays.stream(gets).sum(), jain(gets, fair));
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of Shares (Java 25.0.5.1)}
+\label{lst:ch8-shares-output}
+\begin{minted}[linenos=false]{text}
+wanted               [1.0, 2.0, 6.0, 20.0]
+greedy client first  [0.0, 0.0, 0.0, 12.0]  sum 12.0  index 0.25
+a quarter for each   [1.0, 2.0, 3.0, 3.0]   sum  9.0  index 0.96
+max-min fair         [1.0, 2.0, 4.5, 4.5]   sum 12.0  index 1.00
+\end{minted}
+\end{listing}
+
+The method \texttt{maxMin} starts with the smallest wish. It divides what is left by the number of clients that are still waiting:
+\begin{enumerate}
+    \item A: $12 / 4 = 3$, but A wants only 1. It gets \textbf{1}, and 11 are left.
+    \item B: $11 / 3 = 3.67$, but B wants only 2. It gets \textbf{2}, and 9 are left.
+    \item C: $9 / 2 = 4.5$, and C wants more. It gets \textbf{4.5}, and 4.5 are left.
+    \item D gets the remaining \textbf{4.5}.
+\end{enumerate}
+
+The method \texttt{jain} then compares what each client got with this fair share. The result is its $x$. A value of 1 means exactly the fair share, 0 means nothing, and 2 means twice the fair share. When the greedy client is first, D gets 12 units instead of 4.5, so its $x$ is $12 / 4.5 = 2.67$. With a quarter for each, C and D get 3 units instead of 4.5, so their $x$ is $3 / 4.5 = 0.67$. Figure~\ref{fig:ch8-jain} shows all values. The fairer the server, the more even the bars.
+
+\begin{figure}[H]
+\caption{What each client got, divided by its fair share: the values $x$ of the three cases}
+\label{fig:ch8-jain}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=base,font=\small\bfseries] at (1.90,3.1) {Greedy client first};
+  \draw (0.00,0) -- (3.80,0);
+  \node at (0.55,0.20) {0};
+  \node[below] at (0.55,0) {A};
+  \node at (1.45,0.20) {0};
+  \node[below] at (1.45,0) {B};
+  \node at (2.35,0.20) {0};
+  \node[below] at (2.35,0) {C};
+  \draw[fill=red!30] (2.90,0) rectangle (3.60,2.67);
+  \node at (3.25,1.33) {2.67};
+  \node[below] at (3.25,0) {D};
+  \draw[blue!70!black,dashed] (0.00,1) -- (3.80,1);
+  \node at (1.90,-0.75) {index 0.25};
+  \node[anchor=base,font=\small\bfseries] at (6.60,3.1) {A quarter for each};
+  \draw (4.70,0) -- (8.50,0);
+  \draw[fill=green!30] (4.90,0) rectangle (5.60,1.00);
+  \node at (5.25,0.50) {1};
+  \node[below] at (5.25,0) {A};
+  \draw[fill=green!30] (5.80,0) rectangle (6.50,1.00);
+  \node at (6.15,0.50) {1};
+  \node[below] at (6.15,0) {B};
+  \draw[fill=yellow!40] (6.70,0) rectangle (7.40,0.67);
+  \node at (7.05,0.33) {0.67};
+  \node[below] at (7.05,0) {C};
+  \draw[fill=yellow!40] (7.60,0) rectangle (8.30,0.67);
+  \node at (7.95,0.33) {0.67};
+  \node[below] at (7.95,0) {D};
+  \draw[blue!70!black,dashed] (4.70,1) -- (8.50,1);
+  \node at (6.60,-0.75) {index 0.96};
+  \node[anchor=base,font=\small\bfseries] at (11.30,3.1) {Max-min fair};
+  \draw (9.40,0) -- (13.20,0);
+  \draw[fill=green!30] (9.60,0) rectangle (10.30,1.00);
+  \node at (9.95,0.50) {1};
+  \node[below] at (9.95,0) {A};
+  \draw[fill=green!30] (10.50,0) rectangle (11.20,1.00);
+  \node at (10.85,0.50) {1};
+  \node[below] at (10.85,0) {B};
+  \draw[fill=green!30] (11.40,0) rectangle (12.10,1.00);
+  \node at (11.75,0.50) {1};
+  \node[below] at (11.75,0) {C};
+  \draw[fill=green!30] (12.30,0) rectangle (13.00,1.00);
+  \node at (12.65,0.50) {1};
+  \node[below] at (12.65,0) {D};
+  \draw[blue!70!black,dashed] (9.40,1) -- (13.20,1);
+  \node at (11.30,-0.75) {index 1.00};
+  \node[anchor=west,text=blue!70!black] at (0,1.25) {fair share = 1};
+\end{tikzpicture}
+\end{figure}
+
+Table~\ref{tab:ch8-jain} puts these values into the formula, one step per column.
+
+\begin{table}[H]
+\caption{The fairness index step by step, for four clients}
+\label{tab:ch8-jain}
+\centering
+\begin{tabular}{lrrrrr}
+\hline
+ & \textbf{Sum of $x$} & \textbf{Squared} & \textbf{Sum of $x^2$} & \textbf{Times 4} & \textbf{Index} \\ \hline\hline
+Greedy client first & 2.67 & 7.11 & 7.11 & 28.44 & $7.11 / 28.44 = 0.25$ \\ \hline
+A quarter for each & 3.33 & 11.11 & 2.89 & 11.56 & $11.11 / 11.56 = 0.96$ \\ \hline
+Max-min fair & 4.00 & 16.00 & 4.00 & 16.00 & $16.00 / 16.00 = 1.00$ \\ \hline
+\end{tabular}
+\end{table}
+
+For example, the sum of $x^2$ in the second row is $1 + 1 + 0.44 + 0.44 = 2.89$. The squares are the reason why the formula works. A large value counts much more when it is squared, so one client that stands out makes the lower part of the fraction large, and the index small. If all $x$ are equal, both parts are equal, and the index is 1.
+
+There is a simple way to read the index: multiply it by the number of clients. $0.25 \times 4 = 1$, as if only one client were served. $0.96 \times 4$ is a little less than 4, so almost all are served fairly.
+
+But the second row is worth another look. Its index is almost perfect, and still only $1 + 2 + 3 + 3 = 9$ of the 12 units were used. C and D wait while 3 units are lost. The index only says how \emph{even} the shares are, so \textbf{always look at the sum as well}. A server that does nothing for anybody is perfectly equal.
+
+\section{A Line for Each Client}
+\label{sec:ch8-lines}
+
+\subsection{First Come, First Served}
+
+A normal queue serves requests in the order of their arrival. That sounds fair, and it is, as long as each client sends about as much as the others. But the queue counts requests, not clients. Whoever sends 500 requests gets 500 places (Figure~\ref{fig:ch8-lines}, top).
+
+The cure is to give every client a line of its own. The worker takes one request from each line in turn, which is called \textbf{round robin} (Figure~\ref{fig:ch8-lines}, bottom). Now the 500 requests of the greedy client stand behind each other, and not in front of everybody else.
+
+\begin{figure}[H]
+\caption{A greedy client (G) and three polite clients (1, 2, 3), with one line and with four}
+\label{fig:ch8-lines}
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+    req/.style={draw,minimum size=0.48cm,inner sep=0pt}]
+  \node[anchor=west,font=\small\bfseries] at (0,1.0) {One line for all};
+  \node[req,fill=red!30] at (4.20,0) {G};
+  \node[req,fill=red!30] at (4.75,0) {G};
+  \node[req,fill=red!30] at (5.30,0) {G};
+  \node[req,fill=red!30] at (5.85,0) {G};
+  \node[req,fill=red!30] at (6.40,0) {G};
+  \node[req,fill=red!30] at (6.95,0) {G};
+  \node[req,fill=red!30] at (7.50,0) {G};
+  \node[req,fill=red!30] at (8.05,0) {G};
+  \node[req,fill=red!30] at (8.60,0) {G};
+  \node at (3.55,0) {\dots};
+  \node[req,fill=green!30] at (2.9,0) {1};
+  \node[req,fill=green!30] at (2.35,0) {2};
+  \node[req,fill=green!30] at (1.8,0) {3};
+  \node[dfn] (w) at (10.6,0) {worker};
+  \draw[->,thick] (8.95,0) -- (w);
+  \node[text=green!40!black] at (2.35,-0.55) {the polite clients come last};
+  \node[anchor=west,font=\small\bfseries] at (0,-1.6) {One line for each client};
+  \node[req,fill=red!30] at (8.05,-2.40) {G};
+  \node[req,fill=red!30] at (7.50,-2.40) {G};
+  \node[req,fill=red!30] at (6.95,-2.40) {G};
+  \node[req,fill=red!30] at (6.40,-2.40) {G};
+  \node[req,fill=red!30] at (5.85,-2.40) {G};
+  \node[req,fill=red!30] at (5.30,-2.40) {G};
+  \node[req,fill=red!30] at (4.75,-2.40) {G};
+  \node[req,fill=red!30] at (4.20,-2.40) {G};
+  \node at (3.55,-2.40) {\dots};
+  \node[req,fill=green!30] at (8.05,-3.02) {1};
+  \node[req,fill=green!30] at (8.05,-3.64) {2};
+  \node[req,fill=green!30] at (8.05,-4.26) {3};
+  \node[dfn] (v) at (10.6,-3.3) {worker};
+  \draw[->] (8.4,-2.40) -- (v.west);
+  \draw[->] (8.4,-3.02) -- (v.west);
+  \draw[->] (8.4,-3.64) -- (v.west);
+  \draw[->] (8.4,-4.26) -- (v.west);
+  \node[align=center] at (10.6,-4.25) {takes one from\\each line in turn};
+\end{tikzpicture}
+\end{figure}
+
+The idea is old. John Nagle, whose algorithm Section~\ref{sec:ch3-options} explained, described it in 1985 in \gls{rfc}~970, for the queues of network switches. Nagle also saw why it changes the behaviour of clients. With one common queue, the best strategy is to send as much as possible. With a line for each client, sending more only makes one's own line longer.
+
+\subsection{The Queue}
+
+Listing~\ref{lst:ch8-fairqueue} is such a queue. It is used in the rest of the chapter.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A queue in which the clients take turns}
+\label{lst:ch8-fairqueue}
+\begin{minted}{java}
+package com.net.ch8;
+
+import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Queue;
+
+/** One waiting line for every client. The clients take turns. */
+final class FairQueue<T> {
+
+    private final Map<String, Queue<T>> lines = new HashMap<>();
+    private final Queue<String> turns = new ArrayDeque<>();    // clients that wait
+    private final int limit;                                   // for each line
+
+    FairQueue(int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("a line needs a place: " + limit);
+        }
+        this.limit = limit;
+    }
+
+    /** Returns false if the line of this client is full. */
+    synchronized boolean offer(String client, T item) {
+        Queue<T> line = lines.get(client);
+        if (line == null) {
+            line = new ArrayDeque<>();
+            lines.put(client, line);
+            turns.add(client);
+        }
+        if (line.size() == limit) {
+            return false;
+        }
+        line.add(item);
+        notify();
+        return true;
+    }
+
+    /** Takes one item from the client whose turn it is. */
+    synchronized T take() throws InterruptedException {
+        while (turns.isEmpty()) {
+            wait();
+        }
+        String client = turns.remove();
+        Queue<T> line = lines.get(client);
+        T item = line.remove();
+        if (line.isEmpty()) {
+            lines.remove(client);                  // no memory for idle clients
+        } else {
+            turns.add(client);                     // back to the end
+        }
+        return item;
+    }
+}
+\end{minted}
+
+How it works:
+\begin{enumerate}
+    \item \texttt{lines} holds a line for each client that has something waiting. \texttt{turns} holds the names of these clients, in the order in which they will be served.
+    \item \texttt{offer} adds a request to the client's line. A new client goes to the end of \texttt{turns}.
+    \item \texttt{take} removes the first name from \texttt{turns} and takes \emph{one} request from that line.
+    \item If the line still has requests, the name goes back to the end. If not, the line is removed. An idle client therefore needs no memory, which matters when there are millions of them.
+\end{enumerate}
+
+Adding and taking need the same short time, no matter how many clients there are. Nothing has to be searched.
+
+\subsection{Measured}
+
+In Listing~\ref{lst:ch8-onegreedy}, one client sends 500 requests at once. Immediately after that, nine polite clients send one request each. The program uses \texttt{FairQueue} in both cases. For ``one line for all'', it simply gives all clients the same name.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{One greedy client and nine polite ones}
+\label{lst:ch8-onegreedy}
+\begin{minted}{java}
+package com.net.ch8;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/** One client sends 500 requests at once, then nine others send one each. */
+public class OneGreedy {
+
+    public static void main(String[] args) throws Exception {
+        for (int limit : new int[] {1_000, 100}) {
+            System.out.println("a line has " + limit + " places");
+            run("one line for all", false, limit);
+            run("one line for each", true, limit);
+        }
+    }
+
+    static void run(String name, boolean fair, int limit) throws Exception {
+        FairQueue<Runnable> queue = new FairQueue<>(limit);
+        Thread worker = Thread.ofPlatform().daemon().start(() -> work(queue));
+
+        for (int i = 0; i < 500; i++) {
+            queue.offer(fair ? "greedy" : "all", () -> { });
+        }
+        long start = System.nanoTime();
+        CountDownLatch done = new CountDownLatch(9);
+        AtomicInteger refused = new AtomicInteger();
+        for (int i = 1; i <= 9; i++) {
+            if (!queue.offer(fair ? "polite " + i : "all", done::countDown)) {
+                refused.incrementAndGet();
+                done.countDown();
+            }
+        }
+        done.await();
+        long ms = (System.nanoTime() - start) / 1_000_000;
+        System.out.printf(
+                "  %-18s polite clients: %d refused, the last waited %d ms%n",
+                name, refused.get(), ms);
+        worker.interrupt();
+    }
+
+    static void work(FairQueue<Runnable> queue) {
+        try {
+            while (true) {
+                Thread.sleep(1);                   // the work for one request
+                queue.take().run();
+            }
+        } catch (InterruptedException e) {
+            // the measurement is over
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of OneGreedy (Java 25.0.5.1, macOS)}
+\label{lst:ch8-onegreedy-output}
+\begin{minted}[linenos=false]{text}
+a line has 1000 places
+  one line for all   polite clients: 0 refused, the last waited 654 ms
+  one line for each  polite clients: 0 refused, the last waited 12 ms
+a line has 100 places
+  one line for all   polite clients: 9 refused, the last waited 0 ms
+  one line for each  polite clients: 0 refused, the last waited 12 ms
+\end{minted}
+\end{listing}
+
+Figure~\ref{fig:ch8-wait} shows the result. With one line, the polite clients waited for all 500 requests of the greedy one. With a line for each client, all nine were served in the first round.
+
+\begin{figure}[H]
+\caption{The same 509 requests, with one line and with a line for each client (measured)}
+\label{fig:ch8-wait}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=west,font=\small\bfseries] at (0,0.75) {Long lines: how long the last polite client waits};
+  \node[anchor=east] at (-0.1,0.00) {one line for all};
+  \draw[fill=red!30] (0,-0.20) rectangle (8.00,0.20) node[right,yshift=-0.2cm] {654~ms};
+  \node[anchor=east] at (-0.1,-0.62) {one line for each};
+  \draw[fill=green!30] (0,-0.82) rectangle (0.15,-0.42) node[right,yshift=-0.2cm] {12~ms};
+  \node[anchor=west,font=\small\bfseries] at (0,-1.55) {Lines with 100 places: what happens to the nine polite clients};
+  \node[anchor=east] at (-0.1,-2.30) {one line for all};
+  \node[draw,minimum width=0.8cm,minimum height=0.4cm,inner sep=0pt,fill=red!30] at (0.40,-2.30) {};
+  \node[draw,minimum width=0.8cm,minimum height=0.4cm,inner sep=0pt,fill=red!30] at (1.28,-2.30) {};
+  \node[draw,minimum width=0.8cm,minimum height=0.4cm,inner sep=0pt,fill=red!30] at (2.16,-2.30) {};
+  \node[draw,minimum width=0.8cm,minimum height=0.4cm,inner sep=0pt,fill=red!30] at (3.04,-2.30) {};
+  \node[draw,minimum width=0.8cm,minimum height=0.4cm,inner sep=0pt,fill=red!30] at (3.92,-2.30) {};
+  \node[draw,minimum width=0.8cm,minimum height=0.4cm,inner sep=0pt,fill=red!30] at (4.80,-2.30) {};
+  \node[draw,minimum width=0.8cm,minimum height=0.4cm,inner sep=0pt,fill=red!30] at (5.68,-2.30) {};
+  \node[draw,minimum width=0.8cm,minimum height=0.4cm,inner sep=0pt,fill=red!30] at (6.56,-2.30) {};
+  \node[draw,minimum width=0.8cm,minimum height=0.4cm,inner sep=0pt,fill=red!30] at (7.44,-2.30) {};
+  \node[anchor=west] at (8.1,-2.30) {all refused};
+  \node[anchor=east] at (-0.1,-2.92) {one line for each};
+  \node[draw,minimum width=0.8cm,minimum height=0.4cm,inner sep=0pt,fill=green!30] at (0.40,-2.92) {};
+  \node[draw,minimum width=0.8cm,minimum height=0.4cm,inner sep=0pt,fill=green!30] at (1.28,-2.92) {};
+  \node[draw,minimum width=0.8cm,minimum height=0.4cm,inner sep=0pt,fill=green!30] at (2.16,-2.92) {};
+  \node[draw,minimum width=0.8cm,minimum height=0.4cm,inner sep=0pt,fill=green!30] at (3.04,-2.92) {};
+  \node[draw,minimum width=0.8cm,minimum height=0.4cm,inner sep=0pt,fill=green!30] at (3.92,-2.92) {};
+  \node[draw,minimum width=0.8cm,minimum height=0.4cm,inner sep=0pt,fill=green!30] at (4.80,-2.92) {};
+  \node[draw,minimum width=0.8cm,minimum height=0.4cm,inner sep=0pt,fill=green!30] at (5.68,-2.92) {};
+  \node[draw,minimum width=0.8cm,minimum height=0.4cm,inner sep=0pt,fill=green!30] at (6.56,-2.92) {};
+  \node[draw,minimum width=0.8cm,minimum height=0.4cm,inner sep=0pt,fill=green!30] at (7.44,-2.92) {};
+  \node[anchor=west] at (8.1,-2.92) {all served};
+\end{tikzpicture}
+\end{figure}
+
+The lower half shows a second effect, which is even more important. A queue must have a limit, or it fills the memory (Section~\ref{sec:ch6-threads}). But \emph{who is refused} when it is full? With one line, the greedy client has taken all 100 places, and the nine polite clients are sent away. With a line for each client, the limit counts for each line. The greedy client loses 400 of its 500 requests, and the others do not notice anything.
+
+Both runs did the same amount of work in the same time. Fairness did not make the server faster. It decided who has to wait.
+
+\section{Turns of the Same Size}
+\label{sec:ch8-size}
+
+\subsection{Counting Bytes Instead of Messages}
+
+Round robin gives each client the same number of \emph{messages}. But messages have different sizes. If A sends messages of 1500~bytes and C sends messages of 100~bytes, then A gets fifteen times as much of the line, although both take turns politely. The same holds for a request that needs 200~ms and one that needs 1~ms.
+
+\textbf{\gls{drr}}, published by M.~Shreedhar and George Varghese in 1995, solves this with a small savings account for each client (Figure~\ref{fig:ch8-deficit}):
+\begin{enumerate}
+    \item In each turn, a client gets the same credit, for example 500~bytes.
+    \item It sends messages as long as its credit covers the next one, and pays for each.
+    \item What is left is saved for its next turn. If its line is empty, the credit is deleted, so nobody can save for a year and then send everything at once.
+\end{enumerate}
+
+\begin{figure}[H]
+\caption{Three rounds of deficit round robin: every client gets 500 bytes of credit in each turn}
+\label{fig:ch8-deficit}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[font=\small\bfseries] at (1.65,0.75) {round 1};
+  \node[font=\small\bfseries] at (6.15,0.75) {round 2};
+  \node[font=\small\bfseries] at (10.65,0.75) {round 3};
+  \node[anchor=east,align=right] at (-0.2,0.00) {client A\\1500 bytes each};
+  \draw[fill=yellow!30,dashed] (0.000,-0.20) rectangle (1.100,0.20);
+  \node[anchor=west,font=\tiny] at (-0.08,-0.38) {saves 500};
+  \draw[fill=yellow!30,dashed] (4.500,-0.20) rectangle (6.700,0.20);
+  \node[anchor=west,font=\tiny] at (4.42,-0.38) {saves 1000};
+  \draw[fill=green!30] (9.000,-0.20) rectangle (12.300,0.20);
+  \node[anchor=west,font=\tiny] at (8.92,-0.38) {sends 1500, saves 0};
+  \node[anchor=east,align=right] at (-0.2,-1.15) {client B\\500 bytes each};
+  \draw[fill=green!30] (0.000,-1.35) rectangle (1.100,-0.95);
+  \node[anchor=west,font=\tiny] at (-0.08,-1.53) {sends 500, saves 0};
+  \draw[fill=green!30] (4.500,-1.35) rectangle (5.600,-0.95);
+  \node[anchor=west,font=\tiny] at (4.42,-1.53) {sends 500, saves 0};
+  \draw[fill=green!30] (9.000,-1.35) rectangle (10.100,-0.95);
+  \node[anchor=west,font=\tiny] at (8.92,-1.53) {sends 500, saves 0};
+  \node[anchor=east,align=right] at (-0.2,-2.30) {client C\\100 bytes each};
+  \draw[fill=green!30] (0.000,-2.50) rectangle (0.220,-2.10);
+  \draw[fill=green!30] (0.220,-2.50) rectangle (0.440,-2.10);
+  \draw[fill=green!30] (0.440,-2.50) rectangle (0.660,-2.10);
+  \draw[fill=green!30] (0.660,-2.50) rectangle (0.880,-2.10);
+  \draw[fill=green!30] (0.880,-2.50) rectangle (1.100,-2.10);
+  \node[anchor=west,font=\tiny] at (-0.08,-2.68) {sends 500, saves 0};
+  \draw[fill=green!30] (4.500,-2.50) rectangle (4.720,-2.10);
+  \draw[fill=green!30] (4.720,-2.50) rectangle (4.940,-2.10);
+  \draw[fill=green!30] (4.940,-2.50) rectangle (5.160,-2.10);
+  \draw[fill=green!30] (5.160,-2.50) rectangle (5.380,-2.10);
+  \draw[fill=green!30] (5.380,-2.50) rectangle (5.600,-2.10);
+  \node[anchor=west,font=\tiny] at (4.42,-2.68) {sends 500, saves 0};
+  \draw[fill=green!30] (9.000,-2.50) rectangle (9.220,-2.10);
+  \draw[fill=green!30] (9.220,-2.50) rectangle (9.440,-2.10);
+  \draw[fill=green!30] (9.440,-2.50) rectangle (9.660,-2.10);
+  \draw[fill=green!30] (9.660,-2.50) rectangle (9.880,-2.10);
+  \draw[fill=green!30] (9.880,-2.50) rectangle (10.100,-2.10);
+  \node[anchor=west,font=\tiny] at (8.92,-2.68) {sends 500, saves 0};
+  \draw[gray!50] (3.95,0.9) -- (3.95,-2.8);
+  \draw[gray!50] (8.45,0.9) -- (8.45,-2.8);
+  \draw[fill=green!30] (1.2,-3.35) rectangle (1.6,-3.1) node[right,yshift=-0.12cm] {message sent};
+  \draw[fill=yellow!30,dashed] (5.2,-3.35) rectangle (5.6,-3.1) node[right,yshift=-0.12cm] {credit saved for the next turn};
+\end{tikzpicture}
+\end{figure}
+
+In the figure, client A must save for three rounds until it can afford one message. After these three rounds, each client has sent exactly 1500~bytes. Listing~\ref{lst:ch8-deficit} does the same for 3000 rounds. All three clients always have messages waiting, so the third rule is not needed here.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Round robin by messages and by bytes}
+\label{lst:ch8-deficit}
+\begin{minted}{java}
+package com.net.ch8;
+
+import java.util.List;
+
+/** Three clients always have messages waiting, but of different sizes. */
+public class Deficit {
+
+    static final class Client {
+        final int size;                            // bytes in each message
+        final int weight;
+        int credit;
+        long sent;
+
+        Client(int size, int weight) {
+            this.size = size;
+            this.weight = weight;
+        }
+    }
+
+    public static void main(String[] args) {
+        run("one message per turn", 0, 1);
+        run("500 bytes per turn", 500, 1);
+        run("C has weight 2", 500, 2);
+    }
+
+    static void run(String name, int quantum, int weightOfC) {
+        List<Client> clients = List.of(
+                new Client(1500, 1), new Client(500, 1), new Client(100, weightOfC));
+        for (int round = 0; round < 3_000; round++) {
+            for (Client c : clients) {
+                if (quantum == 0) {
+                    c.sent += c.size;
+                } else {
+                    turn(c, quantum * c.weight);
+                }
+            }
+        }
+        long all = clients.stream().mapToLong(c -> c.sent).sum();
+        System.out.printf("%-22s", name);
+        for (int i = 0; i < 3; i++) {
+            double share = 100.0 * clients.get(i).sent / all;
+            System.out.printf("  %c %4.1f %%", 'A' + i, share);
+        }
+        System.out.println();
+    }
+
+    /** Deficit round robin: what is not used now is saved for the next turn. */
+    static void turn(Client c, int quantum) {
+        c.credit += quantum;
+        while (c.credit >= c.size) {
+            c.credit -= c.size;
+            c.sent += c.size;                      // sends one message
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of Deficit (Java 25.0.5.1)}
+\label{lst:ch8-deficit-output}
+\begin{minted}[linenos=false]{text}
+one message per turn    A 71.4 %  B 23.8 %  C  4.8 %
+500 bytes per turn      A 33.3 %  B 33.3 %  C 33.3 %
+C has weight 2          A 25.0 %  B 25.0 %  C 50.0 %
+\end{minted}
+\end{listing}
+
+Figure~\ref{fig:ch8-sizes} shows the shares. Counted by messages, client A gets 71\,\% of the line. Counted by bytes, each client gets a third.
+
+\begin{figure}[H]
+\caption{Shares of the bytes sent, with messages of 1500 (A), 500 (B) and 100 bytes (C)}
+\label{fig:ch8-sizes}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east] at (-0.1,0.00) {one message per turn};
+  \draw[fill=red!30] (0.00,-0.25) rectangle (7.14,0.25);
+  \node at (3.57,0.00) {A: 71\,\%};
+  \draw[fill=blue!20] (7.14,-0.25) rectangle (9.52,0.25);
+  \node at (8.33,0.00) {B: 24\,\%};
+  \draw[fill=green!30] (9.52,-0.25) rectangle (10.00,0.25);
+  \node at (9.76,0.00) {C};
+  \node[anchor=east] at (-0.1,-0.80) {500 bytes per turn};
+  \draw[fill=red!30] (0.00,-1.05) rectangle (3.33,-0.55);
+  \node at (1.67,-0.80) {A: 33\,\%};
+  \draw[fill=blue!20] (3.33,-1.05) rectangle (6.66,-0.55);
+  \node at (5.00,-0.80) {B: 33\,\%};
+  \draw[fill=green!30] (6.66,-1.05) rectangle (9.99,-0.55);
+  \node at (8.32,-0.80) {C: 33\,\%};
+  \node[anchor=east] at (-0.1,-1.60) {C has weight 2};
+  \draw[fill=red!30] (0.00,-1.85) rectangle (2.50,-1.35);
+  \node at (1.25,-1.60) {A: 25\,\%};
+  \draw[fill=blue!20] (2.50,-1.85) rectangle (5.00,-1.35);
+  \node at (3.75,-1.60) {B: 25\,\%};
+  \draw[fill=green!30] (5.00,-1.85) rectangle (10.00,-1.35);
+  \node at (7.50,-1.60) {C: 50\,\%};
+\end{tikzpicture}
+\end{figure}
+
+The credit per turn should be at least as large as the largest message, 1500~bytes here. Then every client can send something in each turn, and the server never visits a client in vain. The small credit in the example only makes the steps visible.
+
+The ``bytes'' can be anything that is scarce: milliseconds of processor time, rows of a database, or money. For requests, the cost is often known only \emph{after} the work. Then let the credit go below zero, and the client waits until its next turns have paid the debt.
+
+\subsection{Weights and Priorities}
+
+The third line of the output gives client C the weight 2. It gets twice the credit in each turn, and so twice the share. This is how a server treats clients differently on purpose, for example those who pay more.
+
+There is a second way, a \textbf{strict priority}: serve the important clients first, and the others when nothing important is waiting. It looks similar, but it is dangerous (Figure~\ref{fig:ch8-priority}). If the important clients always have work waiting, the others are never served. This is called \textbf{starvation}.
+
+\begin{figure}[H]
+\caption{Paying clients (P) always have work waiting. When is a free client (F) served?}
+\label{fig:ch8-priority}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east,align=right] at (-0.15,0.00) {strict priority};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (0.30,0.00) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (0.92,0.00) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (1.54,0.00) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (2.16,0.00) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (2.78,0.00) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (3.40,0.00) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (4.02,0.00) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (4.64,0.00) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (5.26,0.00) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (5.88,0.00) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (6.50,0.00) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (7.12,0.00) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (7.74,0.00) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (8.36,0.00) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (8.98,0.00) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (9.60,0.00) {P};
+  \node[anchor=east,align=right] at (-0.15,-0.85) {weights 3 to 1};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (0.30,-0.85) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (0.92,-0.85) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (1.54,-0.85) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=green!30] at (2.16,-0.85) {F};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (2.78,-0.85) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (3.40,-0.85) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (4.02,-0.85) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=green!30] at (4.64,-0.85) {F};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (5.26,-0.85) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (5.88,-0.85) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (6.50,-0.85) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=green!30] at (7.12,-0.85) {F};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (7.74,-0.85) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (8.36,-0.85) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (8.98,-0.85) {P};
+  \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=green!30] at (9.60,-0.85) {F};
+  \node[anchor=west,text=red!70!black] at (10.1,0) {F waits forever};
+  \node[anchor=west,text=green!40!black] at (10.1,-0.85) {F gets a quarter};
+  \draw[->] (0,-1.4) -- (10,-1.4) node[below left] {time};
+\end{tikzpicture}
+\end{figure}
+
+With weights nobody starves, since every weight above zero gives a share. Keep strict priority for the few messages that are both rare and urgent, such as a heartbeat (Section~\ref{sec:ch3-keepalive}) or the command to stop.
+
+\section{A Fair Event Loop}
+\label{sec:ch8-loop}
+
+An event loop serves all its connections with one thread (Section~\ref{sec:ch5-echo}). So the question is how long one connection may keep it. There are two ways to write the reading part:
+\begin{itemize}
+    \item \textbf{Read until the socket is empty,} then go to the next connection. This looks efficient.
+    \item \textbf{Read once,} then go to the next connection. If something is left, the selector reports it again in the next round.
+\end{itemize}
+
+Figure~\ref{fig:ch8-turnloop} shows the difference when one client never stops sending. In the first case the socket is hardly ever empty, because new bytes arrive while the loop is working on the old ones.
+
+\begin{figure}[H]
+\caption{One event loop, a greedy client (G) that never stops sending, and a polite client (P)}
+\label{fig:ch8-turnloop}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=west,font=\small\bfseries] at (-0.2,0.85) {Read until the socket is empty};
+  \draw[gray] (0,0) -- (12.4,0);
+  \draw[fill=red!30] (0.3,-0.22) rectangle (10.4,0.22);
+  \node at (5.35,0) {G, G, G, \dots{} new bytes arrive faster than the loop reads them};
+  \draw[fill=green!35] (10.4,-0.22) rectangle (10.9,0.22);
+  \node at (10.65,0) {P};
+  \draw[->,green!40!black] (1.2,-0.9) node[below] {P asks} -- (1.2,-0.27);
+  \draw[<->] (1.2,-0.55) -- (10.65,-0.55) node[midway,below] {P waits until G makes a pause};
+  \node[anchor=west,font=\small\bfseries] at (-0.2,-2.0) {Read once, then the next connection};
+  \draw[gray] (0,-2.85) -- (12.4,-2.85);
+  \draw[fill=red!30] (0.30,-3.07) rectangle (1.20,-2.63);
+  \node at (0.75,-2.85) {G};
+  \draw[fill=red!30] (1.70,-3.07) rectangle (2.60,-2.63);
+  \node at (2.15,-2.85) {G};
+  \draw[fill=red!30] (2.60,-3.07) rectangle (3.50,-2.63);
+  \node at (3.05,-2.85) {G};
+  \draw[fill=red!30] (3.50,-3.07) rectangle (4.40,-2.63);
+  \node at (3.95,-2.85) {G};
+  \draw[fill=red!30] (4.40,-3.07) rectangle (5.30,-2.63);
+  \node at (4.85,-2.85) {G};
+  \draw[fill=red!30] (5.30,-3.07) rectangle (6.20,-2.63);
+  \node at (5.75,-2.85) {G};
+  \draw[fill=red!30] (6.70,-3.07) rectangle (7.60,-2.63);
+  \node at (7.15,-2.85) {G};
+  \draw[fill=red!30] (7.60,-3.07) rectangle (8.50,-2.63);
+  \node at (8.05,-2.85) {G};
+  \draw[fill=red!30] (8.50,-3.07) rectangle (9.40,-2.63);
+  \node at (8.95,-2.85) {G};
+  \draw[fill=green!35] (1.2,-3.07) rectangle (1.7,-2.63);
+  \node at (1.45,-2.85) {P};
+  \draw[fill=green!35] (6.2,-3.07) rectangle (6.7,-2.63);
+  \node at (6.45,-2.85) {P};
+  \draw[->,green!40!black] (0.8,-3.75) node[below] {P asks} -- (0.8,-3.12);
+  \draw[->,green!40!black] (5.6,-3.75) node[below] {P asks again} -- (5.6,-3.12);
+  \draw[->] (0,-4.4) -- (12.4,-4.4) node[below left] {time};
+\end{tikzpicture}
+\end{figure}
+
+Listing~\ref{lst:ch8-turnloop} can do both. The variable \texttt{untilEmpty} decides. The work is a checksum of the received bytes.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{An event loop with a fair and an unfair way of reading}
+\label{lst:ch8-turnloop}
+\begin{minted}{java}
+package com.net.ch8;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.util.zip.CRC32;
+
+/** An event loop that reads from each connection once, or until it is empty. */
+final class TurnLoop {
+
+    final ServerSocketChannel listener = ServerSocketChannel.open();
+    private final Selector selector = Selector.open();
+    private final ByteBuffer buffer = ByteBuffer.allocateDirect(64 * 1024);
+    private final CRC32 checksum = new CRC32();
+    private final boolean untilEmpty;
+
+    TurnLoop(boolean untilEmpty) throws IOException {
+        this.untilEmpty = untilEmpty;
+        listener.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+        listener.configureBlocking(false);
+        listener.register(selector, SelectionKey.OP_ACCEPT);
+        Thread.ofPlatform().daemon().start(this::run);
+    }
+
+    private void run() {
+        try {
+            while (true) {
+                selector.select(this::handle);
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private void handle(SelectionKey key) {
+        try {
+            if (key.isAcceptable()) {
+                SocketChannel client = listener.accept();
+                client.configureBlocking(false);
+                client.register(selector, SelectionKey.OP_READ);
+                return;
+            }
+            SocketChannel client = (SocketChannel) key.channel();
+            int n;
+            do {
+                n = client.read(buffer.clear());
+                if (n > 0) {
+                    answer(client, n);
+                }
+            } while (untilEmpty && n > 0);
+            if (n < 0) {
+                client.close();
+            }
+        } catch (IOException e) {
+            if (key.channel() instanceof SocketChannel broken) {
+                close(broken);
+            }
+        }
+    }
+
+    private static void close(SocketChannel client) {
+        try {
+            client.close();                      // also cancels its key
+        } catch (IOException e) {
+            // it is gone either way
+        }
+    }
+
+    /** Computes a checksum. A block that ends with '?' gets one byte back. */
+    private void answer(SocketChannel client, int n) throws IOException {
+        checksum.update(buffer.flip());
+        if (buffer.get(n - 1) == '?') {
+            client.write(ByteBuffer.wrap(new byte[] {'!'}));
+        }
+    }
+}
+\end{minted}
+
+The important part is the \texttt{do}/\texttt{while} loop in \texttt{handle}. In the fair version it runs exactly once, and reads at most 64~KiB, the size of the buffer. This size is the longest turn that a client can get.
+
+In Listing~\ref{lst:ch8-turnlooptest}, a greedy client sends without a pause. A polite client asks 100 times for one byte, and measures how long the answer takes.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A polite client next to a greedy one}
+\label{lst:ch8-turnlooptest}
+\begin{minted}{java}
+package com.net.ch8;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.util.Arrays;
+
+/** A polite client asks 100 times while a greedy one sends without a pause. */
+public class TurnLoopTest {
+
+    public static void main(String[] args) throws Exception {
+        ask("read once per turn", new TurnLoop(false));
+        ask("read until empty", new TurnLoop(true));
+    }
+
+    static void ask(String name, TurnLoop server) throws Exception {
+        InetSocketAddress address =
+                (InetSocketAddress) server.listener.getLocalAddress();
+        try (Socket polite = connect(address); Socket greedy = connect(address)) {
+            Thread.ofPlatform().daemon().start(() -> flood(greedy));
+            Thread.sleep(200);
+            polite.setSoTimeout(3_000);
+            double[] ms = new double[100];
+            for (int i = 0; i < ms.length; i++) {
+                long start = System.nanoTime();
+                polite.getOutputStream().write('?');
+                polite.getInputStream().read();
+                ms[i] = (System.nanoTime() - start) / 1e6;
+                Thread.sleep(5);
+            }
+            Arrays.sort(ms);
+            System.out.printf("%-20s median %.2f ms, slowest %.2f ms%n",
+                    name, ms[50], ms[99]);
+        } catch (SocketTimeoutException e) {
+            System.out.printf("%-20s no answer within 3 seconds%n", name);
+        }
+    }
+
+    static Socket connect(InetSocketAddress address) throws IOException {
+        Socket s = new Socket(address.getAddress(), address.getPort());
+        s.setTcpNoDelay(true);
+        return s;
+    }
+
+    static void flood(Socket greedy) {
+        try {
+            while (true) {
+                greedy.getOutputStream().write(new byte[256 * 1024]);
+            }
+        } catch (IOException e) {
+            // the measurement is over
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of TurnLoopTest (Java 25.0.5.1, macOS)}
+\label{lst:ch8-turnlooptest-output}
+\begin{minted}[linenos=false]{text}
+read once per turn   median 0.14 ms, slowest 2.66 ms
+read until empty     median 3.79 ms, slowest 239.45 ms
+\end{minted}
+\end{listing}
+
+With one read per turn, the slowest of the 100 answers needed less than 3~ms. With ``read until empty'', the slowest needed 239~ms, almost a hundred times as long. How long the polite client waits is pure chance: it must hope that the socket of the greedy one is empty for a moment. In three other runs, the slowest answer needed 393 and 652~ms, and once there was no answer within three seconds.
+
+The rule holds for everything that a loop does for one connection: \textbf{limit each turn}. Limit the bytes read, the messages handled and the bytes written. Chapter~\ref{sec:ch5-nio} followed this rule without a measurement. Here is the reason.
+
+\section{Rate Limits}
+\label{sec:ch8-rate}
+
+\subsection{The Token Bucket}
+
+Fair turns share out what is there. Sometimes you want a fixed limit instead: this client may send ten requests per second, and not more, even if the server is idle. The usual tool is the \textbf{token bucket} (Figure~\ref{fig:ch8-bucket}). Tokens fall into the bucket at a fixed rate. Each request takes one out. If the bucket is empty, the request is refused or has to wait. If the bucket is full, further tokens are lost.
+
+\begin{figure}[H]
+\caption{A token bucket: each request must take a token}
+\label{fig:ch8-bucket}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[thick] (0,0) -- (0.3,-2.2) -- (2.7,-2.2) -- (3,0);
+  \fill[blue!12] (0.143,-1.05) -- (0.3,-2.2) -- (2.7,-2.2) -- (2.857,-1.05) -- cycle;
+  \draw[thick] (0,0) -- (0.3,-2.2) -- (2.7,-2.2) -- (3,0);
+  \foreach \x/\y in {0.75/-1.85,1.5/-1.85,2.25/-1.85,1.1/-1.4,1.9/-1.4} \node[draw,circle,fill=yellow!50,minimum size=0.36cm,inner sep=0pt] at (\x,\y) {};
+  \draw[->,thick] (1.5,1.1) -- (1.5,0.15);
+  \node[anchor=west] at (1.7,0.75) {10 new tokens per second};
+  \draw[<->] (3.3,0) -- (3.3,-2.2) node[midway,right,align=left] {size: at most 5 tokens;\\the rest is lost};
+  \draw[->,thick] (1.5,-2.2) -- (1.5,-3.0);
+  \node[dfn] (c) at (1.5,-3.45) {token there?};
+  \node[dgray] (q) at (-2.6,-3.45) {request};
+  \draw[->,thick] (q) -- (c);
+  \node[ddata] (y) at (6.0,-3.0) {accepted};
+  \node[dbox,fill=red!25] (n) at (6.0,-4.1) {refused, or waits};
+  \draw[->,thick] (c.east) -- node[above,sloped] {yes} (y.west);
+  \draw[->,thick] (c.east) -- node[below,sloped] {no} (n.west);
+\end{tikzpicture}
+\end{figure}
+
+So there are two settings with different meanings:
+\begin{itemize}
+    \item the \textbf{rate} says how many requests are allowed in the long run;
+    \item the \textbf{size} says how many may come at once after a quiet time.
+\end{itemize}
+
+The size matters because real clients come in bursts. Opening one page may cause eight requests at the same moment, and then nothing for a minute. A limit without a reserve would refuse most of them.
+
+Listing~\ref{lst:ch8-tokenbucket} needs no thread and no timer that drops tokens into the bucket. When somebody asks, it calculates how many tokens have arrived since the last time.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A token bucket without a timer}
+\label{lst:ch8-tokenbucket}
+\begin{minted}{java}
+package com.net.ch8;
+
+/** Holds up to size tokens and gets rate new ones per second. */
+final class TokenBucket {
+
+    private final double rate, size;
+    private double tokens;
+    private long last;                             // time of the last refill
+
+    TokenBucket(double rate, double size, long now) {
+        this.rate = rate;
+        this.size = size;
+        tokens = size;                             // starts full
+        last = now;
+    }
+
+    /** Takes n tokens, or nothing if there are not enough. */
+    synchronized boolean tryTake(int n, long now) {
+        refill(now);
+        if (tokens < n) {
+            return false;
+        }
+        tokens -= n;
+        return true;
+    }
+
+    /** Always takes n tokens. Returns how many nanoseconds the caller must wait. */
+    synchronized long take(int n, long now) {
+        refill(now);
+        tokens -= n;                               // may go below zero: a debt
+        return tokens >= 0 ? 0 : (long) (-tokens / rate * 1e9);
+    }
+
+    private void refill(long now) {
+        tokens = Math.min(size, tokens + (now - last) / 1e9 * rate);
+        last = now;
+    }
+
+    synchronized double level() {
+        return tokens;
+    }
+}
+\end{minted}
+
+Two details make the class easy to use and to test. The current time is a parameter, so a test does not have to wait. And there are two ways to take: \texttt{tryTake} refuses, while \texttt{take} always succeeds and tells the caller how long it must wait.
+
+Listing~\ref{lst:ch8-bucketdemo} sends bursts to a bucket with 10 tokens per second and a size of 5.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Bursts and a steady flow}
+\label{lst:ch8-bucketdemo}
+\begin{minted}{java}
+package com.net.ch8;
+
+/** 10 tokens per second, at most 5 saved. The clock is only simulated. */
+public class BucketDemo {
+
+    public static void main(String[] args) {
+        TokenBucket bucket = new TokenBucket(10, 5, 0);
+        System.out.println(" time  requests  accepted  tokens left");
+        int[] requests = {8, 2, 2, 1, 1, 0, 0, 0, 0, 8, 1, 0};   // every 100 ms
+        for (int i = 0; i < requests.length; i++) {
+            long now = i * 100_000_000L;
+            int accepted = 0;
+            for (int r = 0; r < requests[i]; r++) {
+                if (bucket.tryTake(1, now)) {
+                    accepted++;
+                }
+            }
+            bucket.tryTake(0, now);                // only refills
+            System.out.printf("%.1f s  %8d  %8d  %11.0f%n",
+                    i / 10.0, requests[i], accepted, bucket.level());
+        }
+    }
+}
+\end{minted}
+
+The call \texttt{tryTake(0, now)} takes nothing. It only brings the number of tokens up to date before it is printed.
+
+\begin{listing}[H]
+\caption{Output of BucketDemo (Java 25.0.5.1)}
+\label{lst:ch8-bucketdemo-output}
+\begin{minted}[linenos=false]{text}
+ time  requests  accepted  tokens left
+0.0 s         8         5            0
+0.1 s         2         1            0
+0.2 s         2         1            0
+0.3 s         1         1            0
+0.4 s         1         1            0
+0.5 s         0         0            1
+0.6 s         0         0            2
+0.7 s         0         0            3
+0.8 s         0         0            4
+0.9 s         8         5            0
+1.0 s         1         1            0
+1.1 s         0         0            1
+\end{minted}
+\end{listing}
+
+Figure~\ref{fig:ch8-level} shows the same numbers as a picture. Of the first eight requests, five are accepted, because the bucket was full. Then one token arrives every 100~ms, and exactly one request passes. During the rest between 0.5 and 0.8~seconds the bucket fills up slowly, and the next burst can use what was saved.
+
+\begin{figure}[H]
+\caption{A burst, a steady flow, a rest and a second burst (from Listing~\ref{lst:ch8-bucketdemo-output})}
+\label{fig:ch8-level}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[->] (0,0) -- (12.6,0) node[below=12pt,anchor=north east] {seconds};
+  \draw[->] (0,0) -- (0,3.4) node[above] {requests};
+  \draw (-0.07,0.00) -- (0.07,0.00) node[left=5pt] {0};
+  \draw (-0.07,0.76) -- (0.07,0.76) node[left=5pt] {2};
+  \draw (-0.07,1.52) -- (0.07,1.52) node[left=5pt] {4};
+  \draw (-0.07,2.28) -- (0.07,2.28) node[left=5pt] {6};
+  \draw (-0.07,3.04) -- (0.07,3.04) node[left=5pt] {8};
+  \draw[fill=green!30] (0.35,0) rectangle (0.85,1.90);
+  \draw[fill=red!30] (0.35,1.90) rectangle (0.85,3.04);
+  \node[below] at (0.60,-0.02) {0.0};
+  \draw[fill=green!30] (1.35,0) rectangle (1.85,0.38);
+  \draw[fill=red!30] (1.35,0.38) rectangle (1.85,0.76);
+  \node[below] at (1.60,-0.02) {0.1};
+  \draw[fill=green!30] (2.35,0) rectangle (2.85,0.38);
+  \draw[fill=red!30] (2.35,0.38) rectangle (2.85,0.76);
+  \node[below] at (2.60,-0.02) {0.2};
+  \draw[fill=green!30] (3.35,0) rectangle (3.85,0.38);
+  \node[below] at (3.60,-0.02) {0.3};
+  \draw[fill=green!30] (4.35,0) rectangle (4.85,0.38);
+  \node[below] at (4.60,-0.02) {0.4};
+  \node[below] at (5.60,-0.02) {0.5};
+  \node[below] at (6.60,-0.02) {0.6};
+  \node[below] at (7.60,-0.02) {0.7};
+  \node[below] at (8.60,-0.02) {0.8};
+  \draw[fill=green!30] (9.35,0) rectangle (9.85,1.90);
+  \draw[fill=red!30] (9.35,1.90) rectangle (9.85,3.04);
+  \node[below] at (9.60,-0.02) {0.9};
+  \draw[fill=green!30] (10.35,0) rectangle (10.85,0.38);
+  \node[below] at (10.60,-0.02) {1.0};
+  \node[below] at (11.60,-0.02) {1.1};
+  \draw[blue!70!black,very thick] (0.60,0.00) -- (1.60,0.00) -- (2.60,0.00) -- (3.60,0.00) -- (4.60,0.00) -- (5.60,0.38) -- (6.60,0.76) -- (7.60,1.14) -- (8.60,1.52) -- (9.60,0.00) -- (10.60,0.00) -- (11.60,0.38);
+  \node[text=blue!70!black,anchor=south east] at (8.1,1.65) {tokens left};
+  \draw[fill=green!30] (2.2,2.75) rectangle (2.6,3.0) node[right,yshift=-0.12cm] {accepted};
+  \draw[fill=red!30] (4.6,2.75) rectangle (5.0,3.0) node[right,yshift=-0.12cm] {refused};
+\end{tikzpicture}
+\end{figure}
+
+\subsection{Refuse or Slow Down?}
+
+What should happen to a client that is too fast? \emph{Refusing} is quick and clear, but the protocol needs an answer for it, such as the \texttt{BUSY} of Section~\ref{sec:ch6-async}, and the client must understand it. Otherwise it tries again at once, and makes everything worse (Section~\ref{sec:ch7-retry}).
+
+For a stream of bytes there is a quieter way: \textbf{read more slowly}. Figure~\ref{fig:ch8-throttle} shows what happens then. The receive buffer fills up, \gls{tcp} closes the window, and the client's \texttt{write} blocks. This is the back-pressure of Section~\ref{sec:ch4-backpressure}, used on purpose. The client does not have to know anything about it.
+
+\begin{figure}[H]
+\caption{How a server slows down a client by reading more slowly}
+\label{fig:ch8-throttle}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dgray] (s) at (0,0) {greedy client\\\texttt{write}};
+  \node[ddata] (k) at (4.4,0) {receive buffer\\of the server};
+  \node[dfn] (r) at (8.6,0) {reading\\thread};
+  \node[dkey] (t) at (12.2,0) {token\\bucket};
+  \draw[->,thick] (s) -- node[above] {bytes} (k);
+  \draw[->,thick] (k) -- node[above] {\texttt{read}} (r);
+  \draw[->,thick] (r) -- (t);
+  \node[anchor=north,align=center,text=red!70!black] (t1) at (12.2,-0.95) {1. no tokens left};
+  \node[anchor=north,align=center,text=red!70!black] at (8.6,-0.95) {2. the thread\\sleeps};
+  \node[anchor=north,align=center,text=red!70!black] at (4.4,-0.95) {3. the buffer fills,\\the window closes};
+  \node[anchor=north,align=center,text=red!70!black] at (0,-0.95) {4. \texttt{write}\\blocks};
+  \draw[->,red!70!black,dashed] (12.2,-2.0) -- (0,-2.0);
+  \node[text=red!70!black,below] at (6.1,-2.05) {the brake works backwards, through TCP};
+\end{tikzpicture}
+\end{figure}
+
+Listing~\ref{lst:ch8-throttle} compares a client that sends as fast as it can with a client that sends only 1~MB per second.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A limit on bytes per second, without refusing anything}
+\label{lst:ch8-throttle}
+\begin{minted}{java}
+package com.net.ch8;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.concurrent.TimeUnit;
+
+/** Slows down a client by reading more slowly. Nothing is refused. */
+public class Throttle {
+
+    static final int MB = 1_000_000;
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("            greedy client   polite client");
+        measure("no limit", 1e15);
+        measure("2 MB/s each", 2 * MB);
+    }
+
+    static void measure(String name, double rate) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket listener = new ServerSocket(0, 50, loopback);
+             Socket greedy = new Socket(loopback, listener.getLocalPort());
+             Socket a = listener.accept();
+             Socket polite = new Socket(loopback, listener.getLocalPort());
+             Socket b = listener.accept()) {
+            long[] received = new long[2];
+            Thread.ofVirtual().start(() -> send(greedy, 0));
+            Thread.ofVirtual().start(() -> send(polite, 100));      // 1 MB/s
+            Thread.ofVirtual().start(() -> receive(a, rate, received, 0));
+            Thread.ofVirtual().start(() -> receive(b, rate, received, 1));
+            Thread.sleep(5_000);
+            System.out.printf("%-12s %8.1f MB/s  %8.1f MB/s%n", name,
+                    received[0] / 5.0 / MB, received[1] / 5.0 / MB);
+        }
+    }
+
+    static void receive(Socket s, double rate, long[] received, int index) {
+        TokenBucket bucket = new TokenBucket(rate, rate / 10, System.nanoTime());
+        try (InputStream in = s.getInputStream()) {
+            byte[] buffer = new byte[16 * 1024];
+            for (int n; (n = in.read(buffer)) > 0; ) {
+                received[index] += n;
+                TimeUnit.NANOSECONDS.sleep(bucket.take(n, System.nanoTime()));
+            }
+        } catch (IOException | InterruptedException e) {
+            // the measurement is over
+        }
+    }
+
+    /** Sends 100 kB, waits, and so on. */
+    static void send(Socket s, int pause) {
+        try {
+            while (true) {
+                s.getOutputStream().write(new byte[100_000]);
+                Thread.sleep(pause);
+            }
+        } catch (IOException | InterruptedException e) {
+            // the measurement is over
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of Throttle (Java 25.0.5.1, macOS)}
+\label{lst:ch8-throttle-output}
+\begin{minted}[linenos=false]{text}
+            greedy client   polite client
+no limit       3709.6 MB/s       1.0 MB/s
+2 MB/s each       2.0 MB/s       1.0 MB/s
+\end{minted}
+\end{listing}
+
+The method \texttt{receive} is the whole trick. After each \texttt{read}, it takes as many tokens as bytes have arrived. If there were not enough, it sleeps until the debt is paid. The greedy client falls from 3700 to 2~MB per second. The polite one stays below the limit and notices nothing.
+
+\subsection{Fixed Limit or Fair Share?}
+
+Both tools protect the polite clients, but they are not the same (Table~\ref{tab:ch8-limits}).
+
+\begin{table}[H]
+\caption{A fixed limit and a fair share}
+\label{tab:ch8-limits}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}p{5.1cm}>{\raggedright\arraybackslash}p{5.0cm}}
+\hline
+ & \textbf{Fixed limit (token bucket)} & \textbf{Fair share (taking turns)} \\ \hline\hline
+The server is idle & The client is slowed down for no reason & One client may use everything \\ \hline
+The server is full & Too many clients below their limit can still overload it & Each client gets its part \\ \hline
+The client knows & what to expect, always the same & only that it depends on the others \\ \hline
+Works across servers & Yes, each gets a part of the limit & Only within one queue \\ \hline
+Good for & Contracts, prices, protection against faulty loops & Sharing what is there \\ \hline
+\end{tabular}
+\end{table}
+
+A server usually needs both. The fixed limit is set generously and stops accidents. The fair share decides when many clients come at the same time.
+
+\section{Locks that Take Turns}
+\label{sec:ch8-locks}
+
+Threads that wait for a lock are clients too. One could expect that the lock goes to the thread that has waited longest. By default, Java promises nothing of the kind. The documentation of \texttt{ReentrantLock} says that the lock ``does not guarantee any particular access order''.
+
+Figure~\ref{fig:ch8-lock} shows why. A waiting thread is asleep, and waking it up takes time. A thread that is already running can take the lock in the meantime. This is good for the throughput, because the lock is never unused. But the sleeping thread may be unlucky again and again. With \texttt{new ReentrantLock(true)} the lock is \emph{fair}: it goes to the thread that has waited longest, and everybody waits until that thread is awake.
+
+\begin{figure}[H]
+\caption{Two threads want the same lock again and again}
+\label{fig:ch8-lock}
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+    has/.style={draw,fill=green!30,anchor=west,minimum width=1.65cm,minimum height=0.42cm,inner sep=0pt,outer sep=0pt},
+    wake/.style={draw,dashed,fill=yellow!30,anchor=west,minimum width=1.7cm,minimum height=0.42cm,inner sep=0pt,outer sep=0pt}]
+  \node[anchor=west,font=\small\bfseries] at (-0.2,0.8) {Unfair: A comes back at once and takes the lock again};
+  \foreach \y/\t in {0/thread A,-0.6/thread B} {\node[anchor=east] at (-0.1,\y) {\t}; \draw[gray!50] (0,\y) -- (12,\y);}
+  \foreach \x in {0.2,2.0,3.8,5.6,7.4} \node[has] at (\x,0) {has it};
+  \node[has] at (10.1,-0.6) {has it};
+  \draw[decorate,decoration={brace,mirror,amplitude=4pt}] (0.2,-0.95) -- (10.1,-0.95) node[midway,below=5pt,text=red!70!black] {B waits: while it wakes up, A has already been there again};
+  \node[anchor=west,font=\small\bfseries] at (-0.2,-2.2) {Fair: the lock goes to the thread that has waited longest};
+  \foreach \y/\t in {-3.0/thread A,-3.6/thread B} {\node[anchor=east] at (-0.1,\y) {\t}; \draw[gray!50] (0,\y) -- (12,\y);}
+  \node[has] at (0.2,-3.0) {has it}; \node[wake] at (1.85,-3.6) {B wakes up}; \node[has] at (3.55,-3.6) {has it};
+  \node[wake] at (5.2,-3.0) {A wakes up}; \node[has] at (6.9,-3.0) {has it}; \node[wake] at (8.55,-3.6) {B wakes up}; \node[has] at (10.25,-3.6) {has it};
+  \draw[->] (0,-4.2) -- (12,-4.2) node[below left] {time};
+\end{tikzpicture}
+\end{figure}
+
+Listing~\ref{lst:ch8-lockturns} measures both. Eight threads take the lock again and again, and hold it for about a microsecond.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A fair and an unfair lock}
+\label{lst:ch8-lockturns}
+\begin{minted}{java}
+package com.net.ch8;
+
+import java.util.Arrays;
+import java.util.concurrent.locks.ReentrantLock;
+
+/** Eight threads want the same lock again and again, for two seconds. */
+public class LockTurns {
+
+    static final int THREADS = 8;
+
+    public static void main(String[] args) throws Exception {
+        measure("unfair (default)", new ReentrantLock());
+        measure("fair", new ReentrantLock(true));
+    }
+
+    static void measure(String name, ReentrantLock lock) throws Exception {
+        long[] turns = new long[THREADS];
+        long[] longest = new long[THREADS];
+        long end = System.nanoTime() + 2_000_000_000L;
+        Thread[] threads = new Thread[THREADS];
+        for (int i = 0; i < THREADS; i++) {
+            int me = i;
+            threads[i] = Thread.ofPlatform().start(() -> {
+                while (System.nanoTime() < end) {
+                    long start = System.nanoTime();
+                    lock.lock();
+                    try {
+                        long waited = System.nanoTime() - start;
+                        longest[me] = Math.max(longest[me], waited);
+                        turns[me]++;
+                        work();
+                    } finally {
+                        lock.unlock();
+                    }
+                }
+            });
+        }
+        for (Thread t : threads) {
+            t.join();
+        }
+        Arrays.sort(turns);
+        System.out.printf("%-17s %,9d turns, %,7d to %,7d each, "
+                + "longest wait %4.1f ms%n",
+                name, Arrays.stream(turns).sum(), turns[0], turns[THREADS - 1],
+                Arrays.stream(longest).max().getAsLong() / 1e6);
+    }
+
+    /** About a microsecond of work under the lock. */
+    static void work() {
+        long until = System.nanoTime() + 1_000;
+        while (System.nanoTime() < until) {
+            Thread.onSpinWait();
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of LockTurns (Java 25.0.5.1, macOS)}
+\label{lst:ch8-lockturns-output}
+\begin{minted}[linenos=false]{text}
+unfair (default)  1,385,521 turns, 168,340 to 178,525 each, longest wait  4.1 ms
+fair                612,541 turns,  76,558 to  76,591 each, longest wait  0.3 ms
+\end{minted}
+\end{listing}
+
+\begin{itemize}
+    \item \textbf{The fair lock is slower.} It was handed over 613\,000 times instead of 1.4~million times. Every time, a thread had to wake up first.
+    \item \textbf{The fair lock is even.} All threads had the same number of turns, up to a few dozen. On a busy computer they can differ much more, since not every thread runs for the whole two seconds. With the unfair lock they were about 6\,\% apart, which is still close.
+    \item \textbf{The longest wait is shorter,} 0.3 instead of 4.1~ms. But this number depends on luck. In four other runs it was between 7 and 75~ms for the unfair lock, and between 0.6 and 21~ms for the fair one, because the operating system also decides when a thread may run.
+\end{itemize}
+
+So use the default lock for short work in memory. Nobody notices a few milliseconds there, and the throughput is better. Use the fair variant when threads wait for something that is held \emph{long}, such as a connection from a pool. There, being overtaken a few times costs seconds, and the time to wake up does not matter. This is why the pool of Listing~\ref{lst:ch6-syncpool} creates its \texttt{Semaphore} with \texttt{true}.
+
+One warning: a fair semaphore is fair between \emph{threads}. If one client keeps 50 threads busy, it has 50 places in the line. The next sections meet the same problem twice more.
+
+\section{What TCP Considers Fair}
+\label{sec:ch8-tcp}
+
+Before a request reaches the server, it has already competed once, on the network. Many connections share one line, and nobody is in charge of it. No router tells a sender how fast it may send, and the senders do not know each other. Still they end up with equal shares. This section shows how.
+
+\subsection{How One Connection Finds Its Speed}
+
+A sender does not know how much the line can carry. It can only try. It is like a guest who turns the music up a little every minute. When the neighbour knocks on the wall, the guest turns it down to half, and starts again. For \gls{tcp}, the knock on the wall is a lost packet: a router throws packets away when its queue is full.
+
+What the sender turns up and down is the \textbf{congestion window}. It is the number of bytes that may be on the way without an \texttt{ACK}. About one window is sent in each round trip, so a larger window means a higher speed:
+\[
+  \text{speed} = \frac{\text{congestion window}}{\text{round trip time}}
+\]
+Do not confuse it with the window of Section~\ref{sec:ch4-window}. That one is announced by the receiver and protects the receive buffer. The congestion window is the sender's own estimate and protects the network. It is never sent to the other side. The smaller of the two counts.
+
+The rule for the congestion window is called \textbf{\gls{aimd}}:
+\begin{itemize}
+    \item \textbf{Additive increase:} as long as everything arrives, add one segment in each round trip.
+    \item \textbf{Multiplicative decrease:} when a packet is lost, divide the window by two.
+\end{itemize}
+
+The result is a line that looks like the teeth of a saw (Figure~\ref{fig:ch8-saw}). The sender goes up slowly, touches the limit, falls back, and goes up again. It never stops trying, because other connections may have ended in the meantime and left some room.
+
+\begin{figure}[H]
+\caption{The congestion window of one connection over time}
+\label{fig:ch8-saw}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[->] (0,0) -- (12.4,0) node[below left] {round trips};
+  \draw[->] (0,0) -- (0,4.0) node[above,xshift=0.7cm] {congestion window (segments)};
+  \draw (-0.08,0.00) -- (0.08,0.00) node[left=5pt] {0};
+  \draw (-0.08,1.50) -- (0.08,1.50) node[left=5pt] {10};
+  \draw (-0.08,3.00) -- (0.08,3.00) node[left=5pt] {20};
+  \draw (2.97,0.08) -- (2.97,-0.08) node[below] {11};
+  \draw (5.94,0.08) -- (5.94,-0.08) node[below] {22};
+  \draw (8.91,0.08) -- (8.91,-0.08) node[below] {33};
+  \draw[red!70!black,dashed] (0,3.00) -- (12.2,3.00);
+  \node[anchor=south east,text=red!70!black] at (12.2,3.05) {the line is full: a packet is lost};
+  \draw[blue!70!black,very thick] (0.000,1.500) -- (2.700,3.000) -- (2.970,1.500) -- (5.670,3.000) -- (5.940,1.500) -- (8.640,3.000) -- (8.910,1.500) -- (11.610,3.000);
+  \node[align=center,text=green!45!black] at (4.32,0.75) {add 1 in each\\round trip};
+  \draw[->,green!45!black] (4.32,1.1) -- (4.32,2.17);
+  \node[align=center,text=red!70!black] at (7.56,0.75) {loss: divide\\by two};
+  \draw[->,red!70!black] (8.16,1.1) -- (8.70,2.10);
+\end{tikzpicture}
+\end{figure}
+
+An example with numbers: a segment has 1460~bytes, and a round trip takes 50~ms. At the top of a tooth, the window is 20~segments, so the speed is $20 \times 1460$~bytes in 50~ms, or 4.7~Mbit/s. After the loss it is 10~segments and 2.3~Mbit/s. It takes 10~round trips, half a second, to come back to the top.
+
+Real \gls{tcp} adds some details to this picture:
+\begin{itemize}
+    \item \textbf{The start is faster.} At the beginning, the window doubles in each round trip, until the first loss or a threshold. This is called \emph{slow start}, because it begins with a small window.
+    \item \textbf{There are two kinds of loss.} If three duplicate \texttt{ACK}s report a gap, later packets still arrive, and the window is halved. If no \texttt{ACK} comes at all until the timer runs out, the window falls to one segment, and slow start begins again.
+    \item \textbf{Most systems use CUBIC today.} On a line with 1~Gbit/s and 50~ms, the window is about 4300~segments. Adding one per round trip, it would take almost two minutes to recover from one loss. CUBIC grows along a faster curve, and reduces the window to 70\,\% instead of half. The principle is the same.
+\end{itemize}
+
+The rules are in \gls{rfc}~5681, and CUBIC is in \gls{rfc}~9438. Java has no method that shows the congestion window. On Linux, the command \texttt{ss -ti} prints it as \texttt{cwnd}.
+
+\subsection{How Two Connections Become Equal}
+
+Now two connections share the line. Listing~\ref{lst:ch8-tcpshares} is a simulation. The line carries 100~units. Client A already uses 90 of them when client B arrives with 1. That is as unfair as it can be.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Additive increase, multiplicative decrease}
+\label{lst:ch8-tcpshares}
+\begin{minted}{java}
+package com.net.ch8;
+
+import java.util.Arrays;
+
+/** How TCP connections find their shares of a line. A simulation. */
+public class TcpShares {
+
+    static final double LINE = 100;                // what the line can carry
+
+    public static void main(String[] args) {
+        System.out.println("two connections, one starts late");
+        simulate(new double[] {90, 1});
+        System.out.println("client A opens four connections, client B one");
+        simulate(new double[] {20, 20, 20, 20, 1});
+    }
+
+    static void simulate(double[] rate) {
+        int others = rate.length - 1;              // the last one belongs to B
+        double sumA = 0, sumB = 0;
+        for (int t = 0; t <= 1_000; t++) {
+            if (t % 40 == 0 && t <= 200) {
+                System.out.printf("  t=%3d  A %5.1f  B %5.1f%n", t,
+                        Arrays.stream(rate, 0, others).sum(), rate[others]);
+            }
+            if (t > 400) {
+                sumA += Arrays.stream(rate, 0, others).sum();
+                sumB += rate[others];
+            }
+            boolean full = Arrays.stream(rate).sum() > LINE;
+            for (int i = 0; i < rate.length; i++) {
+                rate[i] = full ? rate[i] / 2 : rate[i] + 1;
+            }
+        }
+        System.out.printf("  later, on average: A %.0f %%, B %.0f %%%n",
+                100 * sumA / (sumA + sumB), 100 * sumB / (sumA + sumB));
+    }
+}
+\end{minted}
+
+One step of the loop is one round trip. The program looks whether the line is overfull. If it is, every connection is halved. If not, each one grows by 1. The last connection in the list always belongs to B, and all others to A. The simulation is simpler than a real network in one point: here all connections notice the loss at the same moment.
+
+\begin{listing}[H]
+\caption{Output of TcpShares (Java 25.0.5.1)}
+\label{lst:ch8-tcpshares-output}
+\begin{minted}[linenos=false]{text}
+two connections, one starts late
+  t=  0  A  90.0  B   1.0
+  t= 40  A  44.3  B  22.0
+  t= 80  A  52.6  B  41.5
+  t=120  A  36.4  B  33.6
+  t=160  A  49.7  B  48.3
+  t=200  A  37.2  B  36.8
+  later, on average: A 50 %, B 50 %
+client A opens four connections, client B one
+  t=  0  A  80.0  B   1.0
+  t= 40  A  49.0  B  11.1
+  t= 80  A  76.1  B  18.9
+  t=120  A  60.0  B  15.0
+  t=160  A  44.0  B  11.0
+  t=200  A  72.0  B  18.0
+  later, on average: A 80 %, B 20 %
+\end{minted}
+\end{listing}
+
+Figure~\ref{fig:ch8-aimd} shows the first case. The grey area is the difference between A and B. It becomes smaller with every tooth, until both lines are the same.
+
+\begin{figure}[H]
+\caption{Two connections on one line: the difference (grey) is halved with every loss (simulated)}
+\label{fig:ch8-aimd}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[->] (0,0) -- (12.5,0) node[below left] {round trips};
+  \draw[->] (0,0) -- (0,3.8) node[above] {units};
+  \fill[gray!25] (0.000,2.880) -- (0.250,3.040) -- (0.300,1.520) -- (1.550,2.320) -- (1.600,1.160) -- (2.850,1.960) -- (2.900,0.980) -- (4.150,1.780) -- (4.200,0.890) -- (5.450,1.690) -- (5.500,0.845) -- (6.750,1.645) -- (6.800,0.823) -- (8.050,1.623) -- (8.100,0.811) -- (9.350,1.611) -- (9.400,0.806) -- (10.650,1.606) -- (10.700,0.803) -- (11.950,1.603) -- (12.000,0.801) -- (12.000,0.799) -- (11.950,1.597) -- (10.700,0.797) -- (10.650,1.595) -- (9.400,0.794) -- (9.350,1.589) -- (8.100,0.789) -- (8.050,1.578) -- (6.800,0.778) -- (6.750,1.556) -- (5.500,0.756) -- (5.450,1.512) -- (4.200,0.712) -- (4.150,1.424) -- (2.900,0.624) -- (2.850,1.248) -- (1.600,0.448) -- (1.550,0.896) -- (0.300,0.096) -- (0.250,0.192) -- (0.000,0.032) -- cycle;
+  \draw[gray,dashed] (0,3.20) -- (12.2,3.20) node[above left=1pt and 0pt,text=gray!60!black] {more than 100 in total does not fit};
+  \node[left] at (0,0.00) {0};
+  \node[left] at (0,1.60) {50};
+  \node[left] at (0,3.20) {100};
+  \draw (2.50,0.08) -- (2.50,-0.08) node[below] {50};
+  \draw (5.00,0.08) -- (5.00,-0.08) node[below] {100};
+  \draw (7.50,0.08) -- (7.50,-0.08) node[below] {150};
+  \draw (10.00,0.08) -- (10.00,-0.08) node[below] {200};
+  \draw[red!70!black,thick] (0.000,2.880) -- (0.250,3.040) -- (0.300,1.520) -- (1.550,2.320) -- (1.600,1.160) -- (2.850,1.960) -- (2.900,0.980) -- (4.150,1.780) -- (4.200,0.890) -- (5.450,1.690) -- (5.500,0.845) -- (6.750,1.645) -- (6.800,0.823) -- (8.050,1.623) -- (8.100,0.811) -- (9.350,1.611) -- (9.400,0.806) -- (10.650,1.606) -- (10.700,0.803) -- (11.950,1.603) -- (12.000,0.801);
+  \draw[blue!70!black,thick] (0.000,0.032) -- (0.250,0.192) -- (0.300,0.096) -- (1.550,0.896) -- (1.600,0.448) -- (2.850,1.248) -- (2.900,0.624) -- (4.150,1.424) -- (4.200,0.712) -- (5.450,1.512) -- (5.500,0.756) -- (6.750,1.556) -- (6.800,0.778) -- (8.050,1.578) -- (8.100,0.789) -- (9.350,1.589) -- (9.400,0.794) -- (10.650,1.595) -- (10.700,0.797) -- (11.950,1.597) -- (12.000,0.799);
+  \node[text=red!70!black] at (1.75,2.55) {A};
+  \node[text=blue!70!black] at (1.0,0.85) {B};
+\end{tikzpicture}
+\end{figure}
+
+Why does it shrink? Table~\ref{tab:ch8-aimd} follows the first losses.
+
+\begin{table}[H]
+\caption{The first five losses of the simulation}
+\label{tab:ch8-aimd}
+\centering
+\begin{tabular}{crrrrrr}
+\hline
+ & \multicolumn{3}{c}{\textbf{Before the loss}} & \multicolumn{3}{c}{\textbf{After it}} \\ 
+\textbf{Loss} & \textbf{A} & \textbf{B} & \textbf{Difference} & \textbf{A} & \textbf{B} & \textbf{Difference} \\ \hline\hline
+1 & 95.0 & 6.0 & 89.0 & 47.5 & 3.0 & 44.5 \\ \hline
+2 & 72.5 & 28.0 & 44.5 & 36.3 & 14.0 & 22.3 \\ \hline
+3 & 61.3 & 39.0 & 22.3 & 30.6 & 19.5 & 11.1 \\ \hline
+4 & 55.6 & 44.5 & 11.1 & 27.8 & 22.3 & 5.6 \\ \hline
+5 & 52.8 & 47.3 & 5.6 & 26.4 & 23.6 & 2.8 \\ \hline
+\end{tabular}
+\end{table}
+
+\begin{itemize}
+    \item \textbf{Growing does not change the difference.} Both add the same amount.
+    \item \textbf{Halving also halves the difference.} In the first loss, A gives up 47.5~units and B only 3. Who has more, loses more.
+\end{itemize}
+
+So the difference is 89, then 44.5, then about 22, and so on. After five losses it is less than 3. Nobody had to calculate a fair share, and A and B never heard of each other.
+
+There is a second way to draw the same thing, and it is the usual one in books. In Figure~\ref{fig:ch8-phase}, a point shows both speeds at once: A to the right, and B upwards. On the green line both are equal. On the red line the sum is 100, and the line is full. The best place is where the two cross.
+
+\begin{figure}[H]
+\caption{The same two connections: every point shows the speed of A and of B (simulated)}
+\label{fig:ch8-phase}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[->] (0.00,0) -- (8.10,0) node[right] {speed of A};
+  \draw[->] (0.00,0) -- (0.00,5.40) node[above] {speed of B};
+  \draw[green!45!black,thick] (0.00,0) -- (5.10,5.10);
+  \draw[red!70!black,thick] (7.50,0) -- (2.40,5.10);
+  \draw[->,blue!70!black,very thick] (6.750,0.075) -- (7.125,0.450);
+  \draw[->,blue!70!black,thick,densely dashed] (7.125,0.450) -- (3.562,0.225);
+  \draw[->,blue!70!black,very thick] (3.562,0.225) -- (5.438,2.100);
+  \draw[->,blue!70!black,thick,densely dashed] (5.438,2.100) -- (2.719,1.050);
+  \draw[->,blue!70!black,very thick] (2.719,1.050) -- (4.594,2.925);
+  \draw[->,blue!70!black,thick,densely dashed] (4.594,2.925) -- (2.297,1.462);
+  \draw[->,blue!70!black,very thick] (2.297,1.462) -- (4.172,3.337);
+  \draw[->,blue!70!black,thick,densely dashed] (4.172,3.337) -- (2.086,1.669);
+  \draw[->,blue!70!black,very thick] (2.086,1.669) -- (3.961,3.544);
+  \draw[->,blue!70!black,thick,densely dashed] (3.961,3.544) -- (1.980,1.772);
+  \draw[->,blue!70!black,very thick] (1.980,1.772) -- (3.855,3.647);
+  \fill (6.75,0.07) circle (0.07) node[below=1pt,fill=white,inner sep=1pt] {start};
+  \node[anchor=west,text=green!45!black] at (5.15,5.10) {equal shares};
+  \node[anchor=east,text=red!70!black] at (2.32,4.95) {line full};
+  \draw[->,very thick,blue!70!black] (9.0,3.2) -- (9.8,3.2) node[right,text=black] {both add 1 per round trip};
+  \draw[->,thick,densely dashed,blue!70!black] (9.0,2.6) -- (9.8,2.6) node[right,text=black] {loss: both are halved};
+\end{tikzpicture}
+\end{figure}
+
+Follow the arrows from the start at the bottom right:
+\begin{enumerate}
+    \item Both grow by the same amount, so the point moves up and to the right, in parallel to the green line.
+    \item It crosses the red line. A packet is lost.
+    \item Both are halved, so the point jumps halfway towards the corner at zero. This brings it closer to the green line.
+    \item Then it starts again, each time closer. At the end it moves up and down on the green line itself.
+\end{enumerate}
+
+\subsection{Why Add and Divide?}
+
+Other rules also look reasonable. Why not go down in the same way as up? Figure~\ref{fig:ch8-rules} compares three rules in the same kind of drawing.
+
+\begin{itemize}
+    \item \textbf{Add and subtract.} Both change by the same amount in both directions. The difference always stays the same, and A keeps its lead forever.
+    \item \textbf{Multiply and divide.} If A has five times as much as B, then it still has five times as much after both are doubled or halved. The ratio always stays the same.
+    \item \textbf{Add and divide.} Going up keeps the difference, and going down halves it. Only this mixture leads to the fair line.
+\end{itemize}
+
+Dah-Ming Chiu and Raj Jain, two of the authors of the fairness index, published this comparison in 1989.
+
+\begin{figure}[H]
+\caption{Three rules for going up and down (green: equal shares, red: line full)}
+\label{fig:ch8-rules}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[->] (0.00,0) -- (4.10,0) node[below left] {speed of A};
+  \draw[->] (0.00,0) -- (0.00,2.74) node[above] {speed of B};
+  \draw[green!45!black,thick] (0.00,0) -- (2.58,2.58);
+  \draw[red!70!black,thick] (3.80,0) -- (1.22,2.58);
+  \node[anchor=base,font=\small\bfseries] at (2.00,3.45) {Add and subtract};
+  \node[anchor=base] at (2.00,-0.95) {the difference stays};
+  \draw[<->,very thick,blue!70!black] (2.09,0.19) -- (2.85,0.95);
+  \draw[->] (4.75,0) -- (8.85,0) node[below left] {speed of A};
+  \draw[->] (4.75,0) -- (4.75,2.74) node[above] {speed of B};
+  \draw[green!45!black,thick] (4.75,0) -- (7.33,2.58);
+  \draw[red!70!black,thick] (8.55,0) -- (5.97,2.58);
+  \node[anchor=base,font=\small\bfseries] at (6.75,3.45) {Multiply and divide};
+  \node[anchor=base] at (6.75,-0.95) {the ratio stays};
+  \draw[<->,very thick,blue!70!black] (6.33,0.32) -- (7.92,0.63);
+  \draw[->] (9.50,0) -- (13.60,0) node[below left] {speed of A};
+  \draw[->] (9.50,0) -- (9.50,2.74) node[above] {speed of B};
+  \draw[green!45!black,thick] (9.50,0) -- (12.08,2.58);
+  \draw[red!70!black,thick] (13.30,0) -- (10.72,2.58);
+  \node[anchor=base,font=\small\bfseries] at (11.50,3.45) {Add and divide};
+  \node[anchor=base] at (11.50,-0.95) {ends at equal shares};
+  \draw[->,blue!70!black,very thick] (12.350,0.570) -- (12.578,0.798);
+  \draw[->,blue!70!black,thick,densely dashed] (12.578,0.798) -- (11.039,0.399);
+  \draw[->,blue!70!black,very thick] (11.039,0.399) -- (11.989,1.349);
+  \draw[->,blue!70!black,thick,densely dashed] (11.989,1.349) -- (10.745,0.674);
+  \draw[->,blue!70!black,very thick] (10.745,0.674) -- (11.694,1.625);
+  \draw[->,blue!70!black,thick,densely dashed] (11.694,1.625) -- (10.597,0.812);
+  \draw[->,blue!70!black,very thick] (10.597,0.812) -- (11.547,1.762);
+  \draw[->,blue!70!black,thick,densely dashed] (11.547,1.762) -- (10.524,0.881);
+  \draw[->,blue!70!black,very thick] (10.524,0.881) -- (11.474,1.831);
+\end{tikzpicture}
+\end{figure}
+
+\subsection{Fair to Connections, Not to Clients}
+
+In the second case of the program, client A has opened four connections, and B one. The rule works again, and each \emph{connection} gets the same share. But four of the five shares belong to A (Figure~\ref{fig:ch8-four}).
+
+\begin{figure}[H]
+\caption{Client A opens four connections, client B one (simulated)}
+\label{fig:ch8-four}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[font=\small\bfseries] at (3.8,3.75) {Over time};
+  \draw[->] (0,0) -- (8.0,0) node[below left] {round trips};
+  \draw[->] (0,0) -- (0,3.4);
+  \draw[gray,dashed] (0,3) -- (7.8,3);
+  \node[left] at (0,0.00) {0};
+  \node[left] at (0,1.50) {50};
+  \node[left] at (0,3.00) {100};
+  \draw[red!70!black,thick] (0.000,2.400) -- (0.128,2.880) -- (0.160,1.440) -- (0.480,2.640) -- (0.512,1.320) -- (0.832,2.520) -- (0.864,1.260) -- (1.184,2.460) -- (1.216,1.230) -- (1.536,2.430) -- (1.568,1.215) -- (1.888,2.415) -- (1.920,1.208) -- (2.240,2.407) -- (2.272,1.204) -- (2.592,2.404) -- (2.624,1.202) -- (2.944,2.402) -- (2.976,1.201) -- (3.296,2.401) -- (3.328,1.200) -- (3.648,2.400) -- (3.680,1.200) -- (4.000,2.400) -- (4.032,1.200) -- (4.352,2.400) -- (4.384,1.200) -- (4.704,2.400) -- (4.736,1.200) -- (5.056,2.400) -- (5.088,1.200) -- (5.408,2.400) -- (5.440,1.200) -- (5.760,2.400) -- (5.792,1.200) -- (6.112,2.400) -- (6.144,1.200) -- (6.464,2.400) -- (6.496,1.200) -- (6.816,2.400) -- (6.848,1.200) -- (7.168,2.400) -- (7.200,1.200) -- (7.520,2.400) -- (7.552,1.200) -- (7.680,1.680);
+  \draw[blue!70!black,thick] (0.000,0.030) -- (0.128,0.150) -- (0.160,0.075) -- (0.480,0.375) -- (0.512,0.188) -- (0.832,0.487) -- (0.864,0.244) -- (1.184,0.544) -- (1.216,0.272) -- (1.536,0.572) -- (1.568,0.286) -- (1.888,0.586) -- (1.920,0.293) -- (2.240,0.593) -- (2.272,0.296) -- (2.592,0.596) -- (2.624,0.298) -- (2.944,0.598) -- (2.976,0.299) -- (3.296,0.599) -- (3.328,0.300) -- (3.648,0.600) -- (3.680,0.300) -- (4.000,0.600) -- (4.032,0.300) -- (4.352,0.600) -- (4.384,0.300) -- (4.704,0.600) -- (4.736,0.300) -- (5.056,0.600) -- (5.088,0.300) -- (5.408,0.600) -- (5.440,0.300) -- (5.760,0.600) -- (5.792,0.300) -- (6.112,0.600) -- (6.144,0.300) -- (6.464,0.600) -- (6.496,0.300) -- (6.816,0.600) -- (6.848,0.300) -- (7.168,0.600) -- (7.200,0.300) -- (7.520,0.600) -- (7.552,0.300) -- (7.680,0.420);
+  \node[text=red!70!black] at (8.0,2.0) {A};
+  \node[text=blue!70!black] at (8.0,0.5) {B};
+  \node[font=\small\bfseries] at (10.6,3.75) {The shares};
+  \draw[fill=blue!25] (9.4,0.00) rectangle (11.8,0.60);
+  \node at (10.6,0.30) {connection: 20\,\%};
+  \draw[fill=red!30] (9.4,0.60) rectangle (11.8,1.20);
+  \node at (10.6,0.90) {connection: 20\,\%};
+  \draw[fill=red!30] (9.4,1.20) rectangle (11.8,1.80);
+  \node at (10.6,1.50) {connection: 20\,\%};
+  \draw[fill=red!30] (9.4,1.80) rectangle (11.8,2.40);
+  \node at (10.6,2.10) {connection: 20\,\%};
+  \draw[fill=red!30] (9.4,2.40) rectangle (11.8,3.00);
+  \node at (10.6,2.70) {connection: 20\,\%};
+  \node[anchor=west,text=blue!70!black] at (11.95,0.3) {B: 20\,\%};
+  \draw[decorate,decoration={brace,mirror}] (11.9,0.65) -- (11.9,2.95) node[midway,right=4pt,text=red!70!black] {A: 80\,\%};
+\end{tikzpicture}
+\end{figure}
+
+\textbf{\gls{tcp} is fair to connections, not to clients.} This is well known, and programs that download files with many connections make use of it.
+
+There is a second imbalance. ``One segment per round trip'' is not the same speed for everybody. With a round trip of 10~ms, a connection adds 100~segments per second to its window. With 100~ms, it adds only 10. So a client in the same city gets more than one on another continent.
+
+A server cannot change these rules, but it can count correctly at its own end. That is the subject of the next section.
+
+\section{A Fair Server}
+\label{sec:ch8-server}
+
+\subsection{Per Connection or per Client?}
+
+The server of Listing~\ref{lst:ch8-fairserver} brings the pieces together (Figure~\ref{fig:ch8-design}). A virtual thread reads each connection and puts the requests into a \texttt{FairQueue}. Four workers take them out. The only question is which name a request gets, since the name decides in which line it waits.
+
+\begin{figure}[H]
+\caption{The fair server: many connections of one client lead to the same line}
+\label{fig:ch8-design}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[draw,fill=red!20,minimum width=2.1cm,minimum height=0.45cm,inner sep=0pt] (g0) at (0,0.00) {connection};
+  \node[draw,fill=red!20,minimum width=2.1cm,minimum height=0.45cm,inner sep=0pt] (g1) at (0,-0.60) {connection};
+  \node[draw,fill=red!20,minimum width=2.1cm,minimum height=0.45cm,inner sep=0pt] (g2) at (0,-1.20) {18 more};
+  \node[draw,fill=green!25,minimum width=2.1cm,minimum height=0.45cm,inner sep=0pt] (p0) at (0,-2.3) {connection};
+  \node[draw,fill=green!25,minimum width=2.1cm,minimum height=0.45cm,inner sep=0pt] (p1) at (0,-3.4) {connection};
+  \node[anchor=east,align=right] at (-1.2,-0.6) {greedy};
+  \node[anchor=east] at (-1.2,-2.3) {polite 0};
+  \node[anchor=east] at (-1.2,-3.4) {polite 1};
+  \node[draw,minimum width=3cm,minimum height=0.5cm] (lg) at (5.2,-0.60) {};
+  \draw[fill=red!20] (6.30,-0.78) rectangle (6.65,-0.42);
+  \draw[fill=red!20] (5.85,-0.78) rectangle (6.20,-0.42);
+  \draw[fill=red!20] (5.40,-0.78) rectangle (5.75,-0.42);
+  \draw[fill=red!20] (4.95,-0.78) rectangle (5.30,-0.42);
+  \draw[fill=red!20] (4.50,-0.78) rectangle (4.85,-0.42);
+  \draw[fill=red!20] (4.05,-0.78) rectangle (4.40,-0.42);
+  \node[draw,minimum width=3cm,minimum height=0.5cm] (l0) at (5.2,-2.30) {};
+  \draw[fill=green!25] (6.30,-2.48) rectangle (6.65,-2.12);
+  \node[draw,minimum width=3cm,minimum height=0.5cm] (l1) at (5.2,-3.40) {};
+  \draw[fill=green!25] (6.30,-3.58) rectangle (6.65,-3.22);
+  \draw[->] (g0.east) -- (lg.west);
+  \draw[->] (g1.east) -- (lg.west);
+  \draw[->] (g2.east) -- (lg.west);
+  \draw[->] (p0) -- (l0);
+  \draw[->] (p1) -- (l1);
+  \node[font=\small\bfseries] at (0,0.85) {connections};
+  \node[font=\small\bfseries] at (5.2,0.85) {one line per client};
+  \node[font=\small\bfseries] at (10.7,0.85) {workers};
+  \node[dfn,minimum width=1.7cm,minimum height=0.5cm,font=\scriptsize] (w0) at (10.7,-0.35) {worker 1};
+  \node[dfn,minimum width=1.7cm,minimum height=0.5cm,font=\scriptsize] (w1) at (10.7,-1.30) {worker 2};
+  \node[dfn,minimum width=1.7cm,minimum height=0.5cm,font=\scriptsize] (w2) at (10.7,-2.25) {worker 3};
+  \node[dfn,minimum width=1.7cm,minimum height=0.5cm,font=\scriptsize] (w3) at (10.7,-3.20) {worker 4};
+  \node[draw,circle,fill=yellow!30,align=center,inner sep=2pt] (t) at (8.3,-1.8) {in\\turn};
+  \draw[->] (lg.east) -- (t);
+  \draw[->] (l0.east) -- (t);
+  \draw[->] (l1.east) -- (t);
+  \draw[->] (t) -- (w0.west);
+  \draw[->] (t) -- (w1.west);
+  \draw[->] (t) -- (w2.west);
+  \draw[->] (t) -- (w3.west);
+\end{tikzpicture}
+\end{figure}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A server with three ways to form the lines}
+\label{lst:ch8-fairserver}
+\begin{minted}{java}
+package com.net.ch8;
+
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+
+/** Four workers answer all requests. Who has to wait behind whom? */
+final class FairServer {
+
+    enum Lines { ONE_FOR_ALL, PER_CONNECTION, PER_CLIENT }
+
+    final ServerSocket listener =
+            new ServerSocket(0, 128, InetAddress.getLoopbackAddress());
+    private final FairQueue<Runnable> queue = new FairQueue<>(1_000);
+    private final Lines lines;
+
+    FairServer(Lines lines) throws IOException {
+        this.lines = lines;
+        for (int i = 0; i < 4; i++) {
+            Thread.ofPlatform().daemon().start(this::work);
+        }
+        Thread.ofPlatform().daemon().start(this::accept);
+    }
+
+    private void accept() {
+        try {
+            while (true) {
+                Socket s = listener.accept();
+                Thread.ofVirtual().start(() -> serve(s));
+            }
+        } catch (IOException e) {
+            // the listener was closed
+        }
+    }
+
+    private void serve(Socket s) {
+        BlockingQueue<Long> answers = new ArrayBlockingQueue<>(1_000);
+        Thread writer = Thread.ofVirtual().unstarted(() -> write(s, answers));
+        try (s) {
+            DataInputStream in = new DataInputStream(s.getInputStream());
+            String client = in.readUTF();          // a real server checks a login
+            String line = switch (lines) {
+                case ONE_FOR_ALL -> "all";
+                case PER_CONNECTION -> "port " + s.getPort();
+                case PER_CLIENT -> client;
+            };
+            writer.start();
+            while (true) {
+                long request = in.readLong();
+                if (!queue.offer(line, () -> answer(s, answers, request))) {
+                    return;                        // far too many: hang up
+                }
+            }
+        } catch (IOException e) {
+            // the client has gone
+        } finally {
+            writer.interrupt();
+        }
+    }
+
+    private void work() {
+        try {
+            while (true) {
+                queue.take().run();
+            }
+        } catch (InterruptedException e) {
+            // nobody interrupts the workers
+        }
+    }
+
+    /** Done by a worker: it must never wait for a client. */
+    private static void answer(Socket s, BlockingQueue<Long> answers, long request) {
+        try {
+            Thread.sleep(5);                       // the work
+            if (!answers.offer(request)) {
+                s.close();                         // it does not read: hang up
+            }
+        } catch (IOException | InterruptedException e) {
+            // the client has gone
+        }
+    }
+
+    /** One thread for each connection writes. Only this one may have to wait. */
+    private static void write(Socket s, BlockingQueue<Long> answers) {
+        try {
+            DataOutputStream out = new DataOutputStream(s.getOutputStream());
+            while (true) {
+                out.writeLong(answers.take());
+            }
+        } catch (IOException | InterruptedException e) {
+            // the connection is over
+        }
+    }
+}
+\end{minted}
+
+How it works:
+\begin{enumerate}
+    \item The client first sends its name. A real server must check who it is, for example with the login of Section~\ref{sec:ch6-login}.
+    \item The \texttt{switch} chooses the line: one for all, one per connection, or one per client.
+    \item The thread of the connection only reads and puts requests into the queue. If the line is full, it closes the connection.
+    \item A worker takes the next request, works for 5~ms and puts the answer into the answer queue of the connection. It never writes to the socket.
+    \item A second virtual thread for each connection takes the answers out and writes them.
+\end{enumerate}
+
+Why does a worker not write the answer itself? A client may send requests and never read the answers. Then the socket fills up, and \texttt{write} blocks. With only four workers, all of them would soon hang at this one client, and nobody else would be served. A line for each client decides who is served \emph{next}, not for how long a worker is held. So \textbf{a shared worker must never wait for a client}. Here only the writer of that connection waits. When 1000 answers are waiting, the client is hung up.
+
+Listing~\ref{lst:ch8-fairservertest} starts one greedy client with 20 connections, each with 10 open requests. Five polite clients have one connection each, and send the next request only after the answer.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Twenty connections against one}
+\label{lst:ch8-fairservertest}
+\begin{minted}{java}
+package com.net.ch8;
+
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.Socket;
+import java.util.concurrent.atomic.AtomicLong;
+
+/** One client with 20 busy connections against five clients with one each. */
+public class FairServerTest {
+
+    static final int SECONDS = 5;
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("                 greedy client  polite client  its wait");
+        for (FairServer.Lines lines : FairServer.Lines.values()) {
+            int port = new FairServer(lines).listener.getLocalPort();
+            AtomicLong greedy = new AtomicLong(), polite = new AtomicLong();
+            for (int i = 0; i < 20; i++) {
+                Thread.ofVirtual().start(() -> client(port, "greedy", 10, greedy));
+            }
+            for (int i = 0; i < 5; i++) {
+                String name = "polite " + i;
+                Thread.ofVirtual().start(() -> client(port, name, 1, polite));
+            }
+            Thread.sleep(1_000);                   // warm up
+            long g = greedy.get(), p = polite.get();
+            Thread.sleep(SECONDS * 1_000);
+            double greedyRate = (greedy.get() - g) / (double) SECONDS;
+            double politeRate = (polite.get() - p) / 5.0 / SECONDS;
+            System.out.printf("%-15s %8.0f/s %13.0f/s %7.0f ms%n",
+                    lines, greedyRate, politeRate, 1_000 / politeRate);
+        }
+    }
+
+    /** Keeps a number of requests open: each answer is followed by a new one. */
+    static void client(int port, String name, int open, AtomicLong answers) {
+        try (Socket s = new Socket(InetAddress.getLoopbackAddress(), port)) {
+            s.setTcpNoDelay(true);
+            DataInputStream in = new DataInputStream(s.getInputStream());
+            DataOutputStream out = new DataOutputStream(s.getOutputStream());
+            out.writeUTF(name);
+            for (int i = 0; i < open; i++) {
+                out.writeLong(i);
+            }
+            while (true) {
+                out.writeLong(in.readLong());
+                answers.incrementAndGet();
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of FairServerTest (Java 25.0.5.1, macOS)}
+\label{lst:ch8-fairservertest-output}
+\begin{minted}[linenos=false]{text}
+                 greedy client  polite client  its wait
+ONE_FOR_ALL          625/s             3/s     313 ms
+PER_CONNECTION       520/s            21/s      47 ms
+PER_CLIENT           233/s            80/s      12 ms
+\end{minted}
+\end{listing}
+
+The server answered between 620 and 650 requests per second in all three cases. Figure~\ref{fig:ch8-result} shows who got them.
+
+\begin{figure}[H]
+\caption{One greedy client with 20 connections and five polite clients with one each (measured)}
+\label{fig:ch8-result}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=west,font=\small\bfseries] at (0,0.8) {Answers per second};
+  \node[anchor=west,font=\small\bfseries] at (7.8,0.8) {A polite client waits};
+  \node[anchor=east] at (-0.1,0.00) {one line for all};
+  \draw[fill=red!30] (0,-0.22) rectangle (6.349,0.22);
+  \node at (3.21,0.00) {greedy 625};
+  \draw[fill=green!35] (6.349,-0.22) rectangle (6.501,0.22);
+  \node[anchor=west] at (6.53,0.00) {5 $\times$ 3};
+  \draw[fill=blue!20] (7.8,-0.22) rectangle (10.75,0.22);
+  \node[anchor=west] at (10.80,0.00) {313~ms};
+  \node[anchor=east] at (-0.1,-0.95) {one per connection};
+  \draw[fill=red!30] (0,-1.17) rectangle (5.282,-0.73);
+  \node at (2.63,-0.95) {greedy 520};
+  \draw[fill=green!35] (5.282,-1.17) rectangle (5.496,-0.73);
+  \draw[fill=green!35] (5.496,-1.17) rectangle (5.709,-0.73);
+  \draw[fill=green!35] (5.709,-1.17) rectangle (5.922,-0.73);
+  \draw[fill=green!35] (5.922,-1.17) rectangle (6.136,-0.73);
+  \draw[fill=green!35] (6.136,-1.17) rectangle (6.349,-0.73);
+  \node[anchor=west] at (6.38,-0.95) {5 $\times$ 21};
+  \draw[fill=blue!20] (7.8,-1.17) rectangle (8.24,-0.73);
+  \node[anchor=west] at (8.29,-0.95) {47~ms};
+  \node[anchor=east] at (-0.1,-1.90) {one per client};
+  \draw[fill=red!30] (0,-2.12) rectangle (2.367,-1.68);
+  \node at (1.18,-1.90) {greedy 233};
+  \draw[fill=green!35] (2.367,-2.12) rectangle (3.180,-1.68);
+  \draw[fill=green!35] (3.180,-2.12) rectangle (3.992,-1.68);
+  \draw[fill=green!35] (3.992,-2.12) rectangle (4.805,-1.68);
+  \draw[fill=green!35] (4.805,-2.12) rectangle (5.618,-1.68);
+  \draw[fill=green!35] (5.618,-2.12) rectangle (6.430,-1.68);
+  \node[anchor=west] at (6.55,-1.90) {5 $\times$ 80};
+  \draw[fill=blue!20] (7.8,-2.12) rectangle (7.91,-1.68);
+  \node[anchor=west] at (7.96,-1.90) {12~ms};
+\end{tikzpicture}
+\end{figure}
+
+\begin{itemize}
+    \item \textbf{One line for all.} The greedy client always has 200 requests in the line. A polite client stands behind them, and waits 313~ms for an answer that takes 5~ms to compute.
+    \item \textbf{One line per connection.} This is better, but the greedy client has 20 of the 25 lines. It is the mistake of \gls{tcp} from the last section.
+    \item \textbf{One line per client.} Now there are six lines. A polite client waits 12~ms, and gets about 25~times as many answers as at the beginning.
+\end{itemize}
+
+The greedy client still gets 233 answers per second, almost three times as many as each of the others. Is that unfair? No, it is max-min fairness. The polite clients send one request at a time, so they cannot use more than about 80 per second. The greedy one may have what they leave. If they wanted more, the share of the greedy client would shrink.
+
+\subsection{Fairness between Many Servers}
+
+With several servers behind a load balancer (Section~\ref{sec:ch7-out}), each server sees only a part of the requests. Two solutions are common.
+
+The first is to \textbf{divide the limit}. If a client may send 100 requests per second and there are ten servers, each allows 10. This is simple, and good enough if the balancer spreads the requests evenly.
+
+The second is to \textbf{limit the damage}. Give every client a small set of servers of its own, for example two of eight, chosen by a hash of its name. There are 28 different pairs. A greedy client can overload only its own two servers (Figure~\ref{fig:ch8-shuffle}). Another client has exactly the same pair in only 1 of 28 cases. If only one of its servers is overloaded, it uses the other one. Amazon describes this idea under the name \textbf{shuffle sharding}.
+
+\begin{figure}[H]
+\caption{Shuffle sharding: every client uses its own pair of servers}
+\label{fig:ch8-shuffle}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east] at (-0.35,0.00) {greedy client};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (0.40,0.00) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=red!35] at (1.50,0.00) {2};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (2.60,0.00) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (3.70,0.00) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=red!35] at (4.80,0.00) {5};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (5.90,0.00) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (7.00,0.00) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (8.10,0.00) {};
+  \node[anchor=east] at (-0.35,-0.75) {client A};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=green!35] at (0.40,-0.75) {1};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (1.50,-0.75) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (2.60,-0.75) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=green!35] at (3.70,-0.75) {4};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (4.80,-0.75) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (5.90,-0.75) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (7.00,-0.75) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (8.10,-0.75) {};
+  \node[anchor=east] at (-0.35,-1.50) {client B};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (0.40,-1.50) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (1.50,-1.50) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (2.60,-1.50) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (3.70,-1.50) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=red!35] at (4.80,-1.50) {5};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (5.90,-1.50) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=green!35] at (7.00,-1.50) {7};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (8.10,-1.50) {};
+  \node[anchor=east] at (-0.35,-2.25) {client C};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (0.40,-2.25) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=red!35] at (1.50,-2.25) {2};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (2.60,-2.25) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (3.70,-2.25) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=red!35] at (4.80,-2.25) {5};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (5.90,-2.25) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (7.00,-2.25) {};
+  \node[draw,minimum width=0.95cm,minimum height=0.48cm,inner sep=0pt,fill=white] at (8.10,-2.25) {};
+  \node[anchor=west] at (9.0,0) {overloads 2 and 5};
+  \node[anchor=west] at (9.0,-0.75) {not affected};
+  \node[anchor=west] at (9.0,-1.5) {server 7 still answers};
+  \node[anchor=west,text=red!70!black] at (9.0,-2.25) {both are lost: 1 pair of 28};
+  \node at (4.25,0.62) {eight servers};
+\end{tikzpicture}
+\end{figure}
+
+With more servers the effect grows quickly. With 100 servers and five for each client, there are more than 75 million different sets.
+
+\section{Security: One Attacker, Many Names}
+\label{sec:ch8-security}
+
+\subsection{Who Is the Client?}
+
+Every method of this chapter gives something \emph{to each client}. So an attacker does not fight against the rule. The attacker simply becomes many clients. Nagle saw this already in 1985: a malicious host can use many source addresses, pretend to be a large number of hosts, and get a larger share. Today this is called a \textbf{Sybil attack}.
+
+The defence is not a better queue, but a name that is expensive to get (Figure~\ref{fig:ch8-names}).
+
+\begin{figure}[H]
+\caption{What does a second name cost an attacker?}
+\label{fig:ch8-names}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[draw,fill=red!30,minimum width=2.9cm,minimum height=0.70cm,anchor=south] at (0.00,0) {connection};
+  \node[below,align=center,text width=3.1cm] at (0.00,-0.1) {nothing: open one more};
+  \node[draw,fill=orange!25,minimum width=2.9cm,minimum height=1.25cm,anchor=south] at (3.40,0) {address};
+  \node[below,align=center,text width=3.1cm] at (3.40,-0.1) {a proxy, a cloud server, a botnet};
+  \node[draw,fill=yellow!30,minimum width=2.9cm,minimum height=1.80cm,anchor=south] at (6.80,0) {account};
+  \node[below,align=center,text width=3.1cm] at (6.80,-0.1) {a registration, an e-mail address};
+  \node[draw,fill=green!30,minimum width=2.9cm,minimum height=2.35cm,anchor=south] at (10.20,0) {paid contract};
+  \node[below,align=center,text width=3.1cm] at (10.20,-0.1) {money, and a real name};
+  \draw[->,thick] (-1.5,-1.25) -- (11.8,-1.25) node[midway,below] {harder to get many of them, but later in the session};
+\end{tikzpicture}
+\end{figure}
+
+So a server should change the name during a session. Before the login, only the address is known, so it counts by address, with a small share. After the login, it counts by account.
+
+An address needs some care. With \gls{ip} version~6, one customer usually receives a whole \texttt{/64} network, with $2^{64}$ addresses (Chapter~\ref{sec:ch2-addr}). \gls{rfc}~8019 recommends to count by the \texttt{/48} or \texttt{/64} network. Listing~\ref{lst:ch8-clientkey} does the latter.
+
+\Needspace{9\baselineskip}
+\captionof{listing}{A name for clients without a login}
+\label{lst:ch8-clientkey}
+\begin{minted}{java}
+package com.net.ch8;
+
+import java.net.InetAddress;
+import java.util.HexFormat;
+
+/** The name of a waiting line for clients that have not logged in. */
+public class ClientKey {
+
+    /** The whole IPv4 address, or the first 64 bits of an IPv6 address. */
+    static String of(InetAddress address) {
+        byte[] b = address.getAddress();
+        return HexFormat.of().formatHex(b, 0, b.length == 4 ? 4 : 8);
+    }
+
+    public static void main(String[] args) {
+        for (String s : new String[] {
+                "192.0.2.7", "::ffff:192.0.2.7", "2001:db8:1:2::1",
+                "2001:db8:1:2:5cff:fe00:12:34", "2001:db8:1:3::1"}) {
+            System.out.printf("%-30s %s%n", s, of(InetAddress.ofLiteral(s)));
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of ClientKey (Java 25.0.5.1)}
+\label{lst:ch8-clientkey-output}
+\begin{minted}[linenos=false]{text}
+192.0.2.7                      c0000207
+::ffff:192.0.2.7               c0000207
+2001:db8:1:2::1                20010db800010002
+2001:db8:1:2:5cff:fe00:12:34   20010db800010002
+2001:db8:1:3::1                20010db800010003
+\end{minted}
+\end{listing}
+
+The first two lines are the same client: Java turns an \gls{ip} version~4 address in version~6 form back into version~4 by itself. Lines three and four are two addresses of the same network, so they share a line.
+
+The opposite mistake is also possible. Behind the \gls{nat} of a company or a mobile provider, thousands of honest people share one address. A hard limit per address locks all of them out as soon as one misbehaves. For them, the next idea is better than refusing.
+
+\subsection{Let the Client Pay First}
+
+An anonymous client can pay with computing time. The server asks a \textbf{puzzle} that takes long to solve and is easy to check (Figure~\ref{fig:ch8-puzzle}). An honest client pays once and hardly notices it. An attacker with 100\,000 connections pays 100\,000 times. Cynthia Dwork and Moni Naor proposed the principle in 1992 against unwanted mail. \gls{rfc}~8019 uses it to protect the key exchange of \gls{vpn} gateways, and Listing~\ref{lst:ch8-puzzle} follows its idea in a simplified form.
+
+The most important property is that \textbf{the server stores nothing}. Otherwise the attacker would ask for a million puzzles and fill the memory. So the question is not a random number, which the server would have to remember. It is computed with a secret key from the address, the port and the current minute, like the \texttt{SYN} cookie of Section~\ref{sec:ch3-security}. When the answer arrives, the server computes the question a second time.
+
+The key makes sure that a client cannot prepare questions itself. Any \gls{mac} would do. The program uses \gls{kmac}, the one based on SHA-3 from NIST SP~800-185. The \gls{jdk} does not offer it, \gls{bc} does. The puzzle itself uses SHA-256 from the \gls{jdk}.
+
+\begin{figure}[H]
+\caption{A client puzzle: the client pays first, and the server keeps no state}
+\label{fig:ch8-puzzle}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dgray] at (0,0) {client}; \node[dfn] at (9.5,0) {server};
+  \draw[gray] (0,-0.4) -- (0,-6.3); \draw[gray] (9.5,-0.4) -- (9.5,-6.3);
+  \draw[->,thick] (0,-0.95) -- node[above] {hello} (9.5,-0.95);
+  \node[anchor=east,align=right,draw,fill=yellow!20] at (9.3,-1.65) {question $=$ KMAC(key, address, port, minute)};
+  \draw[->,thick] (9.5,-2.35) -- node[above] {question, 20 bits} (0,-2.35);
+  \node[anchor=west,align=left] at (9.7,-2.35) {stores nothing};
+  \node[anchor=west,align=left,draw,fill=red!15] at (0.2,-3.25) {tries 0, 1, 2, \dots{} until SHA-256(question, answer)\\starts with 20 zero bits: about a million attempts};
+  \draw[->,thick] (0,-4.2) -- node[above] {answer} (9.5,-4.2);
+  \node[anchor=east,align=right,draw,fill=green!20] at (9.3,-4.95) {computes the question again, and hashes once};
+  \draw[->,thick] (9.5,-5.75) -- node[above] {welcome: now the expensive work starts} (0,-5.75);
+\end{tikzpicture}
+\end{figure}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A puzzle without memory on the server}
+\label{lst:ch8-puzzle}
+\begin{minted}{java}
+package com.net.ch8;
+
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import org.bouncycastle.crypto.macs.KMAC;
+import org.bouncycastle.crypto.params.KeyParameter;
+
+/** Expensive for the client, cheap for the server, which remembers nothing. */
+final class Puzzle {
+
+    private static final byte[] PURPOSE =
+            "puzzle".getBytes(StandardCharsets.US_ASCII);
+    private final KeyParameter key;                // known only to the server
+    private final int bits;
+
+    Puzzle(byte[] key, int bits) {
+        this.key = new KeyParameter(key);
+        this.bits = bits;
+    }
+
+    /** Different for every connection, and in every minute. */
+    byte[] question(InetSocketAddress client, long minute) {
+        byte[] address = client.getAddress().getAddress();
+        byte[] data = ByteBuffer.allocate(address.length + 12)
+                .put(address).putInt(client.getPort()).putLong(minute).array();
+        KMAC mac = new KMAC(128, PURPOSE);
+        mac.init(key);
+        mac.update(data, 0, data.length);
+        byte[] question = new byte[16];
+        mac.doFinal(question, 0, question.length);
+        return question;
+    }
+
+    /** The client's part: try one number after the other. */
+    static long solve(byte[] question, int bits) {
+        long answer = 0;
+        while (zeroBits(question, answer) < bits) {
+            answer++;
+        }
+        return answer;
+    }
+
+    /** The server's part: compute the question again, and hash once. */
+    boolean check(InetSocketAddress client, long minute, long answer) {
+        return zeroBits(question(client, minute), answer) >= bits;
+    }
+
+    /** The number of zero bits at the start of SHA-256(question, answer). */
+    private static int zeroBits(byte[] question, long answer) {
+        try {
+            MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            sha.update(question);
+            byte[] hash = sha.digest(ByteBuffer.allocate(8).putLong(answer).array());
+            return Long.numberOfLeadingZeros(ByteBuffer.wrap(hash).getLong());
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}
+\end{minted}
+
+How it works:
+\begin{enumerate}
+    \item \texttt{question} computes 16~bytes from the connection and the minute. The word \texttt{puzzle} is a part of the \gls{kmac} input that separates this use of the key from any other.
+    \item \texttt{solve} is the client's work. A hash cannot be calculated backwards, so it can only try. For each additional bit it needs twice as many attempts: about $2^{20}$, one million, for 20~bits.
+    \item \texttt{check} needs one \gls{kmac} and one hash, no matter how difficult the puzzle was.
+\end{enumerate}
+
+\Needspace{9\baselineskip}
+\captionof{listing}{What the puzzle costs both sides}
+\label{lst:ch8-puzzledemo}
+\begin{minted}{java}
+package com.net.ch8;
+
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.security.SecureRandom;
+
+/** What a puzzle costs the client, and what it costs the server. */
+public class PuzzleDemo {
+
+    static final int PUZZLES = 50;
+
+    public static void main(String[] args) {
+        byte[] key = new byte[32];
+        new SecureRandom().nextBytes(key);
+        InetAddress address = InetAddress.ofLiteral("192.0.2.7");
+        long minute = System.currentTimeMillis() / 60_000;
+        run(new Puzzle(key, 12), 12, address, minute);          // warm up
+        System.out.println("bits   attempts   client      server");
+        for (int bits = 8; bits <= 20; bits += 4) {
+            System.out.println(run(new Puzzle(key, bits), bits, address, minute));
+        }
+        Puzzle puzzle = new Puzzle(key, 20);
+        InetSocketAddress mine = new InetSocketAddress(address, 50_000);
+        long answer = Puzzle.solve(puzzle.question(mine, minute), 20);
+        System.out.println("my connection       "
+                + puzzle.check(mine, minute, answer));
+        System.out.println("another connection  "
+                + puzzle.check(
+                        new InetSocketAddress(address, 50_001), minute, answer));
+        System.out.println("a minute later      "
+                + puzzle.check(mine, minute + 1, answer));
+    }
+
+    static String run(Puzzle puzzle, int bits, InetAddress address, long minute) {
+        long attempts = 0, client = 0, server = 0;
+        for (int port = 1; port <= PUZZLES; port++) {
+            InetSocketAddress from = new InetSocketAddress(address, port);
+            byte[] question = puzzle.question(from, minute);
+            long t0 = System.nanoTime();
+            long answer = Puzzle.solve(question, bits);
+            long t1 = System.nanoTime();
+            if (!puzzle.check(from, minute, answer)) {
+                throw new IllegalStateException("wrong answer");
+            }
+            server += System.nanoTime() - t1;
+            client += t1 - t0;
+            attempts += answer + 1;
+        }
+        return String.format("%4d %,10d %8.2f ms %8.3f ms", bits, attempts / PUZZLES,
+                client / 1e6 / PUZZLES, server / 1e6 / PUZZLES);
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of PuzzleDemo (Java 25.0.5.1, BC 1.87, macOS)}
+\label{lst:ch8-puzzledemo-output}
+\begin{minted}[linenos=false]{text}
+bits   attempts   client      server
+   8        291     0.06 ms    0.048 ms
+  12      5,088     1.09 ms    0.023 ms
+  16     61,979    11.49 ms    0.067 ms
+  20    809,411   123.22 ms    0.050 ms
+my connection       true
+another connection  false
+a minute later      false
+\end{minted}
+\end{listing}
+
+With 20~bits, the client works for 123~ms, and the server for less than 0.1~ms. The last three lines show that an answer cannot be passed on: it is valid only for this connection and this minute. A real server also accepts the minute before, because a client may ask at the end of a minute and answer at the beginning of the next.
+
+A puzzle has limits that should be known before it is used:
+\begin{itemize}
+    \item \textbf{It is unfair itself.} An old telephone needs much longer than a fast computer, and a graphics card or a special chip computes SHA-256 far faster than both.
+    \item \textbf{A botnet has many processors} that cost the attacker nothing.
+    \item \textbf{It costs honest clients} time and battery. So ask only under attack, and make the puzzle harder step by step.
+    \item \textbf{An answer can be used again} on the same connection within its minute. That is harmless if a connection is let in only once.
+\end{itemize}
+
+\subsection{Attacks on the Fairness Itself}
+
+The tools of this chapter are new targets. Table~\ref{tab:ch8-attacks} lists what can go wrong with them.
+
+\begin{table}[H]
+\caption{Attacks on fairness, and what helps}
+\label{tab:ch8-attacks}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{5.3cm}>{\raggedright\arraybackslash}p{5.2cm}}
+\hline
+\textbf{Target} & \textbf{The attack} & \textbf{The defence} \\ \hline\hline
+The name & Send a false name, or somebody else's, to use up that client's share & Count only by names that were checked: the address of the connection, or the account after the login \\ \hline
+The table of clients & Appear with millions of names, until the lines or buckets fill the memory & Delete idle entries, limit the size of the table; count anonymous clients by network \\ \hline
+The cost & Send small requests that are very expensive to answer & Count the work, not the requests; correct the credit after the work \\ \hline
+The burst & Save tokens, then send everything from many clients in the same moment & A limit for all clients together, below the capacity \\ \hline
+The refusal & Cause many refusals, if refusing is expensive & Refuse early and cheaply, before the login and before reading the whole request \\ \hline
+\end{tabular}
+\end{table}
+
+A limit for all clients together remains necessary in any case. A thousand clients can each stay within their fair share and still be too many. Then the server must refuse (Section~\ref{sec:ch7-security}), and fairness only decides whom.
+
+\section{Choosing}
+\label{sec:ch8-choosing}
+
+\begin{itemize}
+    \item \textbf{Start with a line per client} wherever requests wait. It costs little and prevents the most common problem.
+    \item \textbf{Count by client,} not by connection and not by thread.
+    \item \textbf{Give each line its own limit,} so that the client that sends too much is the one that is refused.
+    \item \textbf{Count the cost} if requests differ a lot: bytes, milliseconds or rows, with deficit round robin.
+    \item \textbf{Use weights,} not strict priorities, for clients that should get more.
+    \item \textbf{Limit each turn} in an event loop: one read, one buffer.
+    \item \textbf{Add a token bucket} as a generous upper limit against accidents. Choose its size for the bursts of honest clients.
+    \item \textbf{Slow down streams,} and refuse requests.
+    \item \textbf{Use fair locks} only for things that are held long, such as pooled connections.
+    \item \textbf{Count anonymous clients by network,} give them a small common share, and count by account after the login.
+    \item \textbf{Keep puzzles for an attack.} Most servers never need them.
+\end{itemize}
+
+\section{Summary}
+
+\begin{itemize}
+    \item A server can be fast on average and useless for most clients, if one client takes everything.
+    \item Max-min fairness gives small wishes in full, and divides the rest equally. Asking for more does not help.
+    \item Jain's index measures how even the shares are. Look at the total as well.
+    \item First come, first served counts requests, not clients. With a line for each client, the wait of the polite ones fell from 654 to 12~ms, and only the greedy one was refused.
+    \item Taking turns by messages favours large messages. Deficit round robin counts bytes, and saves unused credit for the next turn.
+    \item Strict priority can starve the others. Weights cannot.
+    \item An event loop that reads until a socket is empty may never come back from a greedy client.
+    \item A token bucket has a rate for the long run and a size for bursts. A server can also slow a client down by reading more slowly.
+    \item A fair lock avoids long waits, but it was handed over less than half as often.
+    \item \gls{tcp} adds slowly and halves after a loss. This removes the difference between two connections, although nobody compares them.
+    \item \gls{tcp} shares a line equally between connections. Four connections get four shares.
+    \item Fairness needs names that are checked and hard to multiply. Before the login, count by network. A puzzle makes each new name cost something.
+\end{itemize}
+
+\section{Further Reading}
+
+\begin{itemize}
+    \item \href{https://www.rfc-editor.org/rfc/rfc970}{\gls{rfc}~970}, On Packet Switches With Infinite Storage, John Nagle, 1985: a short text with an early description of fair queues, still easy to read.
+    \item Raj Jain, Dah-Ming Chiu and William Hawe, \href{https://arxiv.org/abs/cs/9809099}{\emph{A Quantitative Measure of Fairness and Discrimination}}, 1984: the fairness index.
+    \item M.~Shreedhar and George Varghese, \href{https://openscholarship.wustl.edu/cse_research/339}{\emph{Efficient Fair Queueing using Deficit Round Robin}}, technical report, 1994 (published at SIGCOMM~1995); the Linux manual page \href{https://man7.org/linux/man-pages/man8/tc-drr.8.html}{\texttt{tc-drr(8)}}.
+    \item \href{https://www.rfc-editor.org/rfc/rfc8290}{\gls{rfc}~8290}, The Flow Queue CoDel Packet Scheduler: fair queues in routers and in the Linux kernel, based on deficit round robin.
+    \item \href{https://www.rfc-editor.org/rfc/rfc5681}{\gls{rfc}~5681}, TCP Congestion Control, and \href{https://www.rfc-editor.org/rfc/rfc9438}{\gls{rfc}~9438}, CUBIC (Section~3.3 on round trips and fairness).
+    \item Dah-Ming Chiu and Raj Jain, \href{https://doi.org/10.1016/0169-7552(89)90019-6}{\emph{Analysis of the Increase and Decrease Algorithms for Congestion Avoidance in Computer Networks}}, 1989: why \gls{tcp} adds and divides.
+    \item Bob Briscoe, \href{https://datatracker.ietf.org/doc/html/draft-briscoe-tsvarea-fair-02}{\emph{Flow Rate Fairness: Dismantling a Religion}}, an Internet draft that argues against fairness between connections.
+    \item \href{https://aws.amazon.com/builders-library/fairness-in-multi-tenant-systems/}{Fairness in multi-tenant systems}, and \href{https://aws.amazon.com/builders-library/workload-isolation-using-shuffle-sharding/}{Workload isolation using shuffle-sharding}, Amazon Builders' Library.
+    \item \href{https://sre.google/sre-book/handling-overload/}{Handling Overload}, a chapter of \emph{Site Reliability Engineering}, Google: limits per customer.
+    \item \href{https://stripe.com/blog/rate-limiters}{Scaling your API with rate limiters}, Stripe: four kinds of limits in one real system.
+    \item \href{https://kubernetes.io/docs/concepts/cluster-administration/flow-control/}{API Priority and Fairness}, Kubernetes: fair queues and shuffle sharding in practice.
+    \item \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html}{\texttt{ReentrantLock}} and \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html}{\texttt{Semaphore}}, Java SE 25 \gls{api} documentation, on fairness.
+    \item \href{https://www.rfc-editor.org/rfc/rfc8019}{\gls{rfc}~8019}, Protecting IKEv2 Implementations from Distributed Denial-of-Service Attacks (Section~4.4 on puzzles); Cynthia Dwork and Moni Naor, \href{https://www.wisdom.weizmann.ac.il/~naor/PAPERS/pvp.pdf}{\emph{Pricing via Processing}}, 1992; \href{https://csrc.nist.gov/pubs/sp/800/185/final}{NIST SP~800-185} (\gls{kmac}).
+    \item John Douceur, \href{https://www.freehaven.net/anonbib/cache/sybil.pdf}{\emph{The Sybil Attack}}, 2002; \href{https://cwe.mitre.org/data/definitions/770.html}{CWE-770}, allocation without limits.
+\end{itemize}
+
+\subsection{Books}
+
+\begin{itemize}
+    \item James F.~Kurose and Keith W.~Ross, \emph{Computer Networking: A Top-Down Approach}, 8th edition, Pearson, 2020. The chapters on the transport layer and on routers explain congestion control, fairness and fair queues.
+    \item Michael T.~Nygard, \emph{Release It!}, 2nd edition, Pragmatic Bookshelf, 2018. How to keep the trouble of one client away from the others.
+\end{itemize}
+
+\subsection{Videos}
+
+\begin{itemize}
+    \item Jon Moore, \href{https://thestrangeloop.com/2017/stop-rate-limiting-capacity-management-done-right.html}{Stop Rate Limiting! Capacity Management Done Right}, Strange Loop 2017: why the number of open requests is often a better limit than a rate.
+\end{itemize}
+
+\subsection{Online Courses}
+
+\begin{itemize}
+    \item David Wetherall, \href{https://media.pearsoncmg.com/ph/streaming/esm/tanenbaum5e_videonotes/tanenbaum_videoNotes.html}{\emph{Computer Networks}, video notes}, free: see 7-2 (fairness of allocations), 7-3 (\gls{aimd}), 9-4 (fair queuing) and 9-5 (traffic shaping).
+\end{itemize}
+
+\subsection{Practice}
+
+\begin{itemize}
+    \item Give \texttt{FairQueue} weights: a client with weight 3 may take three requests in each turn.
+    \item Let one polite client of \texttt{FairServerTest} open four requests at once. How many answers does it get, and who loses them?
+    \item Let the greedy client of \texttt{FairServerTest} use 20 names instead of one. Which of the three designs still helps?
+    \item Change \texttt{TurnLoop} to buffers of 1~KiB and of 1~MiB. How do the slowest answer and the throughput of the greedy client change?
+    \item Give each client of \texttt{FairServer} a token bucket for bytes.
+    \item In \texttt{TcpShares}, start with 70 and 20, and subtract 10 instead of halving. Which panel of Figure~\ref{fig:ch8-rules} do you get?
+\end{itemize}
+
+All links were checked when this chapter was written. The video and the course were found and listed, but not watched. Nothing in this chapter was run on Linux.

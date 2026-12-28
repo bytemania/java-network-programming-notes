@@ -280,7 +280,7 @@ final class LoopEcho {
         if (client != null) {
             client.configureBlocking(false);
             client.setOption(StandardSocketOptions.TCP_NODELAY, true);
-            Selector loop = loops[next++ % loops.length];
+            Selector loop = loops[Math.floorMod(next++, loops.length)];
             client.register(loop, SelectionKey.OP_READ);
             loop.wakeup();                       // so that it sees the new key
         }
@@ -606,18 +606,19 @@ import java.net.InetAddress;
 import java.net.Socket;
 import java.util.Arrays;
 import java.util.Random;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 
 /** Sends messages at a chosen rate. Each message carries its planned start time. */
 final class Load {
 
     private final long[] times;                  // in nanoseconds, one per answer
-    private final AtomicInteger answers = new AtomicInteger();
+    private int answers;                         // guarded by this
+    private boolean finished;                    // guarded by this
 
     /** Sends rate messages per second, spread over the connections. */
     Load(int port, int connections, int rate, int seconds) throws Exception {
         times = new long[rate * seconds];
+        Arrays.fill(times, Long.MAX_VALUE);      // no answer: endlessly slow
         DataOutputStream[] out = new DataOutputStream[connections];
         for (int i = 0; i < connections; i++) {
             Socket s = new Socket(InetAddress.getLoopbackAddress(), port);
@@ -638,13 +639,16 @@ final class Load {
         }
 
         long end = System.nanoTime() + 10_000_000_000L;
-        while (answers.get() < times.length && System.nanoTime() < end) {
+        while (lost() > 0 && System.nanoTime() < end) {
             Thread.sleep(10);
         }
         for (DataOutputStream o : out) {
             o.close();
         }
-        Arrays.sort(times);
+        synchronized (this) {
+            finished = true;                     // a late answer changes nothing
+            Arrays.sort(times);
+        }
     }
 
     private void receive(Socket s) {
@@ -652,20 +656,27 @@ final class Load {
             DataInputStream in = new DataInputStream(s.getInputStream());
             while (true) {
                 long planned = in.readLong();
-                times[answers.getAndIncrement()] = System.nanoTime() - planned;
+                record(System.nanoTime() - planned);
             }
         } catch (IOException e) {
             // closed after the last answer
         }
     }
 
-    int lost() {
-        return times.length - answers.get();
+    private synchronized void record(long time) {
+        if (!finished) {
+            times[answers++] = time;
+        }
+    }
+
+    synchronized int lost() {
+        return times.length - answers;
     }
 
     /** The time, in milliseconds, that p percent of the messages did not exceed. */
-    double percentile(double p) {
-        return times[(int) Math.ceil(times.length * p / 100) - 1] / 1e6;
+    synchronized double percentile(double p) {
+        long time = times[(int) Math.ceil(times.length * p / 100) - 1];
+        return time == Long.MAX_VALUE ? Double.POSITIVE_INFINITY : time / 1e6;
     }
 }
 \end{minted}
@@ -675,7 +686,7 @@ How it works:
     \item The constructor opens the connections. For each one, a virtual thread waits for answers in \texttt{receive}.
     \item The main loop computes the planned time of the next message, waits until then, and writes that time as the message. The connections take turns.
     \item \texttt{receive} subtracts the time in the message from the current time, and stores the result.
-    \item At the end all times are sorted. A percentile is then just a position in the array.
+    \item At the end all times are sorted. A percentile is then just a position in the array. A message without an answer keeps the largest value, so it counts as endlessly slow and not as fast.
 \end{enumerate}
 
 One detail matters more than all others: the message carries the \emph{planned} time, not the time of the \texttt{write}. The next section shows why.
@@ -881,7 +892,7 @@ messages/s    median      99 %
 Figure~\ref{fig:ch7-knee} shows the numbers of Listing~\ref{lst:ch7-knee-output} as a curve. Its shape is typical, and engineers call the bend the \emph{knee}:
 \begin{itemize}
     \item \textbf{Up to about 600,} the load makes no difference. A free place is almost always found.
-    \item \textbf{At 700 and 800,} the median is still fine, but the 99th percentile rises. Messages sometimes come in groups, and then a queue forms for a moment.
+    \item \textbf{At 700 and 800,} the median is still fine, but the 99th percentile rises. How early it does so differs from run to run. Messages sometimes come in groups, and then a queue forms for a moment.
     \item \textbf{From 900 on,} more arrives than can be served. The queue grows as long as the load goes on, and so do the answer times. They now depend only on how long the test runs.
 \end{itemize}
 
@@ -1205,7 +1216,7 @@ The two columns of Listing~\ref{lst:ch7-scaling-output} tell different stories.
 
 \textbf{Without work, loops do not help.} One loop already answers 126\,000 messages per second. More loops add almost nothing, since the loop is not the bottleneck here. The time goes into the clients and into the kernel, which moves every message. This is the lesson of Figure~\ref{fig:ch7-path} again: improving something that is not the bottleneck changes nothing.
 
-Virtual threads reach the same speed as eight loops without any setting, because the \gls{jdk} uses one carrier thread per core by default.
+Virtual threads come close to eight loops without any setting, because the \gls{jdk} uses one carrier thread per core by default.
 
 The limit has a general form, \textbf{Amdahl's law}. If a part $s$ of the work cannot be shared out, then no number of cores makes the program more than $1/s$ times faster. With $s = 5\,\%$, the end is reached at 20 times, even with 1000 cores. In a server, that part is whatever all threads must share: a lock, a common queue, one log file.
 
@@ -1316,8 +1327,9 @@ public class ReusePort {
             Thread.ofPlatform().daemon().start(() -> {
                 try {
                     while (true) {
-                        listener.accept().close();
-                        accepted.incrementAndGet(number);
+                        Socket client = listener.accept();
+                        accepted.incrementAndGet(number);     // counted before the
+                        client.close();                       // client sees the end
                     }
                 } catch (Exception e) {
                     System.out.println(e);
@@ -1443,7 +1455,7 @@ the loop needs 2 ms for each client
 \end{minted}
 \end{listing}
 
-In the first case everybody was connected almost at once (Listing~\ref{lst:ch7-burst-output}). In the second, accepting all clients should take $1000 \times 2$~ms, about two seconds. But some clients needed six seconds, and 116 failed.
+In the first case everybody was connected almost at once (Listing~\ref{lst:ch7-burst-output}). In the second, accepting all clients should take $1000 \times 2$~ms, about two seconds. But some clients needed six seconds, and some failed: 116 in this run. This number differs a lot from run to run.
 
 Figure~\ref{fig:ch7-burst} explains the steps. When the queue is full, the kernel throws the \texttt{SYN} away and says nothing. The client's kernel waits, first for one second, and tries again. If the queue is full at that moment too, it waits again, and longer. Between the attempts there may be free places, but nobody knows. On this Mac, the clients gave up after five attempts. Linux tries longer: by default it repeats the \texttt{SYN} six times, and gives up only after about two minutes.
 
@@ -1682,7 +1694,7 @@ final class Balancer {
     static final class Backend {
         final int port;
         int open, total;                         // guarded by the balancer
-        long downUntil;
+        long downUntil = System.nanoTime();      // left out until then
 
         Backend(int port) {
             this.port = port;
@@ -1733,13 +1745,14 @@ final class Balancer {
 
     private synchronized Backend choose() {
         long now = System.nanoTime();
-        List<Backend> up = backends.stream().filter(b -> b.downUntil < now).toList();
+        List<Backend> up =
+                backends.stream().filter(b -> now - b.downUntil >= 0).toList();
         if (up.isEmpty()) {
             return null;
         }
         Backend b = leastConnections
                 ? up.stream().min(Comparator.comparingInt(x -> x.open)).get()
-                : up.get(next++ % up.size());
+                : up.get(Math.floorMod(next++, up.size()));
         b.open++;
         return b;
     }
@@ -2089,7 +2102,7 @@ ring, 200 points each: 20.0 % move; clients [21643, 19390, 20523, 18467, 19977]
 \end{minted}
 \end{listing}
 
-With the remainder, 80\,\% of the clients had to move (Listing~\ref{lst:ch7-ringdemo-output}). With the ring and 200 places for each server it was 20\,\%, which is exactly the share that the fifth server should have. With only one place each, chance decides: the new server got 72\,\% of all clients. The keys are random, so every run gives slightly different numbers.
+With the remainder, 80\,\% of the clients had to move (Listing~\ref{lst:ch7-ringdemo-output}). With the ring and 200 places for each server it was 20\,\%, which is exactly the share that the fifth server should have. With only one place each, chance decides: in this run the new server got 72\,\% of all clients, and in another it may get far less. The keys are random, so every run gives slightly different numbers.
 
 \textbf{Why SipHash?} Clients often choose their own names. An attacker who knows the hash function can search for a million names that all lead to the same server, and overload it while the others are idle. SipHash is a hash function with a secret key, made for this case. Without the key, nobody can compute where a name will land. The \gls{jdk} has no SipHash in its \gls{api}. \texttt{HmacSHA256} from the \gls{jca} would also be safe, but is slower. All balancers need the same key, and it must be kept as carefully as a password.
 
@@ -2337,9 +2350,9 @@ Your budget & Produce traffic until the autoscaler has started hundreds of copie
 \end{tabular}
 \end{table}
 
-Two remarks. First, a limit \emph{for each client} is as important as the total limit. Without it, one attacker takes all the places, and the honest clients get \texttt{BUSY}. With \gls{ip} version~6, count by the \texttt{/64} network and not by the address, because one customer usually has a whole network of them (Chapter~\ref{sec:ch2-addr}). Second, not every flood is an attack. The clients of Section~\ref{sec:ch7-retry} that come back all at once look the same to the server. The same limits protect against both.
+Two remarks. First, a limit \emph{for each client} is as important as the total limit. Without it, one attacker takes all the places, and the honest clients get \texttt{BUSY}. With \gls{ip} version~6, count by the \texttt{/64} network and not by the address, because one customer usually has a whole network of them (Chapter~\ref{sec:ch2-addr}). Second, not every flood is an attack. The clients of Section~\ref{sec:ch7-retry} that come back all at once look the same to the server. The same limits protect against both. Chapter~\ref{sec:ch8-fair} shows how to share a server fairly.
 
-A flood that fills the line to your server cannot be stopped \emph{in} the server, because the line is already full. That is the job of the network provider. Chapter~\ref{sec:ch10-sec} builds the limits for connections and slow clients.
+A flood that fills the line to your server cannot be stopped \emph{in} the server, because the line is already full. That is the job of the network provider. Chapter~\ref{sec:ch11-sec} builds the limits for connections and slow clients.
 
 \section{Choosing}
 \label{sec:ch7-choosing}

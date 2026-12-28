@@ -1867,7 +1867,7 @@ Mixed-up buffers & A buffer is reused or changed while a write or a worker still
 
 Some of these need a comment:
 \begin{itemize}
-    \item \textbf{Fairness.} The servers of this chapter call \texttt{read} once per round, not until it returns 0. With level triggering nothing is lost, since the rest is reported again, and one client that sends at full speed cannot keep the loop to itself.
+    \item \textbf{Fairness.} The servers of this chapter call \texttt{read} once per round, not until it returns 0. With level triggering nothing is lost, since the rest is reported again, and one client that sends at full speed cannot keep the loop to itself. Section~\ref{sec:ch8-loop} measures the difference.
     \item \textbf{No descriptors.} When the limit is reached, \texttt{accept} throws an exception and does not say which connection it concerns. A test on macOS with a limit of 200 descriptors showed one failed \texttt{accept}, after which the listener was no longer ready: the waiting connection was gone. The \texttt{accept(2)} page of Linux lists the same error (\texttt{EMFILE}). If the connection stays in the queue there, a level-triggered listener is reported again and again, and the loop spins until a descriptor is free. The safe design is the one of \texttt{FrameServer}: count the connections and refuse them well below the limit.
     \item \textbf{A spinning selector that is not your fault.} Early versions of Java on Linux had a bug in which \texttt{select} returned at once with nothing selected, again and again. Netty still carries the remedy in its \texttt{NioEventLoop}: after 512 such returns in a row, it opens a new selector and moves all channels to it. On a current \gls{jdk}, look for the reason in your own loop first.
 \end{itemize}
@@ -2008,7 +2008,7 @@ Listing~\ref{lst:ch5-order-output} shows why this error is easy to make and hard
 
 Without a \texttt{ByteBuffer}, \texttt{Pack} from \gls{bc} has a method for each order, and \texttt{Integer.reverseBytes} converts a number that was read the wrong way round. \texttt{ByteOrder.nativeOrder} is for data that stays on one machine, never for a protocol: the same program would then write different bytes on different processors.
 
-Little-endian is not wrong in itself, and cryptography uses it often. ChaCha20 (\gls{rfc}~8439), X25519 (\gls{rfc}~7748) and Argon2 (\gls{rfc}~9106), which Section~\ref{sec:ch5-offload} used, all define their numbers in little-endian order. A protocol can therefore have big-endian lengths around little-endian cryptography. The rules are simple: a specification names the order of every number, a new protocol uses big-endian unless there is a reason against it, and the code sets the order explicitly when it is not the default. Chapter~\ref{sec:ch9-interop} returns to this with peers in other languages.
+Little-endian is not wrong in itself, and cryptography uses it often. ChaCha20 (\gls{rfc}~8439), X25519 (\gls{rfc}~7748) and Argon2 (\gls{rfc}~9106), which Section~\ref{sec:ch5-offload} used, all define their numbers in little-endian order. A protocol can therefore have big-endian lengths around little-endian cryptography. The rules are simple: a specification names the order of every number, a new protocol uses big-endian unless there is a reason against it, and the code sets the order explicitly when it is not the default. Chapter~\ref{sec:ch10-interop} returns to this with peers in other languages.
 
 \section{Selectors or Sockets with Virtual Threads?}
 \label{sec:ch5-versus}

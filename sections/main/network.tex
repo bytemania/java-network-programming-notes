@@ -14,7 +14,7 @@
 
 Every protocol of the next volume of these notes, \emph{Java Network Protocols}, from \gls{smime} to the cloud storage \glspl{api}, ends up as bytes written to a socket and read from another socket on a different machine. Before the protocols can be studied in detail, the reader needs a clear picture of what happens below them: how data crosses a network, what a socket is, which Java classes reach it, and what can go wrong on the first connection. This chapter gives that picture and opens this volume, which goes from the first socket to a channel protected with \gls{bc}.
 
-Figure~\ref{fig:ch1-map} shows how this volume prepares the protocols of Volume~3. Its ten chapters are not a general course in networking: they cover only what those protocols need, and all of them run over \gls{tcp}.
+Figure~\ref{fig:ch1-map} shows how this volume prepares the protocols of Volume~3. Its eleven chapters are not a general course in networking: they cover only what those protocols need, and all of them run over \gls{tcp}.
 
 \begin{figure}[H]
 \caption{The chapters of this volume and the parts of Volume 3 that build on them}
@@ -28,8 +28,8 @@ Figure~\ref{fig:ch1-map} shows how this volume prepares the protocols of Volume~
     node[midway, right, font=\scriptsize, text=black] {build on};
   \foreach \t [count=\i from 0] in {1 Getting\\started, 2 Network\\addressing, 3 TCP sockets\\in depth, 4 Buffers\\and framing, 5 NIO}
     \node[ddata, minimum width=2.15cm, minimum height=1.05cm, font=\scriptsize] at (\i*2.4+1.2,0.95) {\t};
-  \foreach \t [count=\i from 0] in {6 Client/server\\and pools, 7 Network\\scalability, 8 Debugging, 9 Interop-\\erability, 10 Security\\with BC}
-    \node[ddata, minimum width=2.15cm, minimum height=1.05cm, font=\scriptsize] at (\i*2.4+1.2,-0.35) {\t};
+  \foreach \t [count=\i from 0] in {6 Client/server\\and pools, 7 Network\\scalability, 8 Fairness, 9 Debugging, 10 Interop-\\erability, 11 Security\\with BC}
+    \node[ddata, minimum width=2.15cm, minimum height=1.05cm, font=\scriptsize] at (\i*2.4,-0.35) {\t};
   \node[font=\small\bfseries] at (6,-1.3) {Volume 2: Java Network Programming};
 \end{tikzpicture}
 \end{figure}
@@ -369,7 +369,7 @@ Reply: echo: second line
 
 \subsection{Talking to netcat}
 
-A protocol is defined by the bytes on the wire, not by the program that sends them. The tool \texttt{nc} (netcat) opens a \gls{tcp} connection and copies its standard input to the socket and the socket to its standard output, so it can play either side of a text protocol. Listing~\ref{lst:ch1-nc} uses it first as a client of the Java server, then as a server for the Java client. Both work, because both sides agree on the only rule of this protocol: lines of \gls{utf8} text that end with a line feed. Chapter~\ref{sec:ch9-interop} studies what happens when two sides agree less well.
+A protocol is defined by the bytes on the wire, not by the program that sends them. The tool \texttt{nc} (netcat) opens a \gls{tcp} connection and copies its standard input to the socket and the socket to its standard output, so it can play either side of a text protocol. Listing~\ref{lst:ch1-nc} uses it first as a client of the Java server, then as a server for the Java client. Both work, because both sides agree on the only rule of this protocol: lines of \gls{utf8} text that end with a line feed. Chapter~\ref{sec:ch10-interop} studies what happens when two sides agree less well.
 
 \begin{listing}[H]
 \caption{netcat as a client of EchoServer, and as a server for EchoClient (macOS)}
@@ -418,7 +418,7 @@ The output (shortened to fit the page) shows four things that later chapters exp
     \item The two earlier connections, from Listing~\ref{lst:ch1-run} and the first \texttt{nc} run, are in the state \texttt{TIME\_WAIT}, on the client side. The side that closes first keeps the connection in this state for a while after it ends, so that late packets of the old connection cannot be taken for packets of a new one. Chapter~\ref{sec:ch3-tcp} explains the states, and Chapter~\ref{sec:ch7-scale} shows why \texttt{TIME\_WAIT} matters for a busy client.
 \end{itemize}
 
-On Linux, \texttt{ss -tanp} replaces \texttt{netstat}. A capture of the packets themselves, with \texttt{tcpdump} or Wireshark, shows the handshake, the data and the closing segments; it needs administrator rights and is the subject of Chapter~\ref{sec:ch8-debug}.
+On Linux, \texttt{ss -tanp} replaces \texttt{netstat}. A capture of the packets themselves, with \texttt{tcpdump} or Wireshark, shows the handshake, the data and the closing segments; it needs administrator rights and is the subject of Chapter~\ref{sec:ch9-debug}.
 
 The program can also see its own connection. \texttt{getLocalSocketAddress} and \texttt{getRemoteSocketAddress} return the two ends, as the client of Listing~\ref{lst:ch1-client} prints. Logging both ends of every connection, as the server does, is the first help when something goes wrong.
 
@@ -630,7 +630,7 @@ read timeout:    SocketTimeoutException: Read timed out (500 ms)
 \end{minted}
 \end{listing}
 
-The rule that follows is simple: \textbf{every network call needs a timeout}. A connect timeout, a read timeout on every socket, and a limit on the total time of an exchange where the protocol allows it. The defaults of the \gls{jdk} are to wait without a limit. Chapter~\ref{sec:ch8-debug} gives the full catalogue of network exceptions, with their causes and the tools that find them.
+The rule that follows is simple: \textbf{every network call needs a timeout}. A connect timeout, a read timeout on every socket, and a limit on the total time of an exchange where the protocol allows it. The defaults of the \gls{jdk} are to wait without a limit. Chapter~\ref{sec:ch9-debug} gives the full catalogue of network exceptions, with their causes and the tools that find them.
 
 \section{Security from the First Line}
 \label{sec:ch1-security}
@@ -646,13 +646,13 @@ The echo server sends its bytes in the clear and believes whoever connects. On a
 \begin{tabular}{>{\raggedright\arraybackslash}p{2.8cm}>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}p{3.0cm}}
 \hline
 \textbf{Attacker} & \textbf{Can} & \textbf{Property lost} & \textbf{Chapters} \\ \hline\hline
-Passive eavesdropper & Read every byte on the path, record it for later & Confidentiality & \ref{sec:ch10-sec}; Vol.~3, ch.~\vthreenum{smime}--\vthreenum{mtls} \\ \hline
-Active attacker (\gls{mitm}) & Change, insert, replay or drop bytes; pretend to be the server or the client & Integrity, authenticity & \ref{sec:ch10-sec}; Vol.~3, ch.~\vthreenum{smime}--\vthreenum{mtls} \\ \hline
-\gls{dos} attacker & Open many connections, send slowly or send too much & Availability & \ref{sec:ch1-net}, \ref{sec:ch6-cs}, \ref{sec:ch7-scale}, \ref{sec:ch10-sec} \\ \hline
+Passive eavesdropper & Read every byte on the path, record it for later & Confidentiality & \ref{sec:ch11-sec}; Vol.~3, ch.~\vthreenum{smime}--\vthreenum{mtls} \\ \hline
+Active attacker (\gls{mitm}) & Change, insert, replay or drop bytes; pretend to be the server or the client & Integrity, authenticity & \ref{sec:ch11-sec}; Vol.~3, ch.~\vthreenum{smime}--\vthreenum{mtls} \\ \hline
+\gls{dos} attacker & Open many connections, send slowly or send too much & Availability & \ref{sec:ch1-net}, \ref{sec:ch6-cs}--\ref{sec:ch8-fair}, \ref{sec:ch11-sec} \\ \hline
 \end{tabular}
 \end{table}
 
-Confidentiality and integrity need cryptography, and Chapter~\ref{sec:ch10-sec} builds a protected channel by hand, and \vthreepart{transport} uses the standard one, \gls{tls}. Availability needs limits, and some of them belong in the first program.
+Confidentiality and integrity need cryptography, and Chapter~\ref{sec:ch11-sec} builds a protected channel by hand, and \vthreepart{transport} uses the standard one, \gls{tls}. Availability needs limits, and some of them belong in the first program.
 
 \subsection{First Defensive Habits}
 
@@ -749,7 +749,7 @@ Dropped idle /127.0.0.1:49235
 \end{minted}
 \end{listing}
 
-These limits do not make the server secure: anyone who can reach it can still read and change its traffic. They make it harder to exhaust, which is the part of security that no cryptography provides. Chapter~\ref{sec:ch10-sec} adds limits on connections and frames and the protection of the bytes.
+These limits do not make the server secure: anyone who can reach it can still read and change its traffic. They make it harder to exhaust, which is the part of security that no cryptography provides. Chapter~\ref{sec:ch11-sec} adds limits on connections and frames and the protection of the bytes.
 
 \subsection{Bouncy Castle in This Volume}
 
@@ -762,7 +762,7 @@ The cryptography of this volume comes from the \gls{jdk} and from \gls{bc}. The 
 \begin{tabular}{>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{7.2cm}>{\raggedright\arraybackslash}p{2.8cm}}
 \hline
 \textbf{Artifact} & \textbf{Contents} & \textbf{Chapters} \\ \hline\hline
-\texttt{bcprov-jdk18on} & The \texttt{BC} provider and the lightweight cryptography \gls{api} & \ref{sec:ch10-sec}; Vol.~3 \\ \hline
+\texttt{bcprov-jdk18on} & The \texttt{BC} provider and the lightweight cryptography \gls{api} & \ref{sec:ch11-sec}; Vol.~3 \\ \hline
 \texttt{bcutil-jdk18on} & \gls{asn1} utilities shared by the other modules & With the others \\ \hline
 \texttt{bcpkix-jdk18on} & Certificates, certification requests, \gls{cms}, time-stamps & Vol.~3, ch.~\vthreenum{smime}, \vthreenum{mtls}, \vthreenum{as2} \\ \hline
 \texttt{bcjmail-jdk18on} & \gls{smime} with Jakarta Mail (\texttt{bcmail} is the variant for the older \texttt{javax.mail}) & Vol.~3, ch.~\vthreenum{smime}, \vthreenum{smtp}, \vthreenum{as2} \\ \hline
@@ -834,12 +834,12 @@ The examples need Java~25 and, for the \gls{bc} examples, the jar files of Table
 \begin{tabular}{>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{3.4cm}}
 \hline
 \textbf{Task} & \textbf{macOS} & \textbf{Linux} & \textbf{Chapter} \\ \hline\hline
-Open a \gls{tcp} connection by hand & \texttt{nc} (installed) & \texttt{nc} (package \texttt{netcat-openbsd}) & \ref{sec:ch1-net}, \ref{sec:ch9-interop} \\ \hline
+Open a \gls{tcp} connection by hand & \texttt{nc} (installed) & \texttt{nc} (package \texttt{netcat-openbsd}) & \ref{sec:ch1-net}, \ref{sec:ch10-interop} \\ \hline
 List sockets and their states & \texttt{netstat -an -p tcp} & \texttt{ss -tan} & \ref{sec:ch1-net}, \ref{sec:ch3-tcp} \\ \hline
 Sockets of a process & \texttt{lsof -i -n -P} & \texttt{lsof -i -n -P}, \texttt{ss -tanp} & \ref{sec:ch1-net}, \ref{sec:ch3-tcp} \\ \hline
-Capture packets & \texttt{tcpdump} (installed, needs \texttt{sudo}) & \texttt{tcpdump} (needs root) & \ref{sec:ch8-debug} \\ \hline
-Read captures & Wireshark, \texttt{tshark} & Wireshark, \texttt{tshark} & \ref{sec:ch8-debug} \\ \hline
-\gls{jvm} diagnostics & \texttt{jcmd}, \texttt{jfr} (in the \gls{jdk}) & \texttt{jcmd}, \texttt{jfr} (in the \gls{jdk}) & \ref{sec:ch8-debug} \\ \hline
+Capture packets & \texttt{tcpdump} (installed, needs \texttt{sudo}) & \texttt{tcpdump} (needs root) & \ref{sec:ch9-debug} \\ \hline
+Read captures & Wireshark, \texttt{tshark} & Wireshark, \texttt{tshark} & \ref{sec:ch9-debug} \\ \hline
+\gls{jvm} diagnostics & \texttt{jcmd}, \texttt{jfr} (in the \gls{jdk}) & \texttt{jcmd}, \texttt{jfr} (in the \gls{jdk}) & \ref{sec:ch9-debug} \\ \hline
 \end{tabular}
 \end{table}
 

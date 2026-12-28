@@ -194,7 +194,7 @@ The output (Listing~\ref{lst:ch4-window-output}) shows four things:
 \begin{itemize}
     \item \textbf{The kernel decides the sizes.} The program asked for 65\,536 bytes and got a send buffer of 81\,660 and a receive buffer of 342\,972: macOS rounds the values and its auto-tuning had already grown the receive buffer. A program must read back what it set.
     \item \textbf{The bytes are in the two queues.} When the writer stopped, 335\,872 bytes waited in the receiver's \texttt{Recv-Q} and 81\,608 in the sender's \texttt{Send-Q}, 417\,480 in total, all of them accepted by \texttt{write} calls that returned or were still running. The writer had counted 413\,696 bytes, 101 whole blocks: the other 3\,784 bytes belong to the 102nd \texttt{write}, which copied part of its block into the send buffer and then blocked. A blocking \texttt{write} returns only when every byte is in the kernel.
-    \item \textbf{A blocked writer looks busy.} The thread state is \texttt{RUNNABLE}, not \texttt{BLOCKED} or \texttt{WAITING}: a platform thread inside a native \texttt{write} is running as far as the \gls{jvm} knows. A thread dump of a stuck server shows such threads as runnable in \texttt{SocketOutputStream.write} or a similar frame (Chapter~\ref{sec:ch8-debug}).
+    \item \textbf{A blocked writer looks busy.} The thread state is \texttt{RUNNABLE}, not \texttt{BLOCKED} or \texttt{WAITING}: a platform thread inside a native \texttt{write} is running as far as the \gls{jvm} knows. A thread dump of a stuck server shows such threads as runnable in \texttt{SocketOutputStream.write} or a similar frame (Chapter~\ref{sec:ch9-debug}).
     \item \textbf{The writer runs at the reader's speed.} The reader takes about 300~KiB per second, and the writer's average rate falls towards it as the head start of the full buffers is used up. Between samples, the writer sometimes does not move at all: the window reopens in jumps, as Section~3.8.6.2 of \gls{rfc}~9293 asks.
 \end{itemize}
 
@@ -1341,7 +1341,7 @@ after writing a 4 MiB heap buffer:
 
 \subsection{Byte Order}
 
-A \texttt{ByteBuffer} is big-endian by default, whatever the processor: \texttt{putInt(1)} writes \texttt{00 00 00 01}, the network byte order of every \gls{ietf} protocol. \texttt{order(ByteOrder.LITTLE\_ENDIAN)} changes it for that buffer only, and \texttt{ByteOrder.nativeOrder()} returns the processor's order, which is little-endian on this arm64 Mac as on x86 (Listing~\ref{lst:ch4-bytebuffer-output}). Formats that come from a little-endian world, such as some file formats and the Protocol Buffers fixed-size fields, need the change; a buffer that was switched and passed to code that expects network order is a classic bug. Chapter~\ref{sec:ch9-interop} returns to byte order between languages.
+A \texttt{ByteBuffer} is big-endian by default, whatever the processor: \texttt{putInt(1)} writes \texttt{00 00 00 01}, the network byte order of every \gls{ietf} protocol. \texttt{order(ByteOrder.LITTLE\_ENDIAN)} changes it for that buffer only, and \texttt{ByteOrder.nativeOrder()} returns the processor's order, which is little-endian on this arm64 Mac as on x86 (Listing~\ref{lst:ch4-bytebuffer-output}). Formats that come from a little-endian world, such as some file formats and the Protocol Buffers fixed-size fields, need the change; a buffer that was switched and passed to code that expects network order is a classic bug. Chapter~\ref{sec:ch10-interop} returns to byte order between languages.
 
 \subsection{Heap and Direct Buffers}
 
@@ -1732,7 +1732,7 @@ FileChannel.transferTo        median    68 ms,  7584 MiB/s, sender CPU   65 ms
 \texttt{transferTo} was about twice as fast as the direct-buffer copy and five times as fast as the stream copy, and used a fifth of its \gls{cpu} time (Listing~\ref{lst:ch4-zerocopy-output}). The measurement favours all three methods in the same way: the file had just been written, so it was in the page cache and no disk was read, and loopback has no network card. On a real network the link is usually slower than any of the three, and the gain of zero-copy shows up as \gls{cpu} time saved for other connections rather than as a faster transfer. Three limits apply:
 \begin{itemize}
     \item \textbf{transferTo may move fewer bytes than asked}, as \texttt{write} may, so it must be called in a loop, as \texttt{transferTo} in the listing does.
-    \item \textbf{Encryption ends it.} Bytes that must be encrypted have to pass through the program, or through a kernel that encrypts (kernel \gls{tls} on Linux), so \texttt{sendfile} does not combine with \texttt{SSLSocket} (\vthree{tls}). For this reason a secure file transfer, like the one of Chapter~\ref{sec:ch10-sec}, uses the copy loop.
+    \item \textbf{Encryption ends it.} Bytes that must be encrypted have to pass through the program, or through a kernel that encrypts (kernel \gls{tls} on Linux), so \texttt{sendfile} does not combine with \texttt{SSLSocket} (\vthree{tls}). For this reason a secure file transfer, like the one of Chapter~\ref{sec:ch11-sec}, uses the copy loop.
     \item \textbf{The file can change.} The kernel sends what the file holds at the moment of sending; a file that another program truncates or rewrites during the transfer sends a mixture, or fewer bytes. A protocol that sends a length first and the file after must check that the two agree.
 \end{itemize}
 
@@ -1759,7 +1759,7 @@ Two encodings & A value has several valid encodings, so filters and signatures d
 \end{tabular}
 \end{table}
 
-Two points cut across the table. First, every limit must hold for the whole connection, not only for one message: a server that limits frames to 1~MiB but allows a thousand frames in flight per connection, or a thousand connections per client, has only moved the problem (Chapters~\ref{sec:ch6-cs} and~\ref{sec:ch7-scale}). Second, framing gives no integrity. A man in the middle can change a length, cut a stream, or insert a frame, and the checks of this chapter only make the receiver fail cleanly. Only cryptography makes such changes detectable: the secure channel of Chapter~\ref{sec:ch10-sec} authenticates every frame, its length and its position in the stream, and marks the last frame so that truncation is detected.
+Two points cut across the table. First, every limit must hold for the whole connection, not only for one message: a server that limits frames to 1~MiB but allows a thousand frames in flight per connection, or a thousand connections per client, has only moved the problem (Chapters~\ref{sec:ch6-cs} and~\ref{sec:ch7-scale}). Second, framing gives no integrity. A man in the middle can change a length, cut a stream, or insert a frame, and the checks of this chapter only make the receiver fail cleanly. Only cryptography makes such changes detectable: the secure channel of Chapter~\ref{sec:ch11-sec} authenticates every frame, its length and its position in the stream, and marks the last frame so that truncation is detected.
 
 \section{Choosing}
 \label{sec:ch4-choosing}

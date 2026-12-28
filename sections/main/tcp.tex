@@ -131,7 +131,7 @@ Parsing options is where implementations have gone wrong, so Section~3.1 sets ru
 
 \subsection{A Connection Built by Hand}
 
-A capture of real traffic needs administrator rights (Chapter~\ref{sec:ch8-debug}), so this section builds the segments of a connection instead, as a kernel does, and lets \texttt{tcpdump} decode them. Listing~\ref{lst:ch3-segment} writes every field with a \texttt{ByteBuffer}, which uses network byte order by default. The \texttt{SYN} carries the options a current client sends: \gls{mss} 1460, window scale 6, timestamps and \gls{sack} permitted. The checksum is computed over the pseudo-header of Figure~2 of \gls{rfc}~9293 and the segment. The eight segments, wrapped in \gls{ip} headers, go into a file in the pcap format with link type 101 (raw \gls{ip}), which \texttt{tcpdump -r} reads without special rights. The method \texttt{decode} then reads the \texttt{SYN} back field by field, as a receiver would. The addresses are documentation addresses (\gls{rfc}~5737); the two \glspl{isn} are fixed so that the figures of this chapter can refer to them.
+A capture of real traffic needs administrator rights (Chapter~\ref{sec:ch9-debug}), so this section builds the segments of a connection instead, as a kernel does, and lets \texttt{tcpdump} decode them. Listing~\ref{lst:ch3-segment} writes every field with a \texttt{ByteBuffer}, which uses network byte order by default. The \texttt{SYN} carries the options a current client sends: \gls{mss} 1460, window scale 6, timestamps and \gls{sack} permitted. The checksum is computed over the pseudo-header of Figure~2 of \gls{rfc}~9293 and the segment. The eight segments, wrapped in \gls{ip} headers, go into a file in the pcap format with link type 101 (raw \gls{ip}), which \texttt{tcpdump -r} reads without special rights. The method \texttt{decode} then reads the \texttt{SYN} back field by field, as a receiver would. The addresses are documentation addresses (\gls{rfc}~5737); the two \glspl{isn} are fixed so that the figures of this chapter can refer to them.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{The segments of a connection, built field by field, decoded and saved as pcap}
@@ -639,7 +639,7 @@ A long list of \texttt{CLOSE\_WAIT} entries means something different: the peer 
 
 \subsection{Two Ways to End}
 
-A connection ends in one of two ways (Section~3.6). The orderly way is a \texttt{FIN} in each direction: each \texttt{FIN} says ``no more data from me'', is acknowledged like data, and comes after all the data sent before it. The abrupt way is a reset: one \texttt{RST} segment, after which both sides discard the connection and any data still queued. \gls{rfc}~9293 requires that the application learns which of the two happened (MUST-12), and Java reports them differently: a \texttt{FIN} as the end of the stream, a reset as an exception. Table~\ref{tab:ch3-endings} collects how Java reports the endings and failures of a \gls{tcp} connection; Listing~\ref{lst:ch3-reset} below produces four of them. The exact messages come from the operating system and differ between systems; programs should test the exception type and the state of the socket, not the message. Chapter~\ref{sec:ch8-debug} reproduces the full catalogue.
+A connection ends in one of two ways (Section~3.6). The orderly way is a \texttt{FIN} in each direction: each \texttt{FIN} says ``no more data from me'', is acknowledged like data, and comes after all the data sent before it. The abrupt way is a reset: one \texttt{RST} segment, after which both sides discard the connection and any data still queued. \gls{rfc}~9293 requires that the application learns which of the two happened (MUST-12), and Java reports them differently: a \texttt{FIN} as the end of the stream, a reset as an exception. Table~\ref{tab:ch3-endings} collects how Java reports the endings and failures of a \gls{tcp} connection; Listing~\ref{lst:ch3-reset} below produces four of them. The exact messages come from the operating system and differ between systems; programs should test the exception type and the state of the socket, not the message. Chapter~\ref{sec:ch9-debug} reproduces the full catalogue.
 
 \begin{table}[H]
 \caption{How Java reports the end of a TCP connection}
@@ -1024,7 +1024,7 @@ The three timeouts are:
 
 \subsection{A Deadline for the Whole Message}
 
-A read timeout protects against a peer that stops sending, but not against one that sends slowly. A server that sends one byte every 400 milliseconds never lets a one-second read timeout expire, and a client that expects a 10-byte message waits four seconds; with a 10-megabyte message it would wait for months. This is the client side of the \emph{slowloris} attack, which Chapter~\ref{sec:ch10-sec} examines from the server side. The defence is a deadline: compute when the whole operation must end, and before each \texttt{read}, set the timeout to the time that is left. Listing~\ref{lst:ch3-deadline} compares the two.
+A read timeout protects against a peer that stops sending, but not against one that sends slowly. A server that sends one byte every 400 milliseconds never lets a one-second read timeout expire, and a client that expects a 10-byte message waits four seconds; with a 10-megabyte message it would wait for months. This is the client side of the \emph{slowloris} attack, which Chapter~\ref{sec:ch11-sec} examines from the server side. The defence is a deadline: compute when the whole operation must end, and before each \texttt{read}, set the timeout to the time that is left. Listing~\ref{lst:ch3-deadline} compares the two.
 
 \Needspace{8\baselineskip}
 \captionof{listing}{A read timeout and a deadline against a server that sends one byte at a time}
@@ -1896,7 +1896,7 @@ The outputs show the three cases:
     \item \textbf{A hung server.} The server's kernel accepted client~C's \texttt{PING}s at 3.1 and 4.1 seconds, so both writes succeeded, but no \texttt{PONG} came back. Three seconds after the last \texttt{PONG}, at 5.1 seconds, the client declared the server dead and closed. When the server resumed, it read the two \texttt{PING}s that had waited in its receive buffer, and then the end of the stream (21.2 seconds on its clock).
 \end{itemize}
 
-The heartbeat also bounds how long a silent client can hold a thread and a file descriptor (Section~\ref{sec:ch3-fd}), but it is not a defence on its own. A hostile client that sends a \texttt{PING} every two seconds keeps its connection for ever, and \texttt{readLine} accepts a line of any length, so a peer that never sends a line feed makes the buffer grow without limit. A maximum frame size is the subject of Chapter~\ref{sec:ch4-buffers}, and limits on connections and their lifetime are the subject of Chapters~\ref{sec:ch6-cs} and~\ref{sec:ch10-sec}. Finally, these heartbeats are not authenticated: an on-path attacker can answer the \texttt{PING}s of a dead server with forged \texttt{PONG}s. The secure channel of Chapter~\ref{sec:ch10-sec} authenticates every frame, heartbeats included.
+The heartbeat also bounds how long a silent client can hold a thread and a file descriptor (Section~\ref{sec:ch3-fd}), but it is not a defence on its own. A hostile client that sends a \texttt{PING} every two seconds keeps its connection for ever, and \texttt{readLine} accepts a line of any length, so a peer that never sends a line feed makes the buffer grow without limit. A maximum frame size is the subject of Chapter~\ref{sec:ch4-buffers}, and limits on connections and their lifetime are the subject of Chapters~\ref{sec:ch6-cs} and~\ref{sec:ch11-sec}. Finally, these heartbeats are not authenticated: an on-path attacker can answer the \texttt{PING}s of a dead server with forged \texttt{PONG}s. The secure channel of Chapter~\ref{sec:ch11-sec} authenticates every frame, heartbeats included.
 
 The connection pools of Chapter~\ref{sec:ch6-cs} combine both: keep-alive or periodic validation to drop dead connections, and a maximum idle time shorter than any timeout on the path.
 
@@ -1988,7 +1988,7 @@ Each connection costs two descriptors here, because both ends are in the same pr
 Three habits keep descriptors under control:
 \begin{itemize}
     \item \textbf{Close in \texttt{finally}.} Open every socket in a \texttt{try}-with-resources statement, or close it in a \texttt{finally} block. A \texttt{CLOSE\_WAIT} entry in \texttt{netstat} is a socket that the peer closed and the program did not.
-    \item \textbf{Limit connections.} A server must refuse connections before it reaches the limit, not at it, or it will fail to open the files it needs for its own work. Chapter~\ref{sec:ch6-cs} bounds them with pools and Chapter~\ref{sec:ch10-sec} with connection limits.
+    \item \textbf{Limit connections.} A server must refuse connections before it reaches the limit, not at it, or it will fail to open the files it needs for its own work. Chapter~\ref{sec:ch6-cs} bounds them with pools and Chapter~\ref{sec:ch11-sec} with connection limits.
     \item \textbf{Monitor the count.} Export \texttt{getOpenFileDescriptorCount} and alarm on its growth; a slow leak shows as a line that never comes down.
 \end{itemize}
 
@@ -2013,7 +2013,7 @@ An off-path attacker who knows the 4-tuple of a connection, which is easy for a 
 Sequence number prediction & Guess the server's \gls{isn}, complete a handshake with a forged address & Keyed \glspl{isn}: \gls{rfc}~6528, now Section~3.4.1 of \gls{rfc}~9293 \\ \hline
 Blind reset or data injection & Send \texttt{RST}, \texttt{SYN} or data with a sequence number that falls in the window & Exact match for resets, challenge \texttt{ACK} (\gls{rfc}~5961) \\ \hline
 SYN flood & Many \texttt{SYN}s from forged addresses fill the SYN queue & SYN cookies, larger queues (\gls{rfc}~4987) \\ \hline
-Connection exhaustion & Real connections that never send, or send slowly & Timeouts, deadlines, limits (Sections~\ref{sec:ch3-timeouts}, \ref{sec:ch3-fd}; Chapter~\ref{sec:ch10-sec}) \\ \hline
+Connection exhaustion & Real connections that never send, or send slowly & Timeouts, deadlines, limits (Sections~\ref{sec:ch3-timeouts}, \ref{sec:ch3-fd}; Chapter~\ref{sec:ch11-sec}) \\ \hline
 TIME-WAIT assassination & A reset ends \texttt{TIME\_WAIT} early & Ignore resets in \texttt{TIME\_WAIT} (\gls{rfc}~1337) \\ \hline
 Option abuse (SACK Panic) & A connected peer sends a tiny MSS and crafted SACK blocks that crash or slow the kernel & Patched kernels, a minimum MSS (Section~\ref{sec:ch3-sackpanic}) \\ \hline
 On-path tampering & Read, change, inject or reset at will & Cryptography: \gls{tls} (Vol.~3), TCP-AO for routers (\gls{rfc}~5925) \\ \hline
@@ -2259,7 +2259,7 @@ The fix added a check to the merge and a setting, \texttt{net.ipv4.tcp\_min\_snd
 
 \subsection{Authenticating Segments}
 
-Keyed \glspl{isn}, exact resets and cookies are defences against off-path attackers only. To authenticate each segment, two peers need a shared key. The \gls{tcp} Authentication Option (\gls{tcpao}, \gls{rfc}~5925) adds a \gls{mac} to every segment, and replaces the MD5 signature option of \gls{rfc}~2385, now deprecated. It protects the headers, not the confidentiality of the data, and is used between routers, for example for BGP sessions; Java has no access to it. For applications, the answer is \gls{tls} (\vthree{tls}), which authenticates and encrypts the data but leaves the \gls{tcp} header in the clear, so an on-path attacker can still reset a \gls{tls} connection. Chapter~\ref{sec:ch10-sec} shows, with a hand-built secure channel, which information an encrypted \gls{tcp} connection still reveals.
+Keyed \glspl{isn}, exact resets and cookies are defences against off-path attackers only. To authenticate each segment, two peers need a shared key. The \gls{tcp} Authentication Option (\gls{tcpao}, \gls{rfc}~5925) adds a \gls{mac} to every segment, and replaces the MD5 signature option of \gls{rfc}~2385, now deprecated. It protects the headers, not the confidentiality of the data, and is used between routers, for example for BGP sessions; Java has no access to it. For applications, the answer is \gls{tls} (\vthree{tls}), which authenticates and encrypts the data but leaves the \gls{tcp} header in the clear, so an on-path attacker can still reset a \gls{tls} connection. Chapter~\ref{sec:ch11-sec} shows, with a hand-built secure channel, which information an encrypted \gls{tcp} connection still reveals.
 
 \section{Choosing}
 \label{sec:ch3-choosing}

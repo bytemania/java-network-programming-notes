@@ -41,7 +41,8 @@
       02/{Network addressing},
       03/{TCP sockets in depth},
       04/{Buffers, streams and framing},
-      05/{NIO for networking}} {
+      05/{NIO for networking},
+      06/{Client/server and pools}} {
     \pgfmathsetmacro\yy{18.0-0.62*(\k-1)}
     \node[anchor=west, text=coveramber, inner sep=0, font=\covermono\small]
       at (2.4,\yy) {\n};
@@ -52,11 +53,11 @@
       (2.4,\yy-0.31) -- (10.0,\yy-0.31);
   }
   \foreach \n/\t [count=\k] in {
-      06/{Client/server and pools},
       07/{Network scalability},
-      08/{Debugging and observing},
-      09/{Interoperability},
-      10/{Security with Bouncy Castle}} {
+      08/{Fairness},
+      09/{Debugging and observing},
+      10/{Interoperability},
+      11/{Security with Bouncy Castle}} {
     \pgfmathsetmacro\yy{18.0-0.62*(\k-1)}
     \node[anchor=west, text=coveramber, inner sep=0, font=\covermono\small]
       at (11.2,\yy) {\n};
