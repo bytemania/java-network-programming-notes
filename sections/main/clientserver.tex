@@ -1,2 +1,3287 @@
 \chapter{Client/Server Development and Pools}
 \label{sec:ch6-cs}
+
+% ---- Styles for the diagrams of this chapter ----
+\tikzset{
+  dbox/.style={draw,rounded corners=2pt,minimum height=0.75cm,minimum width=1.9cm,align=center,font=\small},
+  ddata/.style={dbox,fill=green!15},
+  dkey/.style={dbox,fill=yellow!30},
+  dfn/.style={dbox,fill=blue!15,thick},
+  dout/.style={dbox,fill=orange!20},
+  dgray/.style={dbox,fill=gray!15},
+}
+
+The chapters so far built single connections well. A program that serves many clients, or that calls a server many times, has another problem: threads, connections and buffers cost something to create, and there is not an unlimited number of them. A \textbf{pool} answers both. It keeps expensive things for the next user, and it is a limit: when everything is in use, the next user has to wait or is refused. The second purpose is the more important one, and it is the one that is forgotten.
+
+Every pool in this chapter exists in two versions. In the \textbf{blocking} (synchronous) one, whoever has to wait is a thread that stands still. In the \textbf{asynchronous} one, nobody stands still: a \texttt{CompletableFuture} waits in a queue, and is completed when its turn comes. Both speak the same protocol, so that they can be mixed and compared.
+
+The chapter covers:
+\begin{itemize}
+    \item a small request/response protocol with request numbers and a login (Section~\ref{sec:ch6-protocol});
+    \item one blocking server, run with six designs (Section~\ref{sec:ch6-designs});
+    \item thread pools: how they grow, refuse, and what size they need (Section~\ref{sec:ch6-threads});
+    \item a blocking connection pool (Section~\ref{sec:ch6-syncpool});
+    \item buffer pools (Section~\ref{sec:ch6-buffers});
+    \item an asynchronous server with event loops, workers and pooled buffers, also under overload (Section~\ref{sec:ch6-async});
+    \item an asynchronous connection pool, and one connection for many calls (Section~\ref{sec:ch6-asyncpool});
+    \item both styles compared (Section~\ref{sec:ch6-compare}), stopping without losing answers (Section~\ref{sec:ch6-stop}), and the security of pools (Section~\ref{sec:ch6-security}).
+\end{itemize}
+
+The programs are in package \texttt{com.net.ch6} and use only the loopback interface. The login needs \gls{bc} (\texttt{bcprov-jdk18on} 1.87), so all programs that open a connection need it. The outputs come from macOS 26.6.2 on an arm64 Mac with eight processor cores, two of them slower than the others.
+
+\section{The Protocol of This Chapter}
+\label{sec:ch6-protocol}
+
+\subsection{Frames with a Request Number}
+
+A frame has a 4-byte length, a 4-byte request number, a type and a payload (Listing~\ref{lst:ch6-frame}). The answer carries the number of its request. A blocking client that sends one request at a time does not seem to need it, but Section~\ref{sec:ch6-syncpool} shows that even there it prevents a serious error, and an asynchronous client cannot work without it.
+
+Figure~\ref{fig:ch6-frame} shows both directions. The length does not count its own four bytes, and all numbers are big-endian (Section~\ref{sec:ch5-order}). The smallest frame has an empty payload and is nine bytes long, with a length of 5.
+
+\begin{figure}[H]
+\caption{A request and its answer, byte by byte}
+\label{fig:ch6-frame}
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,font=\scriptsize,
+    byte/.style={draw,minimum width=1cm,minimum height=0.55cm,inner sep=0pt,font=\small\ttfamily}]
+  \node[anchor=west,font=\small\bfseries] at (0,0.62) {request: \texttt{WAIT}, 50~ms};
+  \node[byte,fill=yellow!30] at (0.5,0.00) {00};
+  \node[byte,fill=yellow!30] at (1.5,0.00) {00};
+  \node[byte,fill=yellow!30] at (2.5,0.00) {00};
+  \node[byte,fill=yellow!30] at (3.5,0.00) {09};
+  \node[byte,fill=blue!15] at (4.5,0.00) {00};
+  \node[byte,fill=blue!15] at (5.5,0.00) {00};
+  \node[byte,fill=blue!15] at (6.5,0.00) {00};
+  \node[byte,fill=blue!15] at (7.5,0.00) {01};
+  \node[byte,fill=orange!25] at (8.5,0.00) {0d};
+  \node[byte,fill=green!15] at (9.5,0.00) {00};
+  \node[byte,fill=green!15] at (10.5,0.00) {00};
+  \node[byte,fill=green!15] at (11.5,0.00) {00};
+  \node[byte,fill=green!15] at (12.5,0.00) {32};
+  \node[anchor=west,font=\small\bfseries] at (0,-2.28) {answer: \texttt{OK}};
+  \node[byte,fill=yellow!30] at (0.5,-2.90) {00};
+  \node[byte,fill=yellow!30] at (1.5,-2.90) {00};
+  \node[byte,fill=yellow!30] at (2.5,-2.90) {00};
+  \node[byte,fill=yellow!30] at (3.5,-2.90) {09};
+  \node[byte,fill=blue!15] at (4.5,-2.90) {00};
+  \node[byte,fill=blue!15] at (5.5,-2.90) {00};
+  \node[byte,fill=blue!15] at (6.5,-2.90) {00};
+  \node[byte,fill=blue!15] at (7.5,-2.90) {01};
+  \node[byte,fill=orange!25] at (8.5,-2.90) {00};
+  \node[byte,fill=green!15] at (9.5,-2.90) {00};
+  \node[byte,fill=green!15] at (10.5,-2.90) {00};
+  \node[byte,fill=green!15] at (11.5,-2.90) {00};
+  \node[byte,fill=green!15] at (12.5,-2.90) {32};
+  \draw[|<->|] (0.05,-0.5) -- node[below] {length: 9 bytes follow} (3.95,-0.5);
+  \draw[|<->|] (4.05,-0.5) -- node[below] {request number: 1} (7.95,-0.5);
+  \draw[|<->|] (8.05,-0.5) -- node[below] {type} (8.95,-0.5);
+  \draw[|<->|] (9.05,-0.5) -- node[below] {payload} (12.95,-0.5);
+  \draw[->,thick,blue!70!black] (6,-1.0) -- node[right] {the server copies the number} (6,-2.55);
+\end{tikzpicture}
+\end{figure}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The frames, read in blocking style and from a buffer}
+\label{lst:ch6-frame}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.ProtocolException;
+import java.nio.ByteBuffer;
+
+/** One message: a 4-byte length, a 4-byte request number, a type and a payload. */
+record Frame(int id, byte type, byte[] payload) {
+
+    static final byte OK = 0, BUSY = 1, FAILED = 2, CHALLENGE = 3;     // server
+    static final byte LOGIN = 10, PING = 11, ECHO = 12, WAIT = 13, WHOAMI = 14;
+    static final int MAX_PAYLOAD = 16 * 1024;
+    static final int MAX_SIZE = 4 + 5 + MAX_PAYLOAD;
+
+    ByteBuffer encode() {
+        return ByteBuffer.allocate(9 + payload.length).putInt(5 + payload.length)
+                .putInt(id).put(type).put(payload).flip();
+    }
+
+    /** Takes one frame out of the buffer; null if it is not complete yet. */
+    static Frame decode(ByteBuffer in) throws ProtocolException {
+        if (in.remaining() < 4) {
+            return null;
+        }
+        int length = checked(in.getInt(in.position()));
+        if (in.remaining() < 4 + length) {
+            return null;
+        }
+        in.getInt();
+        return body(in, length);
+    }
+
+    /** Waits for one frame; null if the stream ends before its first byte. */
+    static Frame read(InputStream in) throws IOException {
+        byte[] head = in.readNBytes(4);
+        if (head.length == 0) {
+            return null;
+        }
+        if (head.length < 4) {
+            throw new EOFException("half a frame");
+        }
+        int length = checked(ByteBuffer.wrap(head).getInt());
+        byte[] rest = in.readNBytes(length);
+        if (rest.length < length) {
+            throw new EOFException("half a frame");
+        }
+        return body(ByteBuffer.wrap(rest), length);
+    }
+
+    private static Frame body(ByteBuffer in, int length) {
+        int id = in.getInt();
+        byte type = in.get();
+        byte[] payload = new byte[length - 5];
+        in.get(payload);
+        return new Frame(id, type, payload);
+    }
+
+    private static int checked(int length) throws ProtocolException {
+        if (length < 5 || length > 5 + MAX_PAYLOAD) {
+            throw new ProtocolException("frame length " + length);
+        }
+        return length;
+    }
+}
+\end{minted}
+
+There are three kinds of answers: \texttt{OK}, \texttt{FAILED} and \texttt{BUSY}. The last one matters most in this chapter. A server that has reached its limit and says so at once is far more useful than one that says nothing. Listing~\ref{lst:ch6-service} is the work behind both servers. \texttt{WAIT} stands for a database query: the thread waits and does not compute.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The requests that both servers answer}
+\label{lst:ch6-service}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+
+/** What both servers do with a request. The code may block, like most real code. */
+final class Service {
+
+    static Frame answer(Frame request, String user) {
+        try {
+            byte[] result = switch (request.type()) {
+                case Frame.PING -> new byte[0];
+                case Frame.ECHO -> request.payload();
+                case Frame.WHOAMI -> user.getBytes(StandardCharsets.UTF_8);
+                case Frame.WAIT -> {             // stands for a database query
+                    Thread.sleep(ByteBuffer.wrap(request.payload()).getInt());
+                    yield request.payload();
+                }
+                default -> throw new IllegalArgumentException("unknown request");
+            };
+            return new Frame(request.id(), Frame.OK, result);
+        } catch (RuntimeException e) {
+            return new Frame(request.id(), Frame.FAILED, new byte[0]);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return new Frame(request.id(), Frame.FAILED, new byte[0]);
+        }
+    }
+
+    static byte[] millis(int n) {
+        return ByteBuffer.allocate(4).putInt(n).array();
+    }
+}
+\end{minted}
+
+\subsection{A Session from Start to End}
+
+Figure~\ref{fig:ch6-session} shows a whole connection. The server speaks first. The login, which Section~\ref{sec:ch6-login} explains, uses the number 0. After it the client numbers its requests from 1. It does not wait for an answer before it sends the next request, and the answers come in the order in which they are ready: 2, 4, 1, 3. Only the numbers tell which is which. A blocking client uses the same frames, but sends a request only when the previous answer is there.
+
+\begin{figure}[H]
+\caption{A session with an asynchronous server that has two workers and no queue; the bold numbers are the request numbers}
+\label{fig:ch6-session}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn,minimum width=2.6cm] at (0,0.9) {client};
+  \node[dout,minimum width=2.6cm] at (7,0.9) {server};
+  \foreach \x in {0,7} \draw[gray] (\x,0.5) -- (\x,-7.05);
+  \draw[->,dashed,gray] (0,-0.1) -- node[above,text=black] {TCP connection} (7,-0.1);
+  \draw[->,thick,orange!80!black] (7,-0.75) -- node[above,text=black] {\textbf{0}~~\texttt{CHALLENGE}, 32 random bytes} (0,-0.75);
+  \draw[->,thick,blue!70!black] (0,-1.30) -- node[above,text=black] {\textbf{0}~~\texttt{LOGIN}, public key, signature} (7,-1.30);
+  \draw[->,thick,orange!80!black] (7,-1.85) -- node[above,text=black] {\textbf{0}~~\texttt{OK}} (0,-1.85);
+  \draw[->,thick,blue!70!black] (0,-2.85) -- node[above,text=black] {\textbf{1}~~\texttt{WAIT}, 50~ms} (7,-2.85);
+  \draw[->,thick,blue!70!black] (0,-3.40) -- node[above,text=black] {\textbf{2}~~\texttt{PING}} (7,-3.40);
+  \draw[->,thick,orange!80!black] (7,-3.95) -- node[above,text=black] {\textbf{2}~~\texttt{OK}} (0,-3.95);
+  \draw[->,thick,blue!70!black] (0,-4.50) -- node[above,text=black] {\textbf{3}~~\texttt{WAIT}, 50~ms} (7,-4.50);
+  \draw[->,thick,blue!70!black] (0,-5.05) -- node[above,text=black] {\textbf{4}~~\texttt{PING}} (7,-5.05);
+  \draw[->,thick,red!70!black] (7,-5.60) -- node[above,text=black] {\textbf{4}~~\texttt{BUSY}} (0,-5.60);
+  \draw[->,thick,orange!80!black] (7,-6.15) -- node[above,text=black] {\textbf{1}~~\texttt{OK}} (0,-6.15);
+  \draw[->,thick,orange!80!black] (7,-6.70) -- node[above,text=black] {\textbf{3}~~\texttt{OK}} (0,-6.70);
+  \draw[gray,dotted] (-3.2,-2.25) -- (11.0,-2.25);
+  \node[anchor=east,align=right,text=gray!50!black] at (-0.2,-0.75) {signs the challenge};
+  \node[anchor=west,align=left,text=gray!50!black] at (7.2,-1.30) {checks key, signature};
+  \node[anchor=east,align=right,text=gray!50!black] at (-0.2,-1.85) {logged in};
+  \node[anchor=west,align=left,text=gray!50!black] at (7.2,-2.85) {worker 1 takes request 1};
+  \node[anchor=west,align=left,text=gray!50!black] at (7.2,-3.40) {worker 2 takes request 2};
+  \node[anchor=east,align=right,text=gray!50!black] at (-0.2,-3.95) {overtakes answer 1};
+  \node[anchor=west,align=left,text=gray!50!black] at (7.2,-4.50) {worker 2 takes request 3};
+  \node[anchor=west,align=left,text=gray!50!black] at (7.2,-5.05) {no worker is free};
+  \node[anchor=east,align=right,text=gray!50!black] at (-0.2,-5.60) {refused at once};
+  \node[anchor=east,align=right,text=gray!50!black] at (-0.2,-6.15) {after 50~ms};
+  \node[rotate=90,text=gray!50!black] at (-3.5,-1.30) {login};
+  \node[rotate=90,text=gray!50!black] at (-3.5,-4.78) {requests};
+\end{tikzpicture}
+\end{figure}
+
+\texttt{BUSY} can come in two places. Here it answers a single request, and the connection goes on. A blocking server that has no thread for a new connection sends it \emph{instead of the challenge}, with the number 0, and closes.
+
+\subsection{A Login that Costs Something}
+\label{sec:ch6-login}
+
+Connections to databases and other servers inside a company usually begin with a login, which is one reason why they are pooled. Here the server knows the Ed25519 public keys of its users. It sends 32 random bytes, the \emph{challenge}, and the client signs them (Listing~\ref{lst:ch6-login}). No password crosses the network, and the server stores nothing secret.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A login by signature with Bouncy Castle}
+\label{lst:ch6-login}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.util.HexFormat;
+import java.util.Map;
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
+import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters;
+import org.bouncycastle.crypto.signers.Ed25519ctxSigner;
+import org.bouncycastle.util.Arrays;
+
+/** The client proves that it has a private key by signing a fresh challenge. */
+final class Login {
+
+    private static final byte[] CONTEXT =
+            "com.net.ch6 login v1".getBytes(StandardCharsets.US_ASCII);
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    static Ed25519PrivateKeyParameters newKey() {
+        return new Ed25519PrivateKeyParameters(RANDOM);
+    }
+
+    /** The name under which a server stores the public key of a user. */
+    static String id(Ed25519PrivateKeyParameters key) {
+        return HexFormat.of().formatHex(key.generatePublicKey().getEncoded());
+    }
+
+    static byte[] challenge() {
+        byte[] challenge = new byte[32];
+        RANDOM.nextBytes(challenge);
+        return challenge;
+    }
+
+    /** The client's answer: 32 bytes of public key and 64 bytes of signature. */
+    static byte[] answer(Ed25519PrivateKeyParameters key, byte[] challenge) {
+        Ed25519ctxSigner signer = new Ed25519ctxSigner(CONTEXT);
+        signer.init(true, key);
+        signer.update(challenge, 0, challenge.length);
+        return Arrays.concatenate(key.generatePublicKey().getEncoded(),
+                signer.generateSignature());
+    }
+
+    /** The name of the user, or null. Only keys that are listed can log in. */
+    static String verify(Map<String, String> users, byte[] challenge, byte[] answer) {
+        if (answer.length != 32 + 64) {
+            return null;
+        }
+        String user = users.get(HexFormat.of().formatHex(answer, 0, 32));
+        if (user == null) {
+            return null;
+        }
+        Ed25519ctxSigner verifier = new Ed25519ctxSigner(CONTEXT);
+        verifier.init(false, new Ed25519PublicKeyParameters(answer, 0));
+        verifier.update(challenge, 0, challenge.length);
+        return verifier.verifySignature(Arrays.copyOfRange(answer, 32, 96))
+                ? user : null;
+    }
+}
+\end{minted}
+
+The \gls{jdk} has Ed25519 as well, since Java~15, through \texttt{Signature.getInstance("Ed25519")}. The classes of \gls{bc} are used because they take the public key as the raw 32 bytes that travel in the frame; with the \gls{jdk} these must first be turned into a curve point and an \texttt{EdECPublicKeySpec}. The \emph{context} (Ed25519ctx, \gls{rfc}~8032) ties the signature to this protocol, so that it is worth nothing in another one that uses the same key.
+
+This login proves who opened the connection, and nothing more. The frames after it are neither encrypted nor authenticated, and an attacker in the middle can pass challenge and answer along and then take over the connection. Chapter~\ref{sec:ch10-sec} binds a login to a protected channel.
+
+\section{Server Designs}
+\label{sec:ch6-designs}
+
+A blocking server has a loop that accepts connections, and has to decide which thread serves each one. Listing~\ref{lst:ch6-syncserver} leaves the decision to an \texttt{Executor}. Everything else is the same in all designs. Figure~\ref{fig:ch6-designs} shows the main ones, and the asynchronous server of Section~\ref{sec:ch6-async} beside them. In the first three a thread belongs to a connection, busy or not. In the last one a thread belongs to a \emph{request}.
+
+\begin{figure}[H]
+\caption{Four clients and who serves them: circles are connections, boxes are threads}
+\label{fig:ch6-designs}
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+    cli/.style={draw,circle,fill=green!15,inner sep=0pt,minimum size=0.45cm},
+    thr/.style={draw,rounded corners=2pt,fill=orange!20,minimum width=1.2cm,minimum height=0.45cm,inner sep=1pt}]
+  \node[font=\small\bfseries,align=center] at (1.45,1.0) {\strut iterative};
+  \node[cli] (a0) at (0.30,0.00) {1};
+  \node[cli] (a1) at (0.30,-0.70) {2};
+  \node[cli] (a2) at (0.30,-1.40) {3};
+  \node[cli] (a3) at (0.30,-2.10) {4};
+  \node[thr] (at) at (2.3,0) {thread};
+  \draw[->,thick] (a0) -- (at);
+  \node[text=gray!50!black,align=left,anchor=west] at (0.75,-1.4) {2 to 4 wait for\\the end of 1};
+  \node[font=\small\bfseries,align=center] at (5.35,1.0) {\strut pool of two};
+  \node[cli] (b0) at (4.20,0.00) {1};
+  \node[cli] (b1) at (4.20,-0.70) {2};
+  \node[cli] (b2) at (4.20,-1.40) {3};
+  \node[cli] (b3) at (4.20,-2.10) {4};
+  \node[thr] (bt0) at (6.20,0.00) {thread};
+  \draw[->,thick] (b0) -- (bt0);
+  \node[thr] (bt1) at (6.20,-0.70) {thread};
+  \draw[->,thick] (b1) -- (bt1);
+  \draw[dashed] (3.88,-1.08) rectangle (4.52,-2.42);
+  \node[text=gray!50!black,align=left,anchor=west] at (4.65,-1.75) {in the queue,\\or refused};
+  \node[font=\small\bfseries,align=center] at (9.15,1.0) {\strut virtual, limit of 3};
+  \node[cli] (c0) at (8.00,0.00) {1};
+  \node[cli] (c1) at (8.00,-0.70) {2};
+  \node[cli] (c2) at (8.00,-1.40) {3};
+  \node[cli] (c3) at (8.00,-2.10) {4};
+  \node[thr,densely dashed] (ct0) at (10.00,0.00) {virtual};
+  \draw[->,thick] (c0) -- (ct0);
+  \node[thr,densely dashed] (ct1) at (10.00,-0.70) {virtual};
+  \draw[->,thick] (c1) -- (ct1);
+  \node[thr,densely dashed] (ct2) at (10.00,-1.40) {virtual};
+  \draw[->,thick] (c2) -- (ct2);
+  \node[text=red!70!black,anchor=west] (cb) at (9.35,-2.1) {\texttt{BUSY}};
+  \draw[<-,thick,red!70!black] (c3) -- (cb);
+  \node[font=\small\bfseries,align=center] at (12.85,1.0) {\strut loop and workers};
+  \node[cli] (d0) at (11.50,0.00) {1};
+  \node[cli] (d1) at (11.50,-0.70) {2};
+  \node[cli] (d2) at (11.50,-1.40) {3};
+  \node[cli] (d3) at (11.50,-2.10) {4};
+  \node[thr,fill=blue!15,minimum width=0.75cm,minimum height=1.2cm] (dl) at (12.70,-1.05) {loop};
+  \draw[->] (d0.east) -- (dl);
+  \draw[->] (d1.east) -- (dl);
+  \draw[->] (d2.east) -- (dl);
+  \draw[->] (d3.east) -- (dl);
+  \node[thr,minimum width=0.95cm] (dw0) at (14.05,-0.60) {worker};
+  \draw[->,thick] (dl) -- (dw0.west);
+  \node[thr,minimum width=0.95cm] (dw1) at (14.05,-1.50) {worker};
+  \draw[->,thick] (dl) -- (dw1.west);
+\end{tikzpicture}
+\end{figure}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A blocking server with an exchangeable executor}
+\label{lst:ch6-syncserver}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.time.Duration;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/** A blocking server. The executor decides which thread serves a connection. */
+public class SyncServer {
+
+    final ServerSocket listener;
+    final AtomicInteger accepted = new AtomicInteger();
+    private final Executor executor;
+    private final Map<String, String> users;
+    private final int idleMillis;
+    private final Set<Socket> open = ConcurrentHashMap.newKeySet();
+    private volatile boolean stopping;
+
+    SyncServer(Executor executor, Map<String, String> users, int idleMillis)
+            throws IOException {
+        this.executor = executor;
+        this.users = users;
+        this.idleMillis = idleMillis;
+        listener = new ServerSocket(0, 128, InetAddress.getLoopbackAddress());
+        Thread.ofPlatform().daemon().name("acceptor").start(this::accept);
+    }
+
+    InetSocketAddress address() {
+        return (InetSocketAddress) listener.getLocalSocketAddress();
+    }
+
+    private void accept() {
+        while (!stopping) {
+            try {
+                Socket s = listener.accept();
+                accepted.incrementAndGet();
+                open.add(s);
+                try {
+                    executor.execute(() -> handle(s));
+                } catch (RejectedExecutionException e) {
+                    refuse(s);
+                }
+            } catch (IOException e) {
+                // the listener was closed, or one accept failed
+            }
+        }
+    }
+
+    /** An overloaded server says so, instead of leaving the client to wait. */
+    private void refuse(Socket s) throws IOException {
+        open.remove(s);
+        try (s) {
+            s.getOutputStream().write(new Frame(0, Frame.BUSY, new byte[0])
+                    .encode().array());
+        }
+    }
+
+    private void handle(Socket s) {
+        try (s) {
+            s.setTcpNoDelay(true);
+            s.setSoTimeout(idleMillis);
+            byte[] challenge = Login.challenge();
+            send(s, new Frame(0, Frame.CHALLENGE, challenge));
+            Frame login = Frame.read(s.getInputStream());
+            String user = login == null || login.type() != Frame.LOGIN ? null
+                    : Login.verify(users, challenge, login.payload());
+            byte result = user == null ? Frame.FAILED : Frame.OK;
+            send(s, new Frame(0, result, new byte[0]));
+            Frame request;
+            while (user != null
+                    && (request = Frame.read(s.getInputStream())) != null) {
+                send(s, Service.answer(request, user));
+            }
+        } catch (IOException e) {
+            // idle too long, a broken frame, or the client is gone
+        } finally {
+            open.remove(s);
+        }
+    }
+
+    private static void send(Socket s, Frame f) throws IOException {
+        s.getOutputStream().write(f.encode().array());
+    }
+
+    /** Finishes the requests that have arrived; returns how many had to be cut. */
+    int stop(Duration limit) throws IOException, InterruptedException {
+        stopping = true;
+        listener.close();
+        for (Socket s : open) {
+            try {
+                s.shutdownInput();               // the next read sees the end
+            } catch (IOException e) {
+                // this connection has just been closed
+            }
+        }
+        long end = System.nanoTime() + limit.toNanos();
+        while (!open.isEmpty() && System.nanoTime() < end) {
+            Thread.sleep(10);
+        }
+        int cut = 0;
+        for (Socket s : open) {
+            s.close();
+            cut++;
+        }
+        return cut;
+    }
+}
+\end{minted}
+
+Listing~\ref{lst:ch6-designs} runs it with six executors: one that serves the client in the accepting thread (\emph{iterative}), a new platform thread for each connection, a pool of eight threads with a queue and one without, and virtual threads without and with a limit.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Six designs, one server}
+\label{lst:ch6-designs}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
+
+/** One blocking server with six executors, under the same load. */
+public class ServerDesigns {
+
+    static final Ed25519PrivateKeyParameters KEY = Login.newKey();
+    static final Map<String, String> USERS = Map.of(Login.id(KEY), "alice");
+
+    public static void main(String[] args) throws Exception {
+        Map<String, Executor> designs = new LinkedHashMap<>();
+        designs.put("iterative", Runnable::run);
+        designs.put("thread per client", r -> Thread.ofPlatform().daemon().start(r));
+        designs.put("pool of 8, queue", Executors.newFixedThreadPool(8));
+        designs.put("pool of 8, no queue", new ThreadPoolExecutor(8, 8, 0,
+                TimeUnit.SECONDS, new SynchronousQueue<>()));
+        designs.put("virtual threads", Executors.newVirtualThreadPerTaskExecutor());
+
+        Semaphore places = new Semaphore(8);
+        designs.put("virtual, limit of 8", task -> {
+            if (!places.tryAcquire()) {
+                throw new RejectedExecutionException("no place free");
+            }
+            Thread.ofVirtual().start(() -> {
+                try {
+                    task.run();
+                } finally {
+                    places.release();
+                }
+            });
+        });
+
+        System.out.println("32 clients, 5 requests each, 10 ms per request");
+        for (Map.Entry<String, Executor> d : designs.entrySet()) {
+            SyncServer server = new SyncServer(d.getValue(), USERS, 5_000);
+            long start = System.nanoTime();
+            int served = 0;
+            try (var clients = Executors.newVirtualThreadPerTaskExecutor()) {
+                List<Future<Boolean>> results = new ArrayList<>();
+                for (int i = 0; i < 32; i++) {
+                    results.add(clients.submit(() -> client(server)));
+                }
+                for (Future<Boolean> f : results) {
+                    served += f.get() ? 1 : 0;
+                }
+            }
+            System.out.printf("%-22s %5d ms, %2d clients served, %2d refused%n",
+                    d.getKey(), (System.nanoTime() - start) / 1_000_000, served,
+                    32 - served);
+        }
+
+        System.out.println("8 idle clients are connected; a ninth waits for");
+        for (String name : List.of("pool of 8, queue", "virtual threads")) {
+            SyncServer server = new SyncServer(designs.get(name), USERS, 1_000);
+            List<SyncConnection> idle = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                idle.add(new SyncConnection(server.address(), KEY, 5_000));
+            }
+            long start = System.nanoTime();
+            new SyncConnection(server.address(), KEY, 5_000).close();
+            System.out.printf("%-22s %5d ms%n", name,
+                    (System.nanoTime() - start) / 1_000_000);
+        }
+        System.exit(0);
+    }
+
+    static boolean client(SyncServer server) {
+        try (SyncConnection c = new SyncConnection(server.address(), KEY, 10_000)) {
+            for (int i = 0; i < 5; i++) {
+                c.call(Frame.WAIT, Service.millis(10));
+            }
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of ServerDesigns (Java 25.0.5.1, macOS)}
+\label{lst:ch6-designs-output}
+\begin{minted}[linenos=false]{text}
+32 clients, 5 requests each, 10 ms per request
+iterative               2307 ms, 32 clients served,  0 refused
+thread per client         93 ms, 32 clients served,  0 refused
+pool of 8, queue         252 ms, 32 clients served,  0 refused
+pool of 8, no queue       68 ms,  8 clients served, 24 refused
+virtual threads           68 ms, 32 clients served,  0 refused
+virtual, limit of 8       64 ms,  8 clients served, 24 refused
+8 idle clients are connected; a ninth waits for
+pool of 8, queue        1001 ms
+virtual threads            0 ms
+\end{minted}
+\end{listing}
+
+Listing~\ref{lst:ch6-designs-output} shows four things:
+\begin{itemize}
+    \item \textbf{An iterative server serves one client after the other.} It is right for a tool with one user, and nowhere else.
+    \item \textbf{A pool of threads bounds the number of connections}, since a thread stays with its client. Eight threads needed four rounds for 32 clients.
+    \item \textbf{The queue decides what happens to the others.} With a queue they wait, connected but without a word from the server. Without one they are refused at once, and can try elsewhere.
+    \item \textbf{Idle clients occupy a pool.} Eight clients that did nothing blocked the ninth for a full second, until the server's idle limit freed a thread. This is the classic weakness of ``a pool of threads, one per connection'', and an attacker needs only as many connections as there are threads.
+\end{itemize}
+
+Virtual threads remove the last problem, because a waiting one costs almost nothing. But they also remove the limit that the pool provided by accident. The last design brings it back with a \texttt{Semaphore}: a limit on connections that is written down as a limit. Table~\ref{tab:ch6-designs} sums up; the asynchronous design follows in Section~\ref{sec:ch6-async}.
+
+\begin{table}[H]
+\caption{Server designs}
+\label{tab:ch6-designs}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{4.3cm}>{\raggedright\arraybackslash}p{5.5cm}}
+\hline
+\textbf{Design} & \textbf{Limited by} & \textbf{Use it for} \\ \hline\hline
+Iterative & one client & Tools, tests \\ \hline
+Platform thread per connection & memory for stacks; no limit of its own & A small, known number of clients \\ \hline
+Pool of platform threads & size of the pool & Older Java versions; short connections \\ \hline
+Virtual thread per connection & what you add: a semaphore & The default for blocking code since Java~21 \\ \hline
+Event loops and workers & requests in progress, not connections & Many mostly idle connections; many calls at once \\ \hline
+\end{tabular}
+\end{table}
+
+\section{Thread Pools}
+\label{sec:ch6-threads}
+
+\subsection{How a Pool Grows and Refuses}
+
+A \texttt{ThreadPoolExecutor} has two sizes and a queue, and the order in which it uses them surprises most people (Figure~\ref{fig:ch6-executor}). It fills the core threads first, then the \emph{queue}, and starts more threads only when the queue is full.
+
+\begin{figure}[H]
+\caption{What ThreadPoolExecutor does with a new task}
+\label{fig:ch6-executor}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[ddata,minimum width=1.6cm] (t) at (-0.1,0) {\texttt{execute}};
+  \node[dkey,minimum width=2.5cm,minimum height=1.0cm,font=\scriptsize] (a) at (2.7,0) {fewer than\\core threads?};
+  \node[dkey,minimum width=2.5cm,minimum height=1.0cm,font=\scriptsize] (b) at (6.1,0) {room in\\the queue?};
+  \node[dkey,minimum width=2.5cm,minimum height=1.0cm,font=\scriptsize] (c) at (9.5,0) {fewer than\\maximum threads?};
+  \node[dout,minimum width=1.6cm] (r) at (12.7,-1.8) {reject};
+  \node[dfn,minimum width=2.5cm,font=\scriptsize] (n1) at (2.7,-1.8) {new thread};
+  \node[dfn,minimum width=2.5cm,font=\scriptsize] (q) at (6.1,-1.8) {wait in the queue};
+  \node[dfn,minimum width=2.5cm,font=\scriptsize] (n2) at (9.5,-1.8) {new thread};
+  \draw[->,thick] (t) -- (a);
+  \draw[->,thick] (a) -- node[above] {no} (b);
+  \draw[->,thick] (b) -- node[above] {no} (c);
+  \draw[->,thick] (c.east) -| node[above,pos=0.25] {no} (r.north);
+  \draw[->,thick] (a) -- node[right] {yes} (n1);
+  \draw[->,thick] (b) -- node[right] {yes} (q);
+  \draw[->,thick] (c) -- node[right] {yes} (n2);
+\end{tikzpicture}
+\end{figure}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Growth, rejection, and three traps of thread pools}
+\label{lst:ch6-growth}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.RejectedExecutionHandler;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+/** How a ThreadPoolExecutor grows, refuses, blocks itself and remembers. */
+public class PoolGrowth {
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("core 2, maximum 4, queue of 3");
+        fill(new ThreadPoolExecutor(2, 4, 10, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(3)), 8);
+        System.out.println("core 2, maximum 4, queue without a limit");
+        fill(new ThreadPoolExecutor(2, 4, 10, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>()), 8);
+
+        System.out.println("one thread, queue of 1, three tasks");
+        policy("AbortPolicy", new ThreadPoolExecutor.AbortPolicy());
+        policy("CallerRunsPolicy", new ThreadPoolExecutor.CallerRunsPolicy());
+        policy("DiscardPolicy", new ThreadPoolExecutor.DiscardPolicy());
+        policy("DiscardOldestPolicy", new ThreadPoolExecutor.DiscardOldestPolicy());
+
+        try (ExecutorService one = Executors.newFixedThreadPool(1)) {
+            Future<String> outer = one.submit(() -> {
+                Future<String> inner = one.submit(() -> "done");
+                try {
+                    return inner.get(500, TimeUnit.MILLISECONDS);
+                } catch (TimeoutException e) {
+                    return "waits for a task that waits for its thread";
+                }
+            });
+            System.out.println("a task needs its own pool: " + outer.get());
+
+            ThreadLocal<String> user = new ThreadLocal<>();
+            one.submit(() -> user.set("alice")).get();
+            System.out.println("the next task finds the user "
+                    + one.submit(user::get).get());
+
+            Future<?> lost = one.submit(() -> {
+                throw new IllegalStateException("nobody asks for me");
+            });
+            while (!lost.isDone()) {
+                Thread.onSpinWait();
+            }
+            System.out.println("a task that threw: " + lost.state()
+                    + ", and nothing was printed");
+        }
+    }
+
+    static void fill(ThreadPoolExecutor pool, int tasks) {
+        CountDownLatch end = new CountDownLatch(1);
+        for (int i = 1; i <= tasks; i++) {
+            String result = "";
+            try {
+                pool.execute(() -> await(end));
+            } catch (RejectedExecutionException e) {
+                result = "  rejected";
+            }
+            System.out.println("  task " + i + ": threads " + pool.getPoolSize()
+                    + ", queued " + pool.getQueue().size() + result);
+        }
+        end.countDown();
+        pool.close();
+    }
+
+    static void policy(String name, RejectedExecutionHandler handler) {
+        CountDownLatch end = new CountDownLatch(1);
+        List<String> log = Collections.synchronizedList(new ArrayList<>());
+        try (ThreadPoolExecutor pool = new ThreadPoolExecutor(1, 1, 0,
+                TimeUnit.SECONDS, new ArrayBlockingQueue<>(1), handler)) {
+            pool.execute(() -> await(end));
+            for (String task : new String[] {"B", "C"}) {
+                try {
+                    pool.execute(() -> log.add(task + " in "
+                            + (Thread.currentThread().getName().equals("main")
+                                    ? "the caller" : "the pool")));
+                } catch (RejectedExecutionException e) {
+                    log.add(task + " rejected");
+                }
+            }
+            end.countDown();
+        }
+        System.out.printf("  %-21s%s%n", name, String.join(", ", log));
+    }
+
+    static void await(CountDownLatch latch) {
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of PoolGrowth (Java 25.0.5.1, macOS)}
+\label{lst:ch6-growth-output}
+\begin{minted}[linenos=false]{text}
+core 2, maximum 4, queue of 3
+  task 1: threads 1, queued 0
+  task 2: threads 2, queued 0
+  task 3: threads 2, queued 1
+  task 4: threads 2, queued 2
+  task 5: threads 2, queued 3
+  task 6: threads 3, queued 3
+  task 7: threads 4, queued 3
+  task 8: threads 4, queued 3  rejected
+core 2, maximum 4, queue without a limit
+  task 1: threads 1, queued 0
+  task 2: threads 2, queued 0
+  task 3: threads 2, queued 1
+  task 4: threads 2, queued 2
+  task 5: threads 2, queued 3
+  task 6: threads 2, queued 4
+  task 7: threads 2, queued 5
+  task 8: threads 2, queued 6
+one thread, queue of 1, three tasks
+  AbortPolicy          C rejected, B in the pool
+  CallerRunsPolicy     C in the caller, B in the pool
+  DiscardPolicy        B in the pool
+  DiscardOldestPolicy  C in the pool
+a task needs its own pool: waits for a task that waits for its thread
+the next task finds the user alice
+a task that threw: FAILED, and nothing was printed
+\end{minted}
+\end{listing}
+
+With a queue of three, tasks 3 to 5 waited while two more threads would have been allowed (Listing~\ref{lst:ch6-growth-output}). With an unlimited queue, the pool \emph{never} grew beyond its core size, and the maximum of 4 meant nothing. \texttt{Executors.newFixedThreadPool} and \texttt{newSingleThreadExecutor} have such an unlimited queue. That is convenient in a test; in a server it moves the overload into memory. Construct the \texttt{ThreadPoolExecutor} yourself, with a bounded queue.
+
+When neither a thread nor a place in the queue is left, the policy decides (Table~\ref{tab:ch6-policies}).
+
+\begin{table}[H]
+\caption{Rejection policies}
+\label{tab:ch6-policies}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.7cm}>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}p{5.1cm}}
+\hline
+\textbf{Policy} & \textbf{Effect} & \textbf{In a network program} \\ \hline\hline
+\texttt{AbortPolicy} (default) & \texttt{execute} throws an exception & Best: catch it and answer ``busy'' \\ \hline
+\texttt{CallerRunsPolicy} & The caller does the work & Slows down a blocking accept loop, which can be useful; fatal on an event loop \\ \hline
+\texttt{DiscardPolicy} & The task disappears & Never: the client waits for an answer that nobody prepares \\ \hline
+\texttt{DiscardOldestPolicy} & The oldest waiting task disappears & Only for data that is replaced by newer data \\ \hline
+\end{tabular}
+\end{table}
+
+The last three lines of the output are traps:
+\begin{itemize}
+    \item \textbf{A pool can wait for itself.} A task that waits for another task of the same pool needs two threads. If all threads do this, nothing ever moves. Tasks that wait for each other need separate pools.
+    \item \textbf{Threads remember.} A \texttt{ThreadLocal} set by one task is still there for the next, which may work for another user. Clear it in a \texttt{finally} block, or use a \texttt{ScopedValue} (final since Java~25, \gls{jep}~506), which ends with its scope.
+    \item \textbf{\texttt{submit} hides exceptions.} They are stored in the \texttt{Future}, and if nobody looks there, nobody learns of them. Use \texttt{execute}, or catch and log inside the task.
+\end{itemize}
+
+\subsection{How Many Threads?}
+
+The right size depends on what the tasks do while they hold a thread. If they only compute, more threads than processor cores do not help. If they wait, a core can serve other threads in the meantime. A usual estimate, from \emph{Java Concurrency in Practice}, is
+\[ \textit{threads} = \textit{cores} \times \left(1 + \frac{\textit{waiting time}}{\textit{computing time}}\right). \]
+For tasks that compute for 2~ms and wait for 8~ms, this gives $8 \times 5 = 40$ on this Mac. Listing~\ref{lst:ch6-sizing} tests it.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Three kinds of tasks in pools of different sizes}
+\label{lst:ch6-sizing}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/** The time for 400 tasks that compute, wait, or do both. */
+public class PoolSizing {
+
+    static final int TASKS = 400;
+
+    public static void main(String[] args) throws Exception {
+        int cores = Runtime.getRuntime().availableProcessors();
+        System.out.println(cores + " processors, " + TASKS + " tasks");
+        int rounds = calibrate();
+        System.out.printf("%-18s %13s %13s %13s%n", "threads", "2 ms work",
+                "10 ms wait", "2 + 8 ms");
+        for (int size : new int[] {4, 8, 16, 40, 100, 0}) {
+            StringBuilder line = new StringBuilder(String.format("%-18s",
+                    size == 0 ? "virtual, no limit" : size));
+            for (int[] task : new int[][] {{rounds, 0}, {0, 10}, {rounds, 8}}) {
+                line.append(String.format(" %10d ms", time(size, task[0], task[1])));
+            }
+            System.out.println(line);
+        }
+    }
+
+    static long time(int size, int rounds, int wait) throws Exception {
+        List<Callable<byte[]>> tasks = new ArrayList<>();
+        for (int i = 0; i < TASKS; i++) {
+            tasks.add(() -> {
+                byte[] result = work(rounds);
+                if (wait > 0) {
+                    Thread.sleep(wait);
+                }
+                return result;
+            });
+        }
+        try (ExecutorService pool = size == 0
+                ? Executors.newVirtualThreadPerTaskExecutor()
+                : Executors.newFixedThreadPool(size)) {
+            long start = System.nanoTime();
+            for (var f : pool.invokeAll(tasks)) {
+                f.get();
+            }
+            return (System.nanoTime() - start) / 1_000_000;
+        }
+    }
+
+    static byte[] work(int rounds) throws Exception {
+        MessageDigest sha = MessageDigest.getInstance("SHA-256");
+        byte[] block = new byte[1024];
+        for (int i = 0; i < rounds; i++) {
+            sha.update(block);
+        }
+        return sha.digest();
+    }
+
+    /** How many rounds take 2 ms on one free processor? */
+    static int calibrate() throws Exception {
+        work(500_000);
+        long start = System.nanoTime();
+        work(200_000);
+        return (int) (200_000 * 2_000_000L / (System.nanoTime() - start));
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of PoolSizing (Java 25.0.5.1, macOS)}
+\label{lst:ch6-sizing-output}
+\begin{minted}[linenos=false]{text}
+8 processors, 400 tasks
+threads                2 ms work    10 ms wait      2 + 8 ms
+4                         248 ms       1272 ms       1201 ms
+8                         130 ms        624 ms        602 ms
+16                        131 ms        302 ms        311 ms
+40                        132 ms        122 ms        160 ms
+100                       137 ms         52 ms        163 ms
+virtual, no limit         139 ms         15 ms        141 ms
+\end{minted}
+\end{listing}
+
+The estimate holds (Listing~\ref{lst:ch6-sizing-output}). Computing tasks gained nothing beyond 8 threads. Waiting tasks went on improving with every thread. The mixed ones gained a lot up to 40, and nothing from there to 100. The differences between similar times in the first column are noise, and two of the eight cores are slower.
+
+The formula finds the largest size that can be useful \emph{here}. It knows nothing about the server that the tasks wait for. If the tasks wait for a database that handles 20 queries at once, 100 threads only move the queue into the database.
+
+\subsection{Virtual Threads Are Not Pooled}
+
+A pool shares something expensive. A virtual thread is not expensive, and \gls{jep}~444 says plainly that it should never be pooled: create one per task, with \texttt{Executors.newVirtualThreadPerTaskExecutor}. In the last line of the output, 400 of them finished the waiting tasks in 15~ms.
+
+What remains is the second purpose of a pool, the limit. For that, use a \texttt{Semaphore} around the resource that is scarce, as the sixth design of Listing~\ref{lst:ch6-designs} does for connections. For long computations a small pool of platform threads is still the better tool, because virtual threads do not share the processor by time (Section~\ref{sec:ch5-versus}).
+
+\section{A Blocking Connection Pool}
+\label{sec:ch6-syncpool}
+
+\subsection{The Connection}
+
+Before connections can be pooled, a connection must know whether it can still be used. Listing~\ref{lst:ch6-syncconn} is a client connection for one call at a time. The field \texttt{broken} is set \emph{before} the request is sent, and is reset only when the complete answer has arrived. Whatever happens in between, a timeout, an exception or a wrong number, leaves the connection marked.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A connection that knows when it must not be used again}
+\label{lst:ch6-syncconn}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.io.Closeable;
+import java.io.EOFException;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.ProtocolException;
+import java.net.Socket;
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
+
+/** A blocking client connection that is logged in and serves one call at a time. */
+final class SyncConnection implements Closeable {
+
+    final long created = System.nanoTime();
+    private final Socket socket = new Socket();
+    private boolean broken;                      // the state of the stream is unknown
+    private int lastId;
+
+    SyncConnection(InetSocketAddress server, Ed25519PrivateKeyParameters key,
+            int timeoutMillis) throws IOException {
+        try {
+            socket.setTcpNoDelay(true);
+            socket.setSoTimeout(timeoutMillis);
+            socket.connect(server, timeoutMillis);
+            Frame first = Frame.read(socket.getInputStream());
+            if (first == null || first.type() != Frame.CHALLENGE) {
+                throw new IOException(first == null ? "closed" : "server is busy");
+            }
+            Frame reply = exchange(new Frame(0, Frame.LOGIN,
+                    Login.answer(key, first.payload())));
+            if (reply.type() != Frame.OK) {
+                throw new IOException("login refused");
+            }
+        } catch (IOException e) {
+            socket.close();
+            throw e;
+        }
+    }
+
+    Frame call(byte type, byte[] payload) throws IOException {
+        return exchange(new Frame(++lastId, type, payload));
+    }
+
+    private Frame exchange(Frame request) throws IOException {
+        if (broken) {
+            throw new IOException("this connection is broken");
+        }
+        broken = true;                           // until the answer is complete
+        socket.getOutputStream().write(request.encode().array());
+        Frame answer = Frame.read(socket.getInputStream());
+        if (answer == null) {
+            throw new EOFException("closed by the server");
+        }
+        if (answer.id() != request.id()) {
+            throw new ProtocolException("answer to request " + answer.id()
+                    + " instead of " + request.id());
+        }
+        broken = false;
+        return answer;
+    }
+
+    boolean usable() {
+        return !broken && !socket.isClosed();
+    }
+
+    /** One round trip shows whether the server is still there. */
+    boolean ping(int timeoutMillis) {
+        try {
+            int before = socket.getSoTimeout();
+            socket.setSoTimeout(timeoutMillis);
+            boolean alive = call(Frame.PING, new byte[0]).type() == Frame.OK;
+            socket.setSoTimeout(before);
+            return alive;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    @Override
+    public void close() throws IOException {
+        socket.close();
+    }
+}
+\end{minted}
+
+This is stricter than it looks, and it has to be. Suppose a call ends with a read timeout. The server is only slow; its answer is still on the way. If the connection went back into the pool, the next borrower would send a request and read the \emph{previous} answer, which may belong to another user, and from then on every answer would be one too late (Figure~\ref{fig:ch6-late}). Nothing would look wrong to the program. After a timeout, a connection without request numbers must be closed. With numbers the error is at least detected.
+
+\begin{figure}[H]
+\caption{What happens if a connection goes back into the pool after a timeout, without request numbers}
+\label{fig:ch6-late}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[ddata,minimum width=2.4cm] at (0,0.9) {borrower A};
+  \node[dkey,minimum width=2.4cm] at (4.2,0.9) {borrower B};
+  \node[dout,minimum width=2.4cm] at (10.4,0.9) {server};
+  \foreach \x in {0,4.2,10.4} \draw[gray] (\x,0.5) -- (\x,-5.0);
+  \draw[->,thick,green!50!black] (0,0) -- node[above,pos=0.7,text=black] {request of A} (10.4,-0.3);
+  \draw[<->] (-0.25,0) -- node[left] {timeout} (-0.25,-1.3);
+  \draw[<->] (10.65,-0.3) -- node[right] {slow} (10.65,-2.4);
+  \draw[->,dashed] (0,-1.4) -- node[above] {connection, via the pool} (4.2,-1.4);
+  \draw[->,thick,yellow!50!black] (4.2,-1.8) -- node[above,pos=0.4,text=black] {request of B} (10.4,-2.1);
+  \draw[->,thick,red!70!black] (10.4,-2.4) -- node[below,pos=0.4,text=black] {answer for A} (4.2,-2.9);
+  \node[anchor=east,align=right,text=red!70!black] at (4.0,-2.9) {B takes it for its own};
+  \draw[->,thick,red!70!black] (10.4,-3.7) -- node[above,pos=0.4,text=black] {answer for B} (4.2,-4.2);
+  \node[anchor=east,align=right,text=red!70!black] at (4.0,-4.2) {read by the next borrower,\\and so on};
+\end{tikzpicture}
+\end{figure}
+
+\subsection{The Pool}
+
+A pool must decide when to lend, when to wait, and above all when to throw a connection away (Figure~\ref{fig:ch6-life}). Listing~\ref{lst:ch6-syncpool} is complete except for statistics and logging. A \texttt{Semaphore} counts the places, and a double-ended queue holds the idle connections. The one used last is lent first, so in quiet times the others grow old and are closed.
+
+\begin{figure}[H]
+\caption{The life of a pooled connection}
+\label{fig:ch6-life}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dkey,minimum width=2.0cm,minimum height=1.0cm] (o) at (0,0) {opening\\and login};
+  \node[dfn,minimum width=2.0cm,minimum height=1.0cm] (l) at (4.0,0) {lent};
+  \node[ddata,minimum width=2.0cm,minimum height=1.0cm] (i) at (8.2,0) {idle};
+  \node[dkey,minimum width=2.0cm,minimum height=1.0cm] (p) at (12.2,0) {ping};
+  \node[dgray,minimum width=14.2cm] (c) at (6.1,-2.2) {closed};
+  \draw[->,thick] (o) -- node[above] {OK} (l);
+  \draw[->,thick] ([yshift=5pt]l.east) -- node[above] {given back} ([yshift=5pt]i.west);
+  \draw[->,thick] ([yshift=-5pt]i.west) -- node[below] {borrowed} ([yshift=-5pt]l.east);
+  \draw[->,thick] (i) -- node[above,align=center] {borrowed after\\a long rest} (p);
+  \draw[->,thick] (p.north) -- ++(0,0.8) -| node[above,pos=0.25] {answered} (l.north);
+  \draw[->] (o) -- node[right] {refused} (o |- c.north);
+  \draw[->] (l) -- node[right] {broken, or too old} (l |- c.north);
+  \draw[->] (i) -- node[right] {idle too long, or too old} (i |- c.north);
+  \draw[->] (p) -- node[right] {no answer} (p |- c.north);
+\end{tikzpicture}
+\end{figure}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A blocking connection pool}
+\label{lst:ch6-syncpool}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.io.Closeable;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.time.Duration;
+import java.util.Deque;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
+
+/** A pool of blocking connections. All of them are logged in as the same user. */
+public class SyncPool implements Closeable {
+
+    /** Ping: idle for longer than this, a connection is tested before it is lent. */
+    record Settings(int max, Duration borrow, Duration idle, Duration lifetime,
+            Duration ping, Duration leak) {
+
+        static Settings of(int max) {
+            return new Settings(max, Duration.ofSeconds(2), Duration.ofSeconds(30),
+                    Duration.ofMinutes(10), Duration.ofSeconds(1),
+                    Duration.ofSeconds(10));
+        }
+
+        /** A lifetime that is up to 10 % shorter, so they do not all end together. */
+        long randomLifetime() {
+            return (long) (lifetime.toNanos()
+                    * (1 - ThreadLocalRandom.current().nextDouble(0.1)));
+        }
+    }
+
+    private record Idle(SyncConnection connection, long end, long since) { }
+
+    /** The right to use a connection until close, which gives it back. */
+    final class Lease implements Closeable {
+        private final SyncConnection connection;
+        private final long end;                  // of the life of the connection
+        private final long since = System.nanoTime();
+        private final String borrower = Thread.currentThread().getName();
+        private final AtomicBoolean returned = new AtomicBoolean();
+        private boolean reported;
+
+        private Lease(SyncConnection connection, long end) {
+            this.connection = connection;
+            this.end = end;
+            lent.add(this);
+        }
+
+        Frame call(byte type, byte[] payload) throws IOException {
+            if (returned.get()) {
+                throw new IllegalStateException("the connection was given back");
+            }
+            return connection.call(type, payload);
+        }
+
+        @Override
+        public void close() {
+            if (!returned.compareAndSet(false, true)) {
+                return;                          // the second close does nothing
+            }
+            lent.remove(this);
+            if (connection.usable() && !closed) {
+                idle.addFirst(new Idle(connection, end, System.nanoTime()));
+                if (closed) {
+                    SyncPool.this.close();       // it was closed just now
+                }
+            } else {
+                discard(connection);
+            }
+            permits.release();                   // last: it is there for the next
+        }
+    }
+
+    final AtomicInteger opened = new AtomicInteger();
+    final AtomicInteger discarded = new AtomicInteger();
+    private final InetSocketAddress server;
+    private final Ed25519PrivateKeyParameters key;
+    private final Settings settings;
+    private final Semaphore permits;
+    private final Deque<Idle> idle = new ConcurrentLinkedDeque<>();
+    private final Set<Lease> lent = ConcurrentHashMap.newKeySet();
+    private volatile boolean closed;
+
+    SyncPool(InetSocketAddress server, Ed25519PrivateKeyParameters key,
+            Settings settings) {
+        this.server = server;
+        this.key = key;
+        this.settings = settings;
+        permits = new Semaphore(settings.max, true);     // first come, first served
+        Thread.ofVirtual().start(this::maintain);
+    }
+
+    /** Waits for a free place, then takes an idle connection or opens a new one. */
+    Lease borrow() throws IOException, InterruptedException, TimeoutException {
+        if (closed) {
+            throw new IOException("the pool is closed");
+        }
+        if (!permits.tryAcquire(settings.borrow.toNanos(), TimeUnit.NANOSECONDS)) {
+            throw new TimeoutException("no connection became free");
+        }
+        try {
+            Idle i;
+            while ((i = idle.pollFirst()) != null) {
+                if (!expired(i) && alive(i)) {
+                    return new Lease(i.connection, i.end);
+                }
+                discard(i.connection);
+            }
+            SyncConnection c = new SyncConnection(server, key, 2_000);
+            opened.incrementAndGet();
+            return new Lease(c, c.created + settings.randomLifetime());
+        } catch (IOException | RuntimeException e) {
+            permits.release();                   // or the place would be lost
+            throw e;
+        }
+    }
+
+    private boolean expired(Idle i) {
+        long now = System.nanoTime();
+        return now - i.end > 0 || now - i.since > settings.idle.toNanos();
+    }
+
+    private boolean alive(Idle i) {
+        return System.nanoTime() - i.since < settings.ping.toNanos()
+                || i.connection.ping(200);
+    }
+
+    private void discard(SyncConnection c) {
+        discarded.incrementAndGet();
+        try {
+            c.close();
+        } catch (IOException e) {
+            // it is gone either way
+        }
+    }
+
+    /** Closes what has expired, and reports leases that nobody gives back. */
+    private void maintain() {
+        while (!closed) {
+            for (Idle i : idle) {
+                if (expired(i) && idle.remove(i)) {
+                    discard(i.connection);
+                }
+            }
+            for (Lease l : lent) {
+                if (!l.reported && System.nanoTime() - l.since
+                        > settings.leak.toNanos()) {
+                    l.reported = true;
+                    System.out.println("  possible leak: borrowed by " + l.borrower);
+                }
+            }
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException e) {
+                return;
+            }
+        }
+    }
+
+    int idle() {
+        return idle.size();
+    }
+
+    @Override
+    public void close() {
+        closed = true;
+        Idle i;
+        while ((i = idle.pollFirst()) != null) {
+            discard(i.connection);
+        }
+    }
+}
+\end{minted}
+
+\texttt{borrow} returns a \texttt{Lease} and not the connection itself. A lease works in a \texttt{try} with resources, a second \texttt{close} does nothing, and it is dead after the first. If the pool handed out the connection, a careless borrower could go on using it after giving it back, at the same time as the next one.
+
+Three details in the code are easy to get wrong:
+\begin{itemize}
+    \item If opening a connection fails, the permit must be released, or the pool loses a place for ever with each failure and stands still in the end.
+    \item The connection is added to the queue \emph{before} the permit is released. In the other order, the next borrower could find no idle connection and open another.
+    \item No lock is held while a connection is opened or tested. A server that does not answer must not stop borrowers who could take an idle connection.
+\end{itemize}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The cases that a pool has to handle}
+\label{lst:ch6-syncpooldemo}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.io.IOException;
+import java.time.Duration;
+import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeoutException;
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
+
+/** What a connection pool has to get right, one case after the other. */
+public class SyncPoolDemo {
+
+    static final Ed25519PrivateKeyParameters ALICE = Login.newKey();
+    static final Ed25519PrivateKeyParameters BOB = Login.newKey();
+
+    public static void main(String[] args) throws Exception {
+        Map<String, String> users = Map.of(Login.id(ALICE), "alice",
+                Login.id(BOB), "bob");
+        SyncServer server = new SyncServer(
+                Executors.newVirtualThreadPerTaskExecutor(), users, 600);
+
+        SyncPool pool = pool(server, ALICE, 2, 5_000, 60_000, 5_000);
+        for (int i = 0; i < 100; i++) {
+            try (SyncPool.Lease c = pool.borrow()) {
+                c.call(Frame.ECHO, new byte[10]);
+            }
+        }
+        System.out.println("100 calls: " + pool.opened + " connection opened");
+
+        SyncPool.Lease a = pool.borrow(), b = pool.borrow();
+        long start = System.nanoTime();
+        try {
+            pool.borrow();
+        } catch (TimeoutException e) {
+            System.out.printf("third borrower: %s after %d ms%n", e.getMessage(),
+                    (System.nanoTime() - start) / 1_000_000);
+        }
+        a.close();
+        a.close();
+        System.out.println("a given back twice: " + pool.idle() + " idle");
+        try {
+            a.call(Frame.PING, new byte[0]);
+        } catch (IllegalStateException e) {
+            System.out.println("a used afterwards: " + e.getMessage());
+        }
+        Thread.sleep(1_100);
+        b.close();
+        pool.close();
+
+        System.out.println("the server closes connections that are idle for 600 ms:");
+        stale("  no test", pool(server, ALICE, 1, 5_000, 60_000, 5_000));
+        stale("  ping after 300 ms idle", pool(server, ALICE, 1, 5_000, 60_000, 300));
+        stale("  at most 400 ms idle", pool(server, ALICE, 1, 400, 60_000, 5_000));
+
+        pool = pool(server, ALICE, 1, 5_000, 200, 5_000);
+        for (int i = 0; i < 10; i++) {
+            try (SyncPool.Lease c = pool.borrow()) {
+                c.call(Frame.WAIT, Service.millis(50));
+            }
+        }
+        System.out.println("lifetime 200 ms, 10 calls of 50 ms: " + pool.opened
+                + " connections opened");
+
+        try (SyncConnection c = new SyncConnection(server.address(), ALICE, 100)) {
+            try {
+                c.call(Frame.WAIT, Service.millis(200));
+            } catch (IOException e) {
+                System.out.println("call with a timeout: " + e.getMessage()
+                        + "; usable: " + c.usable());
+            }
+        }
+
+        SyncPool alices = pool(server, ALICE, 1, 5_000, 60_000, 5_000);
+        SyncPool bobs = pool(server, BOB, 1, 5_000, 60_000, 5_000);
+        try (SyncPool.Lease c = alices.borrow(); SyncPool.Lease d = bobs.borrow()) {
+            System.out.println("one pool per user: "
+                    + new String(c.call(Frame.WHOAMI, new byte[0]).payload()) + ", "
+                    + new String(d.call(Frame.WHOAMI, new byte[0]).payload()));
+        }
+        System.exit(0);
+    }
+
+    static SyncPool pool(SyncServer server, Ed25519PrivateKeyParameters key, int max,
+            long idle, long lifetime, long ping) {
+        return new SyncPool(server.address(), key, new SyncPool.Settings(max,
+                Duration.ofMillis(200), Duration.ofMillis(idle),
+                Duration.ofMillis(lifetime), Duration.ofMillis(ping),
+                Duration.ofSeconds(1)));
+    }
+
+    static void stale(String name, SyncPool pool) throws Exception {
+        String result = "both calls answered, ";
+        for (int i = 0; i < 2; i++) {
+            try (SyncPool.Lease c = pool.borrow()) {
+                c.call(Frame.PING, new byte[0]);
+            } catch (IOException e) {
+                result = "second call failed (" + e.getMessage() + "), ";
+            }
+            Thread.sleep(i == 0 ? 800 : 0);
+        }
+        System.out.printf("%-24s %s%d opened%n", name, result, pool.opened.get());
+        pool.close();
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of SyncPoolDemo (Java 25.0.5.1, macOS)}
+\label{lst:ch6-syncpooldemo-output}
+\begin{minted}[linenos=false]{text}
+100 calls: 1 connection opened
+third borrower: no connection became free after 205 ms
+a given back twice: 1 idle
+a used afterwards: the connection was given back
+  possible leak: borrowed by main
+the server closes connections that are idle for 600 ms:
+  no test                second call failed (closed by the server), 1 opened
+  ping after 300 ms idle both calls answered, 2 opened
+  at most 400 ms idle    both calls answered, 2 opened
+lifetime 200 ms, 10 calls of 50 ms: 3 connections opened
+call with a timeout: Read timed out; usable: false
+one pool per user: alice, bob
+\end{minted}
+\end{listing}
+
+The third borrower got an exception after 200~ms (Listing~\ref{lst:ch6-syncpooldemo-output}). A pool that lets borrowers wait without limit turns one slow server into a program in which all threads stand still. The report of a possible leak names the thread that did not give its connection back.
+
+\subsection{Settings, Keep-Alive and NAT}
+\label{sec:ch6-settings}
+
+The middle of the output is the most common problem with pools in practice. The server closes connections that are idle for 600~ms. The pool does not know that, lends one, and the call fails. There are two remedies: test before lending, which costs a round trip, or \emph{give up idle connections earlier than anybody else on the path does}. Table~\ref{tab:ch6-settings} explains the settings.
+
+Two of them deserve more words. The \textbf{maximum size} follows from Little's law: the average number of calls in progress is the rate of the calls times their duration. At 500 calls per second of 10~ms each, five connections are busy on average. The \textbf{maximum lifetime} is what makes a pool notice a change of address: a connection that is always in use never asks for the name again (Section~\ref{sec:ch2-addr}). The random part prevents all connections from ending, and being opened again, at the same moment.
+
+\begin{table}[H]
+\caption{Settings of a connection pool}
+\label{tab:ch6-settings}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{2.7cm}>{\raggedright\arraybackslash}p{4.9cm}>{\raggedright\arraybackslash}p{5.8cm}}
+\hline
+\textbf{Setting} & \textbf{Protects against} & \textbf{How to choose it} \\ \hline\hline
+Maximum size & Overloading the server & Calls per second $\times$ seconds per call, plus a reserve; all clients together below the server's limit \\ \hline
+Wait for a place & Threads that stand still & Shorter than the time your own caller waits \\ \hline
+Maximum idle time & Connections that the server, a firewall or a \gls{nat} has dropped & Below the shortest of these limits, for example below 350~s behind an Amazon \gls{nat} gateway \\ \hline
+Test after rest & The same, when the limits are not known & A second or so; not before every call \\ \hline
+Maximum lifetime & Old addresses, servers taken out of service, slow leaks & Minutes to an hour, with a random part \\ \hline
+Leak report & Borrowers that do not give back & A little more than the longest normal use \\ \hline
+\end{tabular}
+\end{table}
+
+\gls{tcp} keep-alive (Section~\ref{sec:ch3-keepalive}) is a useful addition. Its probes keep the entry of a \gls{nat} alive and find a dead peer without help from the program. But it does not see a server that is alive and has stopped answering, and the server's own idle limit does not count it as a request.
+
+Even with all this, a server can close a connection in the very moment in which a request is on its way. The client cannot know whether the request was carried out. It may be repeated automatically only if doing it twice does no harm, as with a query. For anything else the caller must decide.
+
+\section{Buffer Pools}
+\label{sec:ch6-buffers}
+
+\subsection{Lending and Giving Back}
+
+Direct buffers are expensive to create, and their memory is returned only when the garbage collector finds the object (Section~\ref{sec:ch4-bytebuffer}). A pool keeps them instead. Every buffer is always in one of two places, free or lent (Figure~\ref{fig:ch6-bufpool}). The free ones form a stack: the buffer given back last is lent first, because its memory is probably still in the processor's cache. A new buffer is created only when none is free, and never more than \texttt{max}. After that, \texttt{take} returns \texttt{null} (Listing~\ref{lst:ch6-bufferpool}), so the memory has a limit that is known in advance.
+
+\begin{figure}[H]
+\caption{A buffer pool: every buffer is in one of two places}
+\label{fig:ch6-bufpool}
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+    buf/.style={draw,fill=green!15,minimum width=1.9cm,minimum height=0.5cm,inner sep=0pt}]
+  \draw[fill=yellow!10,rounded corners=2pt] (0,-1.5) rectangle (3,1.5);
+  \draw[fill=yellow!10,rounded corners=2pt] (8.6,-1.5) rectangle (11.6,1.5);
+  \node[font=\small\bfseries] at (1.5,1.15) {free};
+  \node[font=\small\bfseries] at (10.1,1.15) {lent};
+  \node[buf] at (1.5,0.5) {\#3};
+  \node[buf] at (1.5,-0.1) {\#1};
+  \node[text=gray!50!black] at (1.5,-0.95) {a stack};
+  \node[buf] at (10.1,0.5) {\#2};
+  \node[text=gray!50!black] at (10.1,-0.95) {a set};
+  \draw[->,thick,blue!70!black] (3.1,0.55) -- node[above,text=black] {\texttt{take}: the top one, \#3} (8.5,0.55);
+  \draw[->,thick,orange!80!black] (8.5,-0.5) -- node[above,text=black] {\texttt{give}: \texttt{clear}, then on top} (3.1,-0.5);
+  \node[dout,minimum width=4.6cm] (new) at (5.8,2.6) {\texttt{allocateDirect}: a new buffer};
+  \draw[->,thick] (1.5,1.6) |- node[above,pos=0.72] {nothing is free} (new.west);
+  \draw[->,thick] (new.east) -| node[above,pos=0.28] {below \texttt{max}} (10.1,1.6);
+  \node[dgray,minimum width=4.6cm] (null) at (1.5,-2.8) {nothing free, \texttt{max} lent:\\\texttt{take} returns \texttt{null}};
+  \node[dgray,minimum width=4.6cm] (exc) at (10.1,-2.8) {\texttt{give} of a buffer not in here:\\\texttt{IllegalStateException}};
+  \draw[->] (1.5,-1.6) -- (null);
+  \draw[->] (10.1,-1.6) -- (exc);
+\end{tikzpicture}
+\end{figure}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A pool of direct buffers with a limit}
+\label{lst:ch6-bufferpool}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.IdentityHashMap;
+import java.util.Set;
+
+/** Lends direct buffers of one size. At most max buffers exist at any time. */
+final class BufferPool {
+
+    private final int size, max;
+    private final Deque<ByteBuffer> free = new ArrayDeque<>();
+    private final Set<ByteBuffer> lent =
+            Collections.newSetFromMap(new IdentityHashMap<>());
+
+    BufferPool(int size, int max) {
+        this.size = size;
+        this.max = max;
+    }
+
+    /** Returns an empty buffer, or null when all of them are in use. */
+    synchronized ByteBuffer take() {
+        ByteBuffer b = free.pollFirst();         // the last one used: still cached
+        if (b == null) {
+            if (lent.size() == max) {
+                return null;
+            }
+            b = ByteBuffer.allocateDirect(size);
+        }
+        lent.add(b);
+        return b;
+    }
+
+    synchronized void give(ByteBuffer b) {
+        if (!lent.remove(b)) {
+            throw new IllegalStateException("not lent, or given back twice");
+        }
+        free.addFirst(b.clear());
+    }
+
+    synchronized int lent() {
+        return lent.size();
+    }
+
+    synchronized int total() {
+        return lent.size() + free.size();
+    }
+}
+\end{minted}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The gain, the two mistakes, and the use in a server}
+\label{lst:ch6-bufferdemo}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.lang.management.BufferPoolMXBean;
+import java.lang.management.ManagementFactory;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.function.Supplier;
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
+
+/** What pooling buffers saves, and the two mistakes it makes possible. */
+public class BufferPoolDemo {
+
+    static final int SIZE = 64 * 1024, TIMES = 100_000;
+    static ByteBuffer last;                      // keeps the allocation alive
+
+    public static void main(String[] args) throws Exception {
+        BufferPool pool = new BufferPool(SIZE, 16);
+        for (int round = 0; round < 2; round++) {
+            time(round, "allocate (heap)", () -> ByteBuffer.allocate(SIZE), null);
+            time(round, "allocateDirect",
+                    () -> ByteBuffer.allocateDirect(SIZE), null);
+            time(round, "pool", pool::take, pool);
+        }
+
+        ByteBuffer b = pool.take();
+        b.put("password=secret".getBytes(StandardCharsets.UTF_8));
+        pool.give(b);
+        ByteBuffer next = pool.take();
+        byte[] old = new byte[15];
+        next.get(0, old);
+        System.out.println("the next borrower can read: " + new String(old));
+        pool.give(next);
+        try {
+            pool.give(next);
+        } catch (IllegalStateException e) {
+            System.out.println("given back twice: " + e.getMessage());
+        }
+
+        Ed25519PrivateKeyParameters key = Login.newKey();
+        AsyncServer server = new AsyncServer(1, Executors.newFixedThreadPool(4),
+                Map.of(Login.id(key), "alice"), 30_000);
+        EventLoop loop = new EventLoop("client-loop");
+        List<CompletableFuture<AsyncConnection>> clients = new ArrayList<>();
+        for (int i = 0; i < 1_000; i++) {
+            clients.add(AsyncConnection.open(loop, server.address(), key, 20_000));
+        }
+        CompletableFuture.allOf(clients.toArray(CompletableFuture[]::new)).get();
+        BufferPool used = server.loops[0].buffers;
+        System.out.println("1000 connections, all idle: " + used.lent()
+                + " buffers lent, " + used.total() + " ever allocated");
+        System.exit(0);
+    }
+
+    static void time(int round, String name, Supplier<ByteBuffer> source,
+            BufferPool pool) {
+        long start = System.nanoTime();
+        for (int i = 0; i < TIMES; i++) {
+            last = source.get();
+            last.put(0, (byte) i);
+            if (pool != null) {
+                pool.give(last);
+            }
+        }
+        long nanos = (System.nanoTime() - start) / TIMES;
+        if (round == 1) {                        // the first round warms up
+            BufferPoolMXBean direct = ManagementFactory.getPlatformMXBeans(
+                    BufferPoolMXBean.class).stream()
+                    .filter(p -> p.getName().equals("direct")).findFirst().get();
+            System.out.printf("%-16s %6d ns each; direct buffers now: %5d, %4d MiB%n",
+                    name, nanos, direct.getCount(), direct.getTotalCapacity() >> 20);
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of BufferPoolDemo (Java 25.0.5.1, macOS)}
+\label{lst:ch6-bufferdemo-output}
+\begin{minted}[linenos=false]{text}
+allocate (heap)    5175 ns each; direct buffers now:     3,    0 MiB
+allocateDirect    15209 ns each; direct buffers now: 34469, 2154 MiB
+pool                 47 ns each; direct buffers now: 34469, 2154 MiB
+the next borrower can read: password=secret
+given back twice: not lent, or given back twice
+1000 connections, all idle: 0 buffers lent, 1 ever allocated
+\end{minted}
+\end{listing}
+
+Taking a buffer from the pool cost 47~ns, creating one of 64~KiB about 15~$\mu$s (Listing~\ref{lst:ch6-bufferdemo-output}). Most of that is the clearing of the memory, which is why the heap buffer is expensive as well. The other number is more alarming: after the loop, 34\,469 direct buffers with 2~GiB were still allocated, although only one was in use.
+
+Figure~\ref{fig:ch6-directmem} shows how that happens. The buffer objects are tiny, so the heap does not fill and the collector has no reason to run, while the memory behind them grows. At the limit, here 4~GiB, the \gls{jdk} calls \texttt{System.gc()} itself (\texttt{java.nio.Bits}), and the memory of all unused buffers is freed. Then it starts again. If the buffers had still been in use, the result would have been an \texttt{OutOfMemoryError}. The limit is as large as the maximum heap unless \texttt{-XX:MaxDirectMemorySize} sets it, so a server can take twice the memory that \texttt{-Xmx} suggests.
+
+\begin{figure}[H]
+\caption{Direct memory while 100\,000 buffers of 64~KiB are used one after the other (measured, Java 25.0.5.1, macOS)}
+\label{fig:ch6-directmem}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[->] (0,0) -- (11.7,0) node[below=12pt,anchor=north east] {buffers created or taken};
+  \draw[->] (0,0) -- (0,4.35) node[above] {direct memory in GiB};
+  \draw (2.20,0.06) -- (2.20,-0.06) node[below] {20\,000};
+  \draw (4.40,0.06) -- (4.40,-0.06) node[below] {40\,000};
+  \draw (6.60,0.06) -- (6.60,-0.06) node[below] {60\,000};
+  \draw (8.80,0.06) -- (8.80,-0.06) node[below] {80\,000};
+  \draw (11.00,0.06) -- (11.00,-0.06) node[below] {100\,000};
+  \draw (0.06,0.00) -- (-0.06,0.00) node[left] {0};
+  \draw (0.06,0.90) -- (-0.06,0.90) node[left] {1};
+  \draw (0.06,1.80) -- (-0.06,1.80) node[left] {2};
+  \draw (0.06,2.70) -- (-0.06,2.70) node[left] {3};
+  \draw (0.06,3.60) -- (-0.06,3.60) node[left] {4};
+  \draw[dashed,gray] (0,3.60) -- (11.5,3.60);
+  \node[anchor=south west,text=gray!50!black] at (0.2,3.60) {limit (\texttt{-XX:MaxDirectMemorySize})};
+  \draw[very thick,red!70!black] (0.000,0.000) -- (7.209,3.600) -- (7.260,2.931) -- (7.328,0.060) -- (11.000,1.893);
+  \draw[very thick,green!50!black] (0,0.02) -- (11,0.02);
+  \node[anchor=east,text=red!70!black,align=right] at (3.7,2.2) {\texttt{allocateDirect}\\each time};
+  \node[anchor=south,text=green!40!black] at (4.6,0.1) {pool: one buffer, 64~KiB};
+  \node[anchor=west,align=left] at (7.6,2.75) {the JDK calls \texttt{System.gc()},\\and the garbage is freed};
+  \draw[->] (7.6,2.75) -- (7.32,2.75);
+\end{tikzpicture}
+\end{figure}
+
+For small heap buffers a pool is not worth it: the garbage collector is good at short-lived objects.
+
+\subsection{Two Mistakes that Pools Bring Back}
+
+Pooling brings back two errors that Java programmers have forgotten:
+\begin{itemize}
+    \item \textbf{Old content.} \texttt{clear} moves the position and erases nothing (Figure~\ref{fig:ch6-oldcontent}). The next borrower could read the previous one's password. As long as only the bytes between position and limit are sent, nothing leaks, but one wrong length is enough; that is how Heartbleed worked (Section~\ref{sec:ch4-overread}). Buffers that held secrets should be overwritten before they are given back.
+    \item \textbf{Giving back twice.} The same buffer would be lent to two connections, and their data would mix (Figure~\ref{fig:ch6-twice}). The pool therefore remembers what it has lent, in the set \texttt{lent}. Using a buffer \emph{after} giving it back cannot be detected this way; set the variable to \texttt{null}, as \texttt{FrameConnection} does below.
+\end{itemize}
+
+\begin{figure}[H]
+\caption{What the next borrower finds in a buffer (capacity 32)}
+\label{fig:ch6-oldcontent}
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+    cell/.style={draw,minimum width=0.56cm,minimum height=0.5cm,inner sep=0pt,font=\small\ttfamily}]
+  \node[anchor=south west] at (0,0.30) {\textbf{1.} Alice's connection writes 15 bytes};
+  \node[cell,fill=red!20] at (0.28,0.00) {p};
+  \node[cell,fill=red!20] at (0.84,0.00) {a};
+  \node[cell,fill=red!20] at (1.40,0.00) {s};
+  \node[cell,fill=red!20] at (1.96,0.00) {s};
+  \node[cell,fill=red!20] at (2.52,0.00) {w};
+  \node[cell,fill=red!20] at (3.08,0.00) {o};
+  \node[cell,fill=red!20] at (3.64,0.00) {r};
+  \node[cell,fill=red!20] at (4.20,0.00) {d};
+  \node[cell,fill=red!20] at (4.76,0.00) {=};
+  \node[cell,fill=red!20] at (5.32,0.00) {s};
+  \node[cell,fill=red!20] at (5.88,0.00) {e};
+  \node[cell,fill=red!20] at (6.44,0.00) {c};
+  \node[cell,fill=red!20] at (7.00,0.00) {r};
+  \node[cell,fill=red!20] at (7.56,0.00) {e};
+  \node[cell,fill=red!20] at (8.12,0.00) {t};
+  \node[cell,fill=white,text=gray] at (8.68,0.00) {00};
+  \node[cell,fill=white,text=gray] at (9.24,0.00) {00};
+  \node[cell,fill=white,text=gray] at (9.80,0.00) {00};
+  \node[anchor=west] at (10.13,0.00) {\dots};
+  \draw[->] (8.40,-0.65) -- (8.40,-0.30);
+  \node[anchor=west] at (8.45,-0.52) {position 15};
+  \node[anchor=south west] at (0,-1.20) {\textbf{2.} \texttt{give} calls \texttt{clear}: only the numbers change};
+  \node[cell,fill=red!20] at (0.28,-1.50) {p};
+  \node[cell,fill=red!20] at (0.84,-1.50) {a};
+  \node[cell,fill=red!20] at (1.40,-1.50) {s};
+  \node[cell,fill=red!20] at (1.96,-1.50) {s};
+  \node[cell,fill=red!20] at (2.52,-1.50) {w};
+  \node[cell,fill=red!20] at (3.08,-1.50) {o};
+  \node[cell,fill=red!20] at (3.64,-1.50) {r};
+  \node[cell,fill=red!20] at (4.20,-1.50) {d};
+  \node[cell,fill=red!20] at (4.76,-1.50) {=};
+  \node[cell,fill=red!20] at (5.32,-1.50) {s};
+  \node[cell,fill=red!20] at (5.88,-1.50) {e};
+  \node[cell,fill=red!20] at (6.44,-1.50) {c};
+  \node[cell,fill=red!20] at (7.00,-1.50) {r};
+  \node[cell,fill=red!20] at (7.56,-1.50) {e};
+  \node[cell,fill=red!20] at (8.12,-1.50) {t};
+  \node[cell,fill=white,text=gray] at (8.68,-1.50) {00};
+  \node[cell,fill=white,text=gray] at (9.24,-1.50) {00};
+  \node[cell,fill=white,text=gray] at (9.80,-1.50) {00};
+  \node[anchor=west] at (10.13,-1.50) {\dots};
+  \draw[->] (0.00,-2.15) -- (0.00,-1.80);
+  \node[anchor=west] at (0.05,-2.02) {position 0};
+  \draw[->] (9.52,-1.85) -- (10.58,-1.85) node[right] {limit 32};
+  \node[anchor=south west] at (0,-2.70) {\textbf{3.} Bob's connection takes the same buffer, writes 2 bytes and calls \texttt{flip}};
+  \node[cell,fill=green!20] at (0.28,-3.00) {O};
+  \node[cell,fill=green!20] at (0.84,-3.00) {K};
+  \node[cell,fill=red!20] at (1.40,-3.00) {s};
+  \node[cell,fill=red!20] at (1.96,-3.00) {s};
+  \node[cell,fill=red!20] at (2.52,-3.00) {w};
+  \node[cell,fill=red!20] at (3.08,-3.00) {o};
+  \node[cell,fill=red!20] at (3.64,-3.00) {r};
+  \node[cell,fill=red!20] at (4.20,-3.00) {d};
+  \node[cell,fill=red!20] at (4.76,-3.00) {=};
+  \node[cell,fill=red!20] at (5.32,-3.00) {s};
+  \node[cell,fill=red!20] at (5.88,-3.00) {e};
+  \node[cell,fill=red!20] at (6.44,-3.00) {c};
+  \node[cell,fill=red!20] at (7.00,-3.00) {r};
+  \node[cell,fill=red!20] at (7.56,-3.00) {e};
+  \node[cell,fill=red!20] at (8.12,-3.00) {t};
+  \node[cell,fill=white,text=gray] at (8.68,-3.00) {00};
+  \node[cell,fill=white,text=gray] at (9.24,-3.00) {00};
+  \node[cell,fill=white,text=gray] at (9.80,-3.00) {00};
+  \node[anchor=west] at (10.13,-3.00) {\dots};
+  \draw[|<->|,green!50!black] (0.02,-3.45) -- (1.12,-3.45) node[right,text=black] {limit 2: only \texttt{OK} is sent};
+  \draw[|<->|,red!70!black] (0.02,-3.85) -- (8.40,-3.85) node[right,text=black] {limit 15 by mistake: the secret is sent};
+\end{tikzpicture}
+\end{figure}
+
+\begin{figure}[H]
+\caption{Connection A gives the same buffer back twice}
+\label{fig:ch6-twice}
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+    ev/.style={minimum width=3.6cm,minimum height=0.6cm,font=\scriptsize},
+    buf/.style={draw,fill=green!15,minimum width=0.7cm,minimum height=0.45cm,inner sep=0pt}]
+  \node[font=\small\bfseries] at (3.20,0.75) {without a check};
+  \node[text=gray!50!black] at (1.90,0.2) {what happens};
+  \node[text=gray!50!black] at (5.35,0.2) {free after it};
+  \node[dbox,ev] (e00) at (1.90,-0.40) {A gives \#1};
+  \node[buf] at (5.35,-0.40) {\#1};
+  \node[dbox,ev] (e01) at (1.90,-1.22) {A gives \#1 again};
+  \draw[->] (e00) -- (e01);
+  \node[buf] at (4.95,-1.22) {\#1};
+  \node[buf] at (5.75,-1.22) {\#1};
+  \node[dbox,ev] (e02) at (1.90,-2.04) {B takes \#1};
+  \draw[->] (e01) -- (e02);
+  \node[buf] at (5.35,-2.04) {\#1};
+  \node[dbox,ev] (e03) at (1.90,-2.86) {C takes \#1 too};
+  \draw[->] (e02) -- (e03);
+  \node[text=gray!50!black] at (5.35,-2.86) {none};
+  \node[dbox,fill=red!15,ev] (e04) at (1.90,-3.68) {B and C write into\\the same memory};
+  \draw[->] (e03) -- (e04);
+  \node[text=gray!50!black] at (5.35,-3.68) {none};
+  \node[font=\small\bfseries] at (10.60,0.75) {with the set \texttt{lent}};
+  \node[text=gray!50!black] at (9.30,0.2) {what happens};
+  \node[text=gray!50!black] at (12.75,0.2) {free after it};
+  \node[dbox,ev] (e10) at (9.30,-0.40) {A gives \#1};
+  \node[buf] at (12.75,-0.40) {\#1};
+  \node[dbox,fill=yellow!30,ev] (e11) at (9.30,-1.22) {A gives \#1 again:\\exception};
+  \draw[->] (e10) -- (e11);
+  \node[buf] at (12.75,-1.22) {\#1};
+  \node[dbox,ev] (e12) at (9.30,-2.04) {B takes \#1};
+  \draw[->] (e11) -- (e12);
+  \node[text=gray!50!black] at (12.75,-2.04) {none};
+  \node[dbox,ev] (e13) at (9.30,-2.86) {C gets a new one, \#2};
+  \draw[->] (e12) -- (e13);
+  \node[text=gray!50!black] at (12.75,-2.86) {none};
+  \node[dbox,fill=green!15,ev] (e14) at (9.30,-3.68) {two borrowers,\\two buffers};
+  \draw[->] (e13) -- (e14);
+  \node[text=gray!50!black] at (12.75,-3.68) {none};
+  \draw[gray!60,dashed] (6.85,0.9) -- (6.85,-4.1);
+\end{tikzpicture}
+\end{figure}
+
+\subsection{A Buffer Only While It Is Needed}
+
+The greatest saving comes from the question \emph{when} a connection needs a buffer. The \texttt{FrameConnection} of Section~\ref{sec:ch6-async} takes one when bytes arrive and keeps it only while a frame is half read. In Figure~\ref{fig:ch6-halfframe}, connections 2 and 3 receive whole frames and give their buffer back at once. Connection 1 has to keep its buffer until the rest of its frame arrives. The next connection to read then gets that buffer, the one given back last.
+
+\begin{figure}[H]
+\caption{Three connections share two buffers}
+\label{fig:ch6-halfframe}
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+    hold/.style={draw,anchor=west,minimum height=0.45cm,inner sep=0pt,outer sep=0pt},
+    buf/.style={draw,minimum width=0.65cm,minimum height=0.42cm,inner sep=0pt}]
+  \node[anchor=east] at (-0.1,0.00) {connection 1};
+  \draw[gray!50] (0,0.00) -- (11.6,0.00);
+  \node[anchor=east] at (-0.1,-0.70) {connection 2};
+  \draw[gray!50] (0,-0.70) -- (11.6,-0.70);
+  \node[anchor=east] at (-0.1,-1.40) {connection 3};
+  \draw[gray!50] (0,-1.40) -- (11.6,-1.40);
+  \node[align=center,anchor=south] at (0.60,0.4) {6 of 13\\bytes};
+  \draw[dotted,gray] (0.60,0.4) -- (0.60,-1.75);
+  \node[align=center,anchor=south] at (2.80,0.4) {a whole\\frame};
+  \draw[dotted,gray] (2.80,0.4) -- (2.80,-1.75);
+  \node[align=center,anchor=south] at (5.00,0.4) {a whole\\frame};
+  \draw[dotted,gray] (5.00,0.4) -- (5.00,-1.75);
+  \node[align=center,anchor=south] at (7.20,0.4) {the other\\7 bytes};
+  \draw[dotted,gray] (7.20,0.4) -- (7.20,-1.75);
+  \node[align=center,anchor=south] at (9.40,0.4) {a whole\\frame};
+  \draw[dotted,gray] (9.40,0.4) -- (9.40,-1.75);
+  \node[hold,fill=orange!25,minimum width=6.6cm] at (0.6,0) {holds \#1: 6 bytes, waiting for 7 more};
+  \node[hold,fill=green!18,minimum width=0.6cm] at (2.8,-0.7) {\#2};
+  \node[hold,fill=green!18,minimum width=0.6cm] at (5.0,-1.4) {\#2};
+  \node[hold,fill=orange!25,minimum width=0.6cm] at (9.4,-0.7) {\#1};
+  \node[anchor=east] at (-0.1,0.72) {arrives};
+  \node[anchor=east] at (-0.1,-2.1) {free afterwards};
+  \node[text=gray!50!black] at (1.70,-2.1) {none};
+  \node[buf,fill=green!18] at (3.90,-2.1) {\#2};
+  \node[buf,fill=green!18] at (6.10,-2.1) {\#2};
+  \node[buf,fill=orange!25] at (7.93,-2.1) {\#1};
+  \node[buf,fill=green!18] at (8.68,-2.1) {\#2};
+  \node[buf,fill=orange!25] at (10.12,-2.1) {\#1};
+  \node[buf,fill=green!18] at (10.88,-2.1) {\#2};
+  \draw[->] (0,-2.5) -- (11.6,-2.5) node[below left] {time (not to scale)};
+\end{tikzpicture}
+\end{figure}
+
+The last line of Listing~\ref{lst:ch6-bufferdemo-output} shows what this means for a server. A thousand idle connections need no buffer; one was enough to log them all in, one after the other. With 16~KiB for each, it would be 16~MiB.
+
+\section{An Asynchronous Server}
+\label{sec:ch6-async}
+
+\subsection{Loops, Workers and Buffers}
+
+The asynchronous server uses all three resources in one design (Figure~\ref{fig:ch6-async}). A few event loops, each with its own selector, move the bytes. A bounded pool of worker threads does what may block. Each loop has a pool of buffers.
+
+\begin{figure}[H]
+\caption{The asynchronous server: connections belong to a loop, requests to the worker pool}
+\label{fig:ch6-async}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[ddata,minimum width=2.2cm] (c1) at (0,1.5) {clients};
+  \node[ddata,minimum width=2.2cm] (c2) at (0,-1.5) {clients};
+  \node[dfn,minimum width=2.9cm,minimum height=1.2cm] (l1) at (4.2,1.5) {loop 0\\selector, buffers};
+  \node[dfn,minimum width=2.9cm,minimum height=1.2cm] (l2) at (4.2,-1.5) {loop 1\\selector, buffers};
+  \node[dkey,minimum width=1.9cm,minimum height=1.2cm] (q) at (8.3,0) {bounded\\queue};
+  \node[dout,minimum width=2.4cm,minimum height=2.6cm] (w) at (12.0,0) {workers\\\\blocking code};
+  \draw[<->,thick] (c1) -- node[above] {frames} (l1);
+  \draw[<->,thick] (c2) -- node[above] {frames} (l2);
+  \draw[->] (l1) -- node[left,align=center] {every second\\connection} (l2);
+  \draw[->,thick] (l1.east) -- node[above,sloped] {request} (q.north west);
+  \draw[->,thick] (l2.east) -- node[below,sloped] {request} (q.south west);
+  \draw[->,thick] (q) -- (w);
+  \draw[->,thick,blue!70!black] ([yshift=1.1cm]w.west) to[out=165,in=10] node[above=3pt] {answer, \texttt{wakeup}} ([yshift=10pt]l1.east);
+  \draw[->,thick,blue!70!black] ([yshift=-1.1cm]w.west) to[out=195,in=-10] node[below=3pt] {answer, \texttt{wakeup}} ([yshift=-10pt]l2.east);
+\end{tikzpicture}
+\end{figure}
+
+Listing~\ref{lst:ch6-loop} is the loop of Chapter~\ref{sec:ch5-nio} as a class of its own, for servers and clients. It is an \texttt{Executor}: any thread can hand it a task, and the task runs in the loop. That replaces all locks. Timers are kept in a priority queue, and the earliest one decides how long \texttt{select} may wait.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{An event loop with tasks, timers and buffers}
+\label{lst:ch6-loop}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.io.IOException;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
+import java.util.PriorityQueue;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.Executor;
+
+/** One thread with a selector, a queue of tasks, timers and a pool of buffers. */
+final class EventLoop implements Executor {
+
+    /** The attachment of every key. */
+    interface Handler {
+        void ready(SelectionKey key) throws IOException;
+
+        void failed(Exception e);
+    }
+
+    private record Timer(long at, Runnable task) { }
+
+    final Selector selector = Selector.open();
+    final BufferPool buffers = new BufferPool(Frame.MAX_SIZE, 1_000);
+    private final Queue<Runnable> tasks = new ConcurrentLinkedQueue<>();
+    private final PriorityQueue<Timer> timers =
+            new PriorityQueue<>((a, b) -> Long.signum(a.at - b.at));
+    private final Thread thread;
+    private volatile boolean stopped;
+
+    EventLoop(String name) throws IOException {
+        thread = Thread.ofPlatform().daemon().name(name).unstarted(this::run);
+        thread.start();
+    }
+
+    /** Runs a task in the loop; may be called from any thread. */
+    @Override
+    public void execute(Runnable task) {
+        tasks.add(task);
+        if (Thread.currentThread() != thread) {
+            selector.wakeup();
+        }
+    }
+
+    /** Only for the loop itself. */
+    void after(long millis, Runnable task) {
+        timers.add(new Timer(System.nanoTime() + millis * 1_000_000, task));
+    }
+
+    void stop() {
+        stopped = true;
+        selector.wakeup();
+    }
+
+    private void run() {
+        try (selector) {
+            while (!stopped) {
+                Timer next = timers.peek();
+                long wait = next == null ? 0 : Math.max(1,
+                        (next.at - System.nanoTime()) / 1_000_000 + 1);
+                if (tasks.isEmpty()) {
+                    selector.select(this::handle, wait);
+                } else {
+                    selector.selectNow(this::handle);
+                }
+                while ((next = timers.peek()) != null
+                        && next.at - System.nanoTime() <= 0) {
+                    guarded(timers.remove().task);
+                }
+                for (int n = tasks.size(); n > 0; n--) {   // not those added now
+                    guarded(tasks.remove());
+                }
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("the selector failed", e);
+        }
+    }
+
+    private void handle(SelectionKey key) {
+        Handler handler = (Handler) key.attachment();
+        try {
+            handler.ready(key);
+        } catch (IOException | RuntimeException e) {
+            handler.failed(e);
+        }
+    }
+
+    private static void guarded(Runnable task) {
+        try {
+            task.run();
+        } catch (RuntimeException e) {
+            System.err.println("task failed: " + e); // the loop must go on
+        }
+    }
+}
+\end{minted}
+
+Listing~\ref{lst:ch6-frameconn} is a connection that belongs to a loop. It takes a buffer from the pool when bytes arrive and gives it back when no half frame is left. It stops reading if too much output is queued, or if 64 requests of this client are still being worked on. The second limit is needed because requests can now overlap: without it, one client could fill the workers' queue by itself.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A non-blocking connection for frames, used by server and client}
+\label{lst:ch6-frameconn}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.io.IOException;
+import java.net.StandardSocketOptions;
+import java.nio.ByteBuffer;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.SocketChannel;
+import java.util.ArrayDeque;
+import java.util.Deque;
+
+/** Sends and receives frames without blocking. Only its loop may touch it. */
+final class FrameConnection implements EventLoop.Handler {
+
+    interface Listener {
+        void frame(FrameConnection c, Frame f) throws IOException;
+
+        void closed(FrameConnection c, Exception why);
+    }
+
+    static final int HIGH_WATER = 256 * 1024;    // queued output that stops reading
+    static final int MAX_BUSY = 64;              // requests without an answer
+
+    final EventLoop loop;
+    private final SocketChannel channel;
+    private final SelectionKey key;
+    private final Listener listener;
+    private final Deque<ByteBuffer> out = new ArrayDeque<>();
+    private ByteBuffer in;                       // null while nothing is half read
+    private int queued;
+    private boolean decoding;
+    private boolean ending;                      // close as soon as nothing is open
+    boolean closed;
+    int busy;                                    // counted by a server
+
+    FrameConnection(EventLoop loop, SocketChannel channel, Listener listener)
+            throws IOException {
+        this.loop = loop;
+        this.channel = channel;
+        this.listener = listener;
+        channel.configureBlocking(false);
+        channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
+        key = channel.register(loop.selector, channel.isConnected()
+                ? SelectionKey.OP_READ : SelectionKey.OP_CONNECT, this);
+    }
+
+    @Override
+    public void ready(SelectionKey k) throws IOException {
+        if (k.isConnectable()) {
+            channel.finishConnect();
+        }
+        if (k.isReadable()) {
+            read();
+        }
+        update();
+    }
+
+    private void read() throws IOException {
+        if (in == null && (in = loop.buffers.take()) == null) {
+            throw new IOException("no buffer free");
+        }
+        if (channel.read(in) < 0) {
+            finish();                            // answers may still be under way
+        } else {
+            decode();
+        }
+    }
+
+    private void decode() throws IOException {
+        decoding = true;                         // a listener may call send
+        in.flip();
+        Frame f;
+        while (!closed && mayRead() && (f = Frame.decode(in)) != null) {
+            listener.frame(this, f);
+        }
+        decoding = false;
+        if (!closed && in.compact().position() == 0) {
+            loop.buffers.give(in);               // an idle connection holds none
+            in = null;
+        }
+    }
+
+    private boolean mayRead() {
+        return !ending && busy < MAX_BUSY && queued < HIGH_WATER;
+    }
+
+    void send(Frame f) {
+        if (!closed) {
+            ByteBuffer b = f.encode();
+            out.add(b);
+            queued += b.remaining();
+            update();
+        }
+    }
+
+    /** Writes what fits, goes on reading if that is allowed again, sets interest. */
+    void update() {
+        try {
+            while (!closed && !out.isEmpty() && channel.isConnected()) {
+                queued -= channel.write(out.peek());
+                if (out.peek().hasRemaining()) {
+                    break;
+                }
+                out.remove();
+            }
+            if (!closed && in != null && !decoding && mayRead()) {
+                decode();                        // frames kept back by a limit
+            }
+            if (!closed && ending && busy == 0 && out.isEmpty()) {
+                close(null);
+            }
+            if (!closed && channel.isConnected()) {
+                key.interestOps((mayRead() ? SelectionKey.OP_READ : 0)
+                        | (out.isEmpty() ? 0 : SelectionKey.OP_WRITE));
+            }
+        } catch (IOException e) {
+            close(e);
+        }
+    }
+
+    /** Takes no new requests, and closes after the last answer. */
+    void finish() {
+        ending = true;
+        update();
+    }
+
+    @Override
+    public void failed(Exception e) {
+        close(e);
+    }
+
+    void close(Exception why) {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        if (in != null) {
+            loop.buffers.give(in);
+            in = null;
+        }
+        try {
+            channel.close();
+        } catch (IOException e) {
+            // closed either way
+        }
+        listener.closed(this, why);
+    }
+}
+\end{minted}
+
+With these two, the server is short (Listing~\ref{lst:ch6-asyncserver}). Follow one request through it: \texttt{frame} is called in the loop and hands the work to the pool; a worker runs \texttt{Service.answer}, which may block; \texttt{c.loop.execute} brings the answer back into the loop, and only there is the connection touched again. If the pool rejects the task, the client gets \texttt{BUSY} immediately.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The asynchronous server}
+\label{lst:ch6-asyncserver}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.time.Duration;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/** Event loops move the bytes, a bounded pool of workers does the blocking work. */
+public class AsyncServer {
+
+    final EventLoop[] loops;
+    final AtomicInteger accepted = new AtomicInteger();
+    final AtomicInteger refused = new AtomicInteger();
+    private final ServerSocketChannel listener = ServerSocketChannel.open();
+    private final Executor workers;
+    private final Map<String, String> users;
+    private final int idleMillis;
+    private final Set<FrameConnection> open = ConcurrentHashMap.newKeySet();
+
+    AsyncServer(int loopCount, Executor workers, Map<String, String> users,
+            int idleMillis) throws IOException {
+        this.workers = workers;
+        this.users = users;
+        this.idleMillis = idleMillis;
+        loops = new EventLoop[loopCount];
+        for (int i = 0; i < loopCount; i++) {
+            loops[i] = new EventLoop("server-loop-" + i);
+        }
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        listener.bind(new InetSocketAddress(loopback, 0), 128);
+        listener.configureBlocking(false);
+        listener.register(loops[0].selector, SelectionKey.OP_ACCEPT, new Acceptor());
+        loops[0].selector.wakeup();
+    }
+
+    InetSocketAddress address() throws IOException {
+        return (InetSocketAddress) listener.getLocalAddress();
+    }
+
+    /** Runs in the first loop and deals the connections out to all of them. */
+    private final class Acceptor implements EventLoop.Handler {
+        @Override
+        public void ready(SelectionKey key) throws IOException {
+            SocketChannel ch;
+            while ((ch = listener.accept()) != null) {
+                SocketChannel channel = ch;
+                EventLoop loop = loops[accepted.getAndIncrement() % loops.length];
+                loop.execute(() -> new Session(loop, channel));
+            }
+        }
+
+        @Override
+        public void failed(Exception e) {
+            // one accept failed; the listener goes on
+        }
+    }
+
+    /** What the server knows about one client. */
+    private final class Session implements FrameConnection.Listener {
+        private final byte[] challenge = Login.challenge();
+        private String user;                     // null until the login
+        private long last = System.nanoTime();   // the last complete frame
+
+        Session(EventLoop loop, SocketChannel channel) {
+            try {
+                FrameConnection c = new FrameConnection(loop, channel, this);
+                open.add(c);
+                c.send(new Frame(0, Frame.CHALLENGE, challenge));
+                loop.after(idleMillis, () -> check(c));
+            } catch (IOException e) {
+                System.err.println("connection failed: " + e.getMessage());
+            }
+        }
+
+        /** Also ends logins and frames that never become complete. */
+        private void check(FrameConnection c) {
+            long left = idleMillis - (System.nanoTime() - last) / 1_000_000;
+            if (c.busy == 0 && left <= 0) {
+                c.close(new TimeoutException("idle"));
+            } else if (!c.closed) {
+                c.loop.after(Math.max(left, 100), () -> check(c));
+            }
+        }
+
+        @Override
+        public void frame(FrameConnection c, Frame f) {
+            last = System.nanoTime();
+            if (user == null) {                  // a fraction of a millisecond
+                user = f.type() != Frame.LOGIN ? null
+                        : Login.verify(users, challenge, f.payload());
+                c.send(new Frame(f.id(), user == null ? Frame.FAILED : Frame.OK,
+                        new byte[0]));
+                if (user == null) {
+                    c.finish();
+                }
+                return;
+            }
+            c.busy++;
+            try {
+                workers.execute(() -> {
+                    Frame answer = Service.answer(f, user);
+                    c.loop.execute(() -> done(c, answer));     // back to the loop
+                });
+            } catch (RejectedExecutionException e) {
+                refused.incrementAndGet();
+                done(c, new Frame(f.id(), Frame.BUSY, new byte[0]));
+            }
+        }
+
+        private void done(FrameConnection c, Frame answer) {
+            c.busy--;
+            last = System.nanoTime();
+            c.send(answer);
+        }
+
+        @Override
+        public void closed(FrameConnection c, Exception why) {
+            open.remove(c);
+        }
+    }
+
+    /** Finishes the requests that have arrived; returns how many clients were cut. */
+    int stop(Duration limit) throws IOException, InterruptedException {
+        listener.close();
+        for (FrameConnection c : open) {
+            c.loop.execute(c::finish);
+        }
+        long end = System.nanoTime() + limit.toNanos();
+        while (!open.isEmpty() && System.nanoTime() < end) {
+            Thread.sleep(10);
+        }
+        int cut = open.size();
+        for (FrameConnection c : open) {
+            c.loop.execute(() -> c.close(null));
+        }
+        for (EventLoop loop : loops) {
+            loop.execute(loop::stop);            // after the tasks before it
+        }
+        return cut;
+    }
+}
+\end{minted}
+
+\subsection{Overload: What the Queue Decides}
+
+Four workers and requests of 10~ms: such a server can answer at most 400 requests per second, and a little less in practice, because a pause of 10~ms takes about 12 on this system. Listing~\ref{lst:ch6-overload} sends 200 and then 800 per second, once with an unlimited queue in front of the workers and once with 16 places. The time of a request counts from the moment at which it \emph{should} have been sent, so that delays in the test program are not hidden.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Load above the capacity, with two queues}
+\label{lst:ch6-overload}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
+
+/** More requests than four workers can handle, with and without a queue limit. */
+public class Overload {
+
+    static final Ed25519PrivateKeyParameters KEY = Login.newKey();
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("4 workers, 10 ms per request, 2 seconds of load");
+        System.out.printf("%-10s %9s %9s %6s %10s %10s%n", "queue", "requests/s",
+                "answered", "busy", "median", "99 %");
+        for (int rate : new int[] {200, 800}) {
+            run("unlimited", rate, new LinkedBlockingQueue<>());
+            run("16", rate, new ArrayBlockingQueue<>(16));
+        }
+        System.exit(0);
+    }
+
+    static void run(String name, int rate, BlockingQueue<Runnable> queue)
+            throws Exception {
+        ThreadPoolExecutor workers = new ThreadPoolExecutor(4, 4, 0,
+                TimeUnit.SECONDS, queue);        // rejects with an exception
+        AsyncServer server = new AsyncServer(1, workers,
+                Map.of(Login.id(KEY), "alice"), 10_000);
+        EventLoop loop = new EventLoop("client-loop");
+        AsyncConnection[] connections = new AsyncConnection[50];
+        for (int i = 0; i < connections.length; i++) {
+            connections[i] = AsyncConnection.open(loop, server.address(), KEY, 20_000)
+                    .get();
+        }
+
+        int total = 2 * rate;
+        long[] nanos = new long[total];          // stays 0 for a refused request
+        List<CompletableFuture<Void>> calls = new ArrayList<>();
+        long start = System.nanoTime();
+        for (int i = 0; i < total; i++) {
+            int n = i;
+            long planned = start + i * 1_000_000_000L / rate;
+            while (System.nanoTime() < planned) {
+                LockSupport.parkNanos(planned - System.nanoTime());
+            }
+            calls.add(connections[i % connections.length]
+                    .call(Frame.WAIT, Service.millis(10)).thenAccept(f -> {
+                        if (f.type() == Frame.OK) {
+                            nanos[n] = System.nanoTime() - planned;
+                        }
+                    }));
+        }
+        CompletableFuture.allOf(calls.toArray(CompletableFuture[]::new)).get();
+        long[] ok = Arrays.stream(nanos).filter(t -> t > 0).sorted().toArray();
+        System.out.printf("%-10s %9d %9d %6d %7d ms %7d ms%n", name, rate, ok.length,
+                total - ok.length, ok[ok.length / 2] / 1_000_000,
+                ok[ok.length * 99 / 100] / 1_000_000);
+        workers.shutdown();
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of Overload (Java 25.0.5.1, macOS)}
+\label{lst:ch6-overload-output}
+\begin{minted}[linenos=false]{text}
+4 workers, 10 ms per request, 2 seconds of load
+queue      requests/s  answered   busy     median       99 %
+unlimited        200       400      0      13 ms      28 ms
+16               200       400      0      13 ms      28 ms
+unlimited        800      1600      0    1452 ms    2888 ms
+16               800       683    917      59 ms      67 ms
+\end{minted}
+\end{listing}
+
+Below the capacity the queue makes no difference (Listing~\ref{lst:ch6-overload-output}). Above it, the unlimited queue looks better at first, since all 1600 requests were answered. But the median was 1.5~seconds and the slowest took almost three, after only two seconds of load. With longer load the times grow without end. Clients give up, usually try again, and the server spends its time on answers that nobody waits for any more.
+
+With 16 places, 683 requests were answered, nearly all within 67~ms, and the other 917 clients knew at once that they had to go elsewhere or come back later. The longest wait can be computed: 16 waiting and 4 running tasks, divided among 4 workers, are five rounds of about 12~ms. \textbf{The length of the queue is a decision about the longest delay}, not about memory. Clients that are told ``busy'' should wait before the next attempt, longer each time and with a random part.
+
+\section{An Asynchronous Connection Pool}
+\label{sec:ch6-asyncpool}
+
+\subsection{Calls that Return a Future}
+
+On the client's side, a call returns a \texttt{CompletableFuture} at once (Listing~\ref{lst:ch6-asyncconn}). The connection keeps a map from request numbers to futures. When a frame arrives, its number tells which future to complete.
+
+Figure~\ref{fig:ch6-future} follows two calls. The caller's thread hands each call to the loop and goes on; the loop alone touches the map and the socket. The second answer comes first and completes the second future. The first call runs into its timeout: its future fails and its entry is removed, so the late answer finds nobody and is dropped. The connection is still in order, and the next call can use it.
+
+\begin{figure}[H]
+\caption{One connection and its map of futures (yellow)}
+\label{fig:ch6-future}
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+    map/.style={draw,fill=yellow!30,rounded corners=2pt,minimum width=3.2cm,minimum height=0.45cm,inner sep=2pt}]
+  \node[ddata,minimum width=2.6cm] at (0,0.95) {caller's thread};
+  \node[dfn,minimum width=2.6cm] at (6,0.95) {event loop};
+  \node[dout,minimum width=2.6cm] at (12,0.95) {server};
+  \foreach \x in {0,6,12} \draw[gray] (\x,0.55) -- (\x,-8.35);
+  \draw[->,thick,blue!70!black] (0,0.00) -- node[above,text=black] {\texttt{call(WAIT)}, returns \textit{f1} at once} (6,0.00);
+  \node[map] at (6,-0.45) {1 $\to$ \textit{f1}};
+  \draw[->,thick,blue!70!black] (6,-0.90) -- node[above,text=black] {\textbf{1}~~\texttt{WAIT}} (12,-0.90);
+  \draw[->,thick,blue!70!black] (0,-1.60) -- node[above,text=black] {\texttt{call(PING)}, returns \textit{f2} at once} (6,-1.60);
+  \node[map] at (6,-2.05) {1 $\to$ \textit{f1}, \quad 2 $\to$ \textit{f2}};
+  \draw[->,thick,blue!70!black] (6,-2.50) -- node[above,text=black] {\textbf{2}~~\texttt{PING}} (12,-2.50);
+  \draw[->,thick,orange!80!black] (12,-3.20) -- node[above,text=black] {\textbf{2}~~\texttt{OK}} (6,-3.20);
+  \node[map] at (6,-3.65) {1 $\to$ \textit{f1}};
+  \draw[->,thick,green!50!black] (6,-4.10) -- node[above,pos=0.62,text=black] {\textit{f2} completed: answer 2} (0,-4.10);
+  \node[anchor=west,text=gray!50!black] at (7.75,-5.0) {the timer of request 1 ends};
+  \node[map] at (6,-5.00) {empty};
+  \draw[->,thick,red!70!black] (6,-5.45) -- node[above,pos=0.62,text=black] {\textit{f1} fails: \texttt{TimeoutException}} (0,-5.45);
+  \draw[->,thick,orange!80!black] (12,-6.50) -- node[above,text=black] {\textbf{1}~~\texttt{OK}, too late} (6,-6.50);
+  \node[map] at (6,-6.95) {no entry 1: dropped};
+  \draw[->,thick,blue!70!black] (0,-7.65) -- node[above,text=black] {\texttt{call(PING)}, returns \textit{f3} at once} (6,-7.65);
+  \node[map] at (6,-8.10) {3 $\to$ \textit{f3}};
+\end{tikzpicture}
+\end{figure}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Many calls at once on one connection}
+\label{lst:ch6-asyncconn}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.io.EOFException;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.channels.SocketChannel;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeoutException;
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
+
+/** A client connection for many calls at once. Each call returns a future. */
+final class AsyncConnection implements FrameConnection.Listener {
+
+    final EventLoop loop;
+    final long created = System.nanoTime();
+    private final Ed25519PrivateKeyParameters key;
+    private final long timeoutMillis;
+    private final Map<Integer, CompletableFuture<Frame>> waiting = new HashMap<>();
+    private final CompletableFuture<AsyncConnection> login =
+            new CompletableFuture<>();
+    private FrameConnection frames;
+    private int lastId;
+    private boolean silent;                      // nothing came since a timeout
+
+    private AsyncConnection(EventLoop loop, Ed25519PrivateKeyParameters key,
+            long timeoutMillis) {
+        this.loop = loop;
+        this.key = key;
+        this.timeoutMillis = timeoutMillis;
+    }
+
+    /** Completes when the connection is open and logged in. */
+    static CompletableFuture<AsyncConnection> open(EventLoop loop,
+            InetSocketAddress server, Ed25519PrivateKeyParameters key,
+            long timeoutMillis) {
+        AsyncConnection c = new AsyncConnection(loop, key, timeoutMillis);
+        loop.execute(() -> {
+            try {
+                SocketChannel channel = SocketChannel.open();
+                c.frames = new FrameConnection(loop, channel, c);
+                channel.connect(server);
+                c.frames.update();
+                loop.after(timeoutMillis, () -> {
+                    if (!c.login.isDone()) {
+                        c.frames.close(new TimeoutException("no login in time"));
+                    }
+                });
+            } catch (IOException e) {
+                c.login.completeExceptionally(e);
+            }
+        });
+        return c.login;
+    }
+
+    /** Sends a request; may be called from any thread. */
+    CompletableFuture<Frame> call(byte type, byte[] payload) {
+        CompletableFuture<Frame> answer = new CompletableFuture<>();
+        loop.execute(() -> {
+            if (frames.closed) {
+                answer.completeExceptionally(new EOFException("connection closed"));
+                return;
+            }
+            int id = ++lastId;
+            waiting.put(id, answer);
+            frames.send(new Frame(id, type, payload));
+            loop.after(timeoutMillis, () -> {
+                if (waiting.remove(id) != null) {
+                    silent = true;
+                    answer.completeExceptionally(new TimeoutException("no answer"));
+                }
+            });
+        });
+        return answer;
+    }
+
+    @Override
+    public void frame(FrameConnection c, Frame f) throws IOException {
+        silent = false;
+        if (login.isDone()) {
+            CompletableFuture<Frame> answer = waiting.remove(f.id());
+            if (answer != null) {                // null: it came after the timeout
+                answer.complete(f);
+            }
+        } else if (f.type() == Frame.CHALLENGE) {
+            c.send(new Frame(0, Frame.LOGIN, Login.answer(key, f.payload())));
+        } else if (f.type() == Frame.OK) {
+            login.complete(this);
+        } else {
+            throw new IOException("login refused");
+        }
+    }
+
+    @Override
+    public void closed(FrameConnection c, Exception why) {
+        Exception e = why != null ? why : new EOFException("closed by the server");
+        login.completeExceptionally(e);
+        waiting.values().forEach(f -> f.completeExceptionally(e));
+        waiting.clear();
+    }
+
+    /** Only for the loop. */
+    boolean usable() {
+        return !frames.closed && !silent;
+    }
+
+    void close() {
+        loop.execute(() -> frames.close(null));
+    }
+}
+\end{minted}
+
+A timeout is less dramatic here than in the blocking version (Figure~\ref{fig:ch6-late}), and the connection stays usable. Only when nothing at all has arrived since a timeout does it count as dead.
+
+\subsection{The Pool}
+
+Listing~\ref{lst:ch6-asyncpool} has the same tasks as the blocking pool, but none of its tools. There is no semaphore, because nothing may block, and there are no locks, because everything runs in the loop. A borrower who has to wait is a future in the queue \texttt{waiting} (Figure~\ref{fig:ch6-waiting}).
+
+\begin{figure}[H]
+\caption{The same call in both pools, when all connections are lent at first}
+\label{fig:ch6-waiting}
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+    bar/.style={draw,anchor=west,minimum height=0.5cm,inner sep=0pt,outer sep=0pt}]
+  \draw[dashed,gray] (5,0.35) -- (5,-0.65);
+  \draw[dashed,gray] (9,0.35) -- (9,-0.65);
+  \draw[dashed,gray] (5,-1.75) -- (5,-4.75);
+  \draw[dashed,gray] (9,-1.75) -- (9,-4.75);
+  \node[anchor=west,font=\small\bfseries] at (-2.7,0.75) {\texttt{SyncPool}: the thread waits};
+  \node[anchor=east] at (-0.1,0) {caller's thread};
+  \node[bar,fill=green!18,minimum width=1.50cm] at (0.00,0.00) {works};
+  \node[bar,fill=gray!15,minimum width=3.50cm] at (1.50,0.00) {stands still in \texttt{borrow}};
+  \node[bar,fill=gray!15,minimum width=4.00cm] at (5.00,0.00) {stands still in \texttt{call}};
+  \node[bar,fill=green!18,minimum width=2.00cm] at (9.00,0.00) {uses the answer};
+  \node[anchor=west,font=\small\bfseries] at (-2.7,-1.35) {\texttt{AsyncPool}: a future waits};
+  \node[anchor=east] at (-0.1,-2.1) {caller's thread};
+  \node[anchor=east] at (-0.1,-3.1) {event loop};
+  \node[anchor=east] at (-0.1,-4.1) {futures};
+  \node[bar,fill=green!18,minimum width=1.50cm] at (0.00,-2.10) {works};
+  \node[bar,fill=green!18,minimum width=9.50cm] at (1.50,-2.10) {goes on with other work};
+  \draw[gray] (0,-3.1) -- (11,-3.1);
+  \node[bar,fill=blue!25,minimum width=0.30cm] at (1.65,-3.10) {};
+  \node[bar,fill=blue!25,minimum width=0.30cm] at (5.00,-3.10) {};
+  \node[bar,fill=blue!25,minimum width=0.30cm] at (9.00,-3.10) {};
+  \node[bar,fill=yellow!30,minimum width=3.05cm] at (1.95,-4.10) {in the queue \texttt{waiting}};
+  \node[bar,fill=yellow!30,minimum width=3.70cm] at (5.30,-4.10) {in the map of the connection};
+  \draw[->] (1.5,-2.35) -- (1.65,-2.85);
+  \node[anchor=west] at (2.0,-2.75) {no place free};
+  \node[anchor=west] at (5.35,-2.75) {lends, sends the request};
+  \node[anchor=west,align=left] at (9.35,-2.75) {runs the callback};
+  \node[text=gray!50!black] at (5,-4.95) {a connection comes back};
+  \node[text=gray!50!black] at (9,-4.95) {the answer arrives};
+\end{tikzpicture}
+\end{figure}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The asynchronous connection pool}
+\label{lst:ch6-asyncpool}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
+
+/** The same pool without blocking: who waits is a future in a queue, not a thread. */
+public class AsyncPool {
+
+    private record Idle(AsyncConnection connection, long since) { }
+
+    final AtomicInteger opened = new AtomicInteger();
+    private final EventLoop loop;
+    private final InetSocketAddress server;
+    private final Ed25519PrivateKeyParameters key;
+    private final SyncPool.Settings settings;
+    private final int maxWaiting;
+
+    // Everything below belongs to the loop, so there are no locks.
+    private final Deque<Idle> idle = new ArrayDeque<>();
+    private final Deque<CompletableFuture<AsyncConnection>> waiting =
+            new ArrayDeque<>();
+    private int places;                          // idle, lent or being opened
+    private boolean closed;
+
+    AsyncPool(EventLoop loop, InetSocketAddress server,
+            Ed25519PrivateKeyParameters key, SyncPool.Settings settings,
+            int maxWaiting) {
+        this.loop = loop;
+        this.server = server;
+        this.key = key;
+        this.settings = settings;
+        this.maxWaiting = maxWaiting;
+        loop.execute(this::maintain);
+    }
+
+    /** Borrows, calls, and gives back when the result is there, good or bad. */
+    <T> CompletableFuture<T> with(
+            Function<AsyncConnection, CompletableFuture<T>> work) {
+        return acquire().thenCompose(c -> {
+            CompletableFuture<T> result;
+            try {
+                result = work.apply(c);
+            } catch (RuntimeException e) {
+                result = CompletableFuture.failedFuture(e);
+            }
+            return result.whenComplete((value, e) -> release(c));
+        });
+    }
+
+    CompletableFuture<AsyncConnection> acquire() {
+        CompletableFuture<AsyncConnection> f = new CompletableFuture<>();
+        loop.execute(() -> {
+            prune();
+            if (closed) {
+                f.completeExceptionally(new IOException("the pool is closed"));
+            } else if (!idle.isEmpty()) {
+                hand(idle.pollFirst().connection, f);
+            } else if (places < settings.max()) {
+                open(f);
+            } else if (waiting.size() < maxWaiting) {
+                waiting.addLast(f);
+                loop.after(settings.borrow().toMillis(), () -> {
+                    if (waiting.remove(f)) {
+                        f.completeExceptionally(
+                                new TimeoutException("no connection became free"));
+                    }
+                });
+            } else {
+                f.completeExceptionally(
+                        new RejectedExecutionException("too many are waiting"));
+            }
+        });
+        return f;
+    }
+
+    void release(AsyncConnection c) {
+        loop.execute(() -> {
+            long age = System.nanoTime() - c.created;
+            if (closed || !c.usable() || age > settings.lifetime().toNanos()) {
+                c.close();
+                places--;
+                replace();
+            } else if (!waiting.isEmpty()) {
+                hand(c, waiting.pollFirst());
+            } else {
+                idle.addFirst(new Idle(c, System.nanoTime()));
+            }
+        });
+    }
+
+    /** If the borrower has given up in the meantime, the connection comes back. */
+    private void hand(AsyncConnection c, CompletableFuture<AsyncConnection> f) {
+        if (!f.complete(c)) {
+            release(c);
+        }
+    }
+
+    private void open(CompletableFuture<AsyncConnection> f) {
+        places++;
+        AsyncConnection.open(loop, server, key, 2_000).whenComplete((c, e) -> {
+            if (e == null) {
+                opened.incrementAndGet();
+                hand(c, f);
+            } else {
+                places--;
+                f.completeExceptionally(e);
+                replace();                       // the others may have more luck
+            }
+        });
+    }
+
+    /** A place has become free: open a connection for the first who waits. */
+    private void replace() {
+        if (!closed && !waiting.isEmpty() && places < settings.max()) {
+            open(waiting.pollFirst());
+        }
+    }
+
+    private void prune() {
+        long now = System.nanoTime();
+        idle.removeIf(i -> {
+            boolean end = !i.connection.usable()
+                    || now - i.since > settings.idle().toNanos();
+            if (end) {
+                i.connection.close();
+                places--;
+            }
+            return end;
+        });
+    }
+
+    private void maintain() {
+        prune();
+        if (!closed) {
+            loop.after(100, this::maintain);
+        }
+    }
+
+    void close() {
+        loop.execute(() -> {
+            closed = true;
+            idle.forEach(i -> i.connection.close());
+            idle.clear();
+            waiting.forEach(f -> f.completeExceptionally(
+                    new IOException("the pool is closed")));
+            waiting.clear();
+        });
+    }
+}
+\end{minted}
+
+Table~\ref{tab:ch6-pools} compares the two. Two differences need care:
+\begin{itemize}
+    \item \textbf{Giving back.} \texttt{try} with resources does not work, since the block ends long before the answer comes. \texttt{with} takes its place: it lends a connection to a function, and gives it back when the function's future is complete, with or without an error.
+    \item \textbf{Borrowers who have gone.} A future can be cancelled, or run into a timeout, just before its connection is ready. \texttt{complete} then returns \texttt{false}. Whoever ignores this result loses a connection each time. \texttt{hand} takes it back.
+\end{itemize}
+
+\begin{table}[H]
+\caption{The blocking and the asynchronous pool}
+\label{tab:ch6-pools}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{5.2cm}>{\raggedright\arraybackslash}p{5.2cm}}
+\hline
+\textbf{Question} & \textbf{\texttt{SyncPool}} & \textbf{\texttt{AsyncPool}} \\ \hline\hline
+Who waits? & A thread, in \texttt{tryAcquire} & A future, in a queue \\ \hline
+Limit on waiting & The time; indirectly the threads & The time \emph{and} the length of the queue \\ \hline
+Protection of the state & Concurrent collections, a semaphore & One thread: the loop \\ \hline
+Giving back & \texttt{try} with resources & \texttt{with}, or \texttt{whenComplete} \\ \hline
+Server has closed an idle connection & Noticed by a ping, or by a failed call & Noticed at once: the selector reports the end of the stream \\ \hline
+After a timeout & Close the connection & Go on; the late answer is dropped \\ \hline
+Errors & Exceptions at the place of the call & In the future; lost if nobody looks \\ \hline
+\end{tabular}
+\end{table}
+
+The second row is easily forgotten. In a blocking program the number of threads limits how many can wait. In an asynchronous one nothing does, and a million waiting futures are created in a moment. The pool therefore has the parameter \texttt{maxWaiting}.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The asynchronous pool at work, and the threads of the callbacks}
+\label{lst:ch6-asyncpooldemo}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
+
+/** The asynchronous pool, its queue, and the threads that run the callbacks. */
+public class AsyncPoolDemo {
+
+    static final Ed25519PrivateKeyParameters KEY = Login.newKey();
+
+    public static void main(String[] args) throws Exception {
+        ExecutorService workers = Executors.newFixedThreadPool(32);
+        AsyncServer server = new AsyncServer(2, workers,
+                Map.of(Login.id(KEY), "alice"), 600);
+        EventLoop loop = new EventLoop("client-loop");
+
+        AsyncPool pool = pool(loop, server, 8, 1_000);
+        long start = System.nanoTime();
+        List<CompletableFuture<Frame>> calls = new ArrayList<>();
+        for (int i = 0; i < 400; i++) {
+            calls.add(pool.with(c -> c.call(Frame.WAIT, Service.millis(10))));
+        }
+        System.out.printf("400 calls started after %d ms, ",
+                (System.nanoTime() - start) / 1_000_000);
+        CompletableFuture.allOf(calls.toArray(CompletableFuture[]::new)).get();
+        System.out.printf("answered after %d ms, %d connections%n",
+                (System.nanoTime() - start) / 1_000_000, pool.opened.get());
+
+        Thread.sleep(800);
+        pool.with(c -> c.call(Frame.PING, new byte[0])).get();
+        System.out.println("after the server closed them: answered, "
+                + pool.opened + " opened");
+
+        AsyncPool small = pool(loop, server, 1, 2);
+        CompletableFuture<AsyncConnection> first = small.acquire();
+        List<CompletableFuture<AsyncConnection>> others = List.of(small.acquire(),
+                small.acquire(), small.acquire());
+        others.get(0).cancel(true);              // its borrower has given up
+        small.release(first.get());
+        for (CompletableFuture<AsyncConnection> f : others) {
+            System.out.println("  borrower " + (others.indexOf(f) + 2) + ": "
+                    + outcome(f));
+        }
+
+        AsyncConnection one = AsyncConnection.open(loop, server.address(), KEY, 2_000)
+                .get();
+        StringBuffer order = new StringBuffer();
+        CompletableFuture.allOf(
+                one.call(Frame.WAIT, Service.millis(100))
+                        .thenRun(() -> order.append(" slow")),
+                one.call(Frame.PING, new byte[0])
+                        .thenRun(() -> order.append(" fast"))).get();
+        System.out.println("answers on one connection:" + order);
+
+        System.out.println("thenApply runs in      " + one.call(Frame.WAIT,
+                Service.millis(20)).thenApply(f -> Thread.currentThread().getName())
+                .get());
+        System.out.println("thenApplyAsync runs in " + one.call(Frame.WAIT,
+                Service.millis(20)).thenApplyAsync(
+                        f -> Thread.currentThread().getName(), workers).get());
+        System.out.println("waiting in a callback: " + outcome(one.call(Frame.WAIT,
+                Service.millis(20)).thenApply(f -> {
+                    try {                        // the loop waits for itself
+                        return one.call(Frame.PING, new byte[0])
+                                .get(500, TimeUnit.MILLISECONDS);
+                    } catch (Exception e) {
+                        throw new IllegalStateException(e.getClass().getSimpleName());
+                    }
+                })));
+        System.exit(0);
+    }
+
+    static AsyncPool pool(EventLoop loop, AsyncServer server, int max, int maxWaiting)
+            throws Exception {
+        return new AsyncPool(loop, server.address(), KEY, new SyncPool.Settings(max,
+                Duration.ofSeconds(2), Duration.ofSeconds(5), Duration.ofMinutes(1),
+                Duration.ofSeconds(1), Duration.ofSeconds(1)), maxWaiting);
+    }
+
+    static String outcome(CompletableFuture<?> f) throws InterruptedException {
+        try {
+            f.get(3, TimeUnit.SECONDS);
+            return "got a connection";
+        } catch (ExecutionException e) {
+            return String.valueOf(e.getCause().getMessage());
+        } catch (Exception e) {
+            return e.getClass().getSimpleName();
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of AsyncPoolDemo (Java 25.0.5.1, macOS)}
+\label{lst:ch6-asyncpooldemo-output}
+\begin{minted}[linenos=false]{text}
+400 calls started after 3 ms, answered after 673 ms, 8 connections
+after the server closed them: answered, 9 opened
+  borrower 2: CancellationException
+  borrower 3: got a connection
+  borrower 4: too many are waiting
+answers on one connection: fast slow
+thenApply runs in      client-loop
+thenApplyAsync runs in pool-1-thread-17
+waiting in a callback: TimeoutException
+\end{minted}
+\end{listing}
+
+All 400 calls were started within 3~ms by a single thread, and eight connections worked them off in 673~ms (Listing~\ref{lst:ch6-asyncpooldemo-output}). After the server had closed the idle connections, the next call simply opened a new one; no ping was needed. In the small pool, the second borrower had given up, so the connection went to the third, and the fourth found the queue full.
+
+\subsection{Which Thread Runs the Callback?}
+\label{sec:ch6-callbacks}
+
+The last lines of the output show the most common mistake with futures. \texttt{thenApply} runs its function in the thread that completes the future, and that is the \emph{event loop}. (If the future is already complete, it is the calling thread, so the same line can behave differently from run to run.) A slow function there delays all connections of this loop. A function that waits for another call on the same loop waits for itself: only the timeout of 500~ms ended it.
+
+The rule has two parts. In a callback, never call \texttt{get} or \texttt{join}; chain the next call with \texttt{thenCompose}. For everything that takes time, use the variants with \texttt{Async} and \emph{your own executor} as the second argument. Without that argument, they use the common pool, which the whole program shares and which has about as many threads as processor cores.
+
+\subsection{Pool or One Connection?}
+
+Since answers carry numbers, many calls can share one connection. This is called \textbf{multiplexing} (Figure~\ref{fig:ch6-mux}). In the output, a fast answer overtook a slow one on the same connection.
+
+\begin{figure}[H]
+\caption{Three calls on a pool of connections without overlap, and multiplexed on one}
+\label{fig:ch6-mux}
+\centering
+\begin{tikzpicture}[font=\scriptsize,x=1cm,y=0.75cm,
+    call/.style={draw,rounded corners=1pt,minimum height=0.42cm,inner sep=1pt}]
+  \node[anchor=west,font=\small\bfseries] at (-2.6,2.9) {Pool of two connections};
+  \node[anchor=east] at (-0.2,2.1) {connection 1};
+  \node[anchor=east] at (-0.2,1.3) {connection 2};
+  \draw[gray] (0,2.1) -- (10.4,2.1);
+  \draw[gray] (0,1.3) -- (10.4,1.3);
+  \node[call,fill=blue!15,minimum width=4.6cm,anchor=west] at (0.2,2.1) {call A};
+  \node[call,fill=green!18,minimum width=2.2cm,anchor=west] at (0.2,1.3) {call B};
+  \node[call,fill=orange!25,minimum width=2.2cm,anchor=west] at (2.7,1.3) {call C};
+  \draw[<->] (0.2,0.75) -- node[below] {C waits for a connection} (2.65,0.75);
+  \node[anchor=west,font=\small\bfseries] at (-2.6,-0.7) {One connection, request numbers};
+  \node[anchor=east] at (-0.2,-1.9) {connection 1};
+  \draw[gray] (0,-1.9) -- (10.4,-1.9);
+  \node[call,fill=blue!15,minimum width=0.7cm,anchor=west] at (0.2,-1.9) {A?};
+  \node[call,fill=green!18,minimum width=0.7cm,anchor=west] at (1.0,-1.9) {B?};
+  \node[call,fill=orange!25,minimum width=0.7cm,anchor=west] at (1.8,-1.9) {C?};
+  \node[call,fill=green!18,minimum width=0.7cm,anchor=west] at (3.2,-1.9) {B!};
+  \node[call,fill=orange!25,minimum width=0.7cm,anchor=west] at (4.0,-1.9) {C!};
+  \node[call,fill=blue!15,minimum width=0.7cm,anchor=west] at (5.1,-1.9) {A!};
+  \node[anchor=west] at (6.2,-1.35) {? request \quad ! answer};
+\end{tikzpicture}
+\end{figure}
+
+One connection saves descriptors, logins and memory, and nobody waits for a free one. It has its own weaknesses. All calls end together when it breaks. A large answer holds up the small ones behind it, and so does a lost packet, because \gls{tcp} delivers bytes in order (\emph{head-of-line blocking}). And one connection always ends at one server, which makes it difficult to spread the load. Systems that multiplex therefore often use a few connections instead of one. If the protocol has no request numbers, there is no choice: one call at a time for each connection, and a pool.
+
+\section{Blocking and Asynchronous Clients Compared}
+\label{sec:ch6-compare}
+
+Listing~\ref{lst:ch6-clients} sends the same calls to the same asynchronous server in four ways: with a new connection for each, through both pools with eight connections, and over a single connection. At most 64 calls are in progress at any time.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The same calls in four ways}
+\label{lst:ch6-clients}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
+
+/** Four ways to send the same calls, never more than 64 at the same time. */
+public class Clients {
+
+    static final Ed25519PrivateKeyParameters KEY = Login.newKey();
+
+    public static void main(String[] args) throws Exception {
+        ExecutorService workers = Executors.newFixedThreadPool(64);
+        AsyncServer server = new AsyncServer(2, workers,
+                Map.of(Login.id(KEY), "alice"), 30_000);
+        ExecutorService threads = Executors.newVirtualThreadPerTaskExecutor();
+        EventLoop loop = new EventLoop("client-loop");
+        SyncPool.Settings eight = SyncPool.Settings.of(8);
+        SyncPool sync = new SyncPool(server.address(), KEY, eight);
+        AsyncPool async = new AsyncPool(loop, server.address(), KEY, eight, 64);
+        AsyncConnection one = AsyncConnection.open(loop, server.address(), KEY, 5_000)
+                .get();
+
+        Map<String, Function<byte[], CompletableFuture<Frame>>> ways = Map.of(
+                "1 new connection", wait -> blocking(threads, () -> {
+                    try (var c = new SyncConnection(server.address(), KEY, 5_000)) {
+                        return c.call(Frame.WAIT, wait);
+                    }
+                }),
+                "2 blocking pool of 8", wait -> blocking(threads, () -> {
+                    try (SyncPool.Lease c = sync.borrow()) {
+                        return c.call(Frame.WAIT, wait);
+                    }
+                }),
+                "3 async pool of 8", wait -> async.with(
+                        c -> c.call(Frame.WAIT, wait)),
+                "4 one connection", wait -> one.call(Frame.WAIT, wait));
+
+        System.out.printf("%-22s %14s %14s %12s%n", "", "4000 x 0 ms",
+                "1000 x 10 ms", "connections");
+        for (int round = 0; round < 2; round++) {
+            for (String way : ways.keySet().stream().sorted().toList()) {
+                int before = server.accepted.get();
+                long fast = time(4_000, () -> ways.get(way).apply(Service.millis(0)));
+                long slow = time(1_000,
+                        () -> ways.get(way).apply(Service.millis(10)));
+                if (round == 1) {                // the first round warms up
+                    System.out.printf("%-22s %11d ms %11d ms %12s%n", way, fast, slow,
+                            way.startsWith("1") ? server.accepted.get() - before
+                                    : way.startsWith("4") ? 1 : 8);
+                }
+            }
+        }
+        System.exit(0);
+    }
+
+    interface Call {
+        Frame run() throws Exception;
+    }
+
+    static CompletableFuture<Frame> blocking(ExecutorService threads, Call call) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return call.run();
+            } catch (Exception e) {
+                throw new CompletionException(e);
+            }
+        }, threads);
+    }
+
+    static long time(int calls, Supplier<CompletableFuture<Frame>> way)
+            throws InterruptedException {
+        Semaphore running = new Semaphore(64);
+        AtomicInteger failed = new AtomicInteger();
+        long start = System.nanoTime();
+        for (int i = 0; i < calls; i++) {
+            running.acquire();
+            way.get().whenComplete((f, e) -> {
+                if (e != null || f.type() != Frame.OK) {
+                    failed.incrementAndGet();
+                }
+                running.release();
+            });
+        }
+        running.acquire(64);
+        if (failed.get() > 0) {
+            throw new IllegalStateException(failed + " calls failed");
+        }
+        return (System.nanoTime() - start) / 1_000_000;
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of Clients (Java 25.0.5.1, macOS)}
+\label{lst:ch6-clients-output}
+\begin{minted}[linenos=false]{text}
+                          4000 x 0 ms   1000 x 10 ms  connections
+1 new connection               495 ms         209 ms         5000
+2 blocking pool of 8           158 ms        1595 ms            8
+3 async pool of 8               89 ms        1596 ms            8
+4 one connection                47 ms         194 ms            1
+\end{minted}
+\end{listing}
+
+Listing~\ref{lst:ch6-clients-output} has two columns with two different messages:
+\begin{itemize}
+    \item \textbf{When the server answers at once, the cost of the connection counts.} A pool was three to five times as fast as a new connection with login for each call, on the loopback interface, where a handshake costs almost nothing. Over a real network each new connection adds at least two round trips.
+    \item \textbf{When the server needs time, the number of calls in progress counts.} With 10~ms per call, both pools were \emph{slower} than new connections, because eight connections carry only eight calls at once, while 64 were allowed to run. By Little's law, 1000 calls of about 12.7~ms on eight connections take 1.6 seconds, and that is what both pools needed. The style of the pool made no difference.
+\end{itemize}
+
+So the limit of a pool must fit the duration of the calls, and a pool that is too small is a brake that is hard to find: the server is idle, the network is idle, and the calls are slow. Measure the time that borrowers spend waiting.
+
+The asynchronous versions had an advantage for very short calls, but no program was made faster by being asynchronous when the server was the limit. The blocking pool ran on virtual threads here, and its code is the one that can be read from top to bottom. The reasons for the asynchronous style are those of Section~\ref{sec:ch5-versus}: many calls together, multiplexing, and an existing program that is asynchronous already. In that case use it throughout. One blocking call in a chain of futures stops the loop.
+
+\section{Stopping without Losing Answers}
+\label{sec:ch6-stop}
+
+A server is stopped more often than it crashes: for every new version. A graceful stop has an order, and both servers follow it in their method \texttt{stop}:
+\begin{enumerate}
+    \item \textbf{Accept no new connections.} Close the listener. New clients are refused by the kernel and can go to another server.
+    \item \textbf{Accept no new requests.} Idle connections are closed. The blocking server calls \texttt{shutdownInput}, which wakes a thread that waits in \texttt{read} with an end of stream but lets it write; the asynchronous one stops reading.
+    \item \textbf{Finish what has begun,} and send the answers.
+    \item \textbf{Set a limit to this}, and cut off what is left. Without it, one client can prevent the stop.
+    \item \textbf{Then stop the threads.} The loops may end only after the last answer has gone through them. The executor belongs to the caller, who closes it afterwards.
+\end{enumerate}
+
+Figure~\ref{fig:ch6-stop} shows the order in time, for the load that Listing~\ref{lst:ch6-graceful} creates.
+
+\begin{figure}[H]
+\caption{A graceful stop of the asynchronous server (not to scale)}
+\label{fig:ch6-stop}
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+    bar/.style={draw,anchor=west,minimum height=0.5cm,inner sep=0pt,outer sep=0pt}]
+  \foreach \y/\t in {0/listener,-0.8/idle connection,-1.6/50 short requests,-2.4/one long request,-3.2/loops}
+    { \node[anchor=east] at (-0.1,\y) {\t}; \draw[gray!50] (0,\y) -- (11.5,\y); }
+  \draw[thick,dashed,red!70!black] (2,0.9) -- (2,-3.6) node[below,align=center] {\texttt{stop} is called};
+  \draw[thick,dashed,red!70!black] (9,0.9) -- (9,-3.6) node[below,align=center] {the limit is reached};
+  \node[bar,fill=green!18,minimum width=2.00cm] at (0.00,0.00) {accepts};
+  \node[bar,fill=green!18,minimum width=2.00cm] at (0.00,-0.80) {open};
+  \node[bar,fill=blue!15,minimum width=4.00cm] at (0.20,-1.60) {work, then the answer};
+  \node[bar,fill=orange!25,minimum width=8.80cm] at (0.20,-2.40) {work, no answer in time};
+  \node[bar,fill=gray!15,minimum width=9.30cm] at (0.00,-3.20) {run until all connections are closed};
+  \node[anchor=west] at (2.15,0.2) {closed: new clients are refused};
+  \node[anchor=west] at (2.15,-0.6) {closed: no new requests};
+  \node[anchor=west] at (4.35,-1.4) {connections closed after the answer};
+  \node[anchor=west,text=red!70!black] at (9.15,-2.2) {cut off};
+  \draw[<->] (2.05,0.7) -- node[above] {time limit, 1~s in Listing~\ref{lst:ch6-graceful}} (8.95,0.7);
+\end{tikzpicture}
+\end{figure}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Both servers are stopped under load}
+\label{lst:ch6-graceful}
+\begin{minted}{java}
+package com.net.ch6;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.time.Duration;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
+
+/** Both servers are stopped while 50 short requests and a long one are running. */
+public class GracefulStop {
+
+    static final Ed25519PrivateKeyParameters KEY = Login.newKey();
+
+    interface Stop {
+        int run() throws Exception;
+    }
+
+    public static void main(String[] args) throws Exception {
+        Map<String, String> users = Map.of(Login.id(KEY), "alice");
+        Duration limit = Duration.ofSeconds(1);
+
+        ExecutorService threads = Executors.newVirtualThreadPerTaskExecutor();
+        SyncServer sync = new SyncServer(threads, users, 10_000);
+        test("blocking server", sync.address(), () -> sync.stop(limit));
+
+        ExecutorService workers = Executors.newFixedThreadPool(64);
+        AsyncServer async = new AsyncServer(2, workers, users, 10_000);
+        test("async server", async.address(), () -> async.stop(limit));
+
+        ExecutorService abrupt = Executors.newVirtualThreadPerTaskExecutor();
+        SyncServer cut = new SyncServer(abrupt, users, 10_000);
+        test("without waiting", cut.address(), () -> cut.stop(Duration.ZERO));
+        System.exit(0);
+    }
+
+    static void test(String name, InetSocketAddress address, Stop stop)
+            throws Exception {
+        AtomicInteger answered = new AtomicInteger(), failed = new AtomicInteger();
+        SyncConnection idle = new SyncConnection(address, KEY, 10_000);
+        try (ExecutorService clients = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i <= 50; i++) {
+                int millis = i == 0 ? 3_000 : 300;
+                clients.execute(() -> {
+                    try (var c = new SyncConnection(address, KEY, 10_000)) {
+                        c.call(Frame.WAIT, Service.millis(millis));
+                        answered.incrementAndGet();
+                    } catch (IOException e) {
+                        failed.incrementAndGet();
+                    }
+                });
+            }
+            Thread.sleep(150);
+            long start = System.nanoTime();
+            int cut = stop.run();
+            System.out.printf("%-16s stopped after %4d ms, connections cut: %d%n",
+                    name, (System.nanoTime() - start) / 1_000_000, cut);
+        }
+        String late;
+        try (var c = new SyncConnection(address, KEY, 1_000)) {
+            late = "served: " + c.ping(1_000);
+        } catch (IOException e) {
+            late = e.getClass().getSimpleName();
+        }
+        System.out.printf("  %d answered, %d failed; idle client alive: %b; "
+                + "new client: %s%n", answered.get(), failed.get(), idle.ping(500),
+                late);
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of GracefulStop (Java 25.0.5.1, macOS)}
+\label{lst:ch6-graceful-output}
+\begin{minted}[linenos=false]{text}
+blocking server  stopped after 1017 ms, connections cut: 1
+  50 answered, 1 failed; idle client alive: false; new client: ConnectException
+async server     stopped after 1012 ms, connections cut: 1
+  50 answered, 1 failed; idle client alive: false; new client: ConnectException
+without waiting  stopped after    7 ms, connections cut: 51
+  0 answered, 51 failed; idle client alive: false; new client: ConnectException
+\end{minted}
+\end{listing}
+
+Both servers delivered all 50 answers that could be ready in time, and cut the one that needed three seconds (Listing~\ref{lst:ch6-graceful-output}). Without waiting, all 51 were lost. In a real program, \texttt{stop} is called from a shutdown hook (\texttt{Runtime.addShutdownHook}), which runs on \texttt{SIGTERM}. The limit must be shorter than the patience of whoever sends the signal: Kubernetes, for example, waits 30 seconds by default and then kills the process.
+
+A small gap remains. A request that arrives while the server closes the connection is lost, and the client sees only the end of the stream. Protocols that take this seriously tell the client first that no more requests will be accepted, and up to which number they were (\texttt{GOAWAY} in HTTP/2, \vthree{http}).
+
+\texttt{ExecutorService} has the same pattern for threads: \texttt{shutdown} accepts no new tasks, \texttt{awaitTermination} waits, and \texttt{shutdownNow} interrupts what still runs. \texttt{close}, since Java~19, does the first two and waits without a limit. Remember that an interrupt closes a channel, and also the socket of a virtual thread (Section~\ref{sec:ch5-versus}).
+
+\section{Security of Pools}
+\label{sec:ch6-security}
+
+Pools share things between users, and that is where their security problems come from. Table~\ref{tab:ch6-attacks} lists them.
+
+\textbf{Identity} is the subtle one among them. After the login, everything on a connection is done in the name of that user, and the server has no way to notice that a request belongs to somebody else. \texttt{SyncPoolDemo} therefore has one pool for each user. If there are too many users for that, the pool logs in as the \emph{application}, and each request says for whom it is made. The server must then trust the application to say the truth, and the application's key can act for everybody.
+
+The limits must also fit \emph{together}. A server with 1000 connections of 64 requests each could have 64\,000 requests in progress; here the queue of the workers sets the limit long before that. The buffers have a limit per loop. Write down the product of all limits, and check that the memory is enough for it.
+
+\begin{table}[H]
+\caption{Attacks and errors around pools}
+\label{tab:ch6-attacks}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.1cm}>{\raggedright\arraybackslash}p{5.3cm}>{\raggedright\arraybackslash}p{5.0cm}}
+\hline
+\textbf{Problem} & \textbf{How it works} & \textbf{Defence} \\ \hline\hline
+Exhausted pool & Slow or idle clients hold all threads or connections (CWE-770) & Time limits for idle, borrowing and answering; limits per client \\ \hline
+Endless queue & Requests come faster than they are answered & Bounded queues; answer \texttt{BUSY} \\ \hline
+Wrong identity & A connection logged in as Alice is lent for Bob's request (CWE-488) & One pool per identity, or a protocol that names the user in each request \\ \hline
+Wrong answer & A connection is used again after a timeout & Close it, or use request numbers \\ \hline
+Old content & A buffer or a \texttt{ThreadLocal} still holds data of the last user (CWE-226) & Overwrite and remove before giving back \\ \hline
+Left-over state & An open transaction or a changed setting stays on the connection & Reset on return; close if in doubt \\ \hline
+Wave of logins & After a failure, all clients connect at once, and the server verifies signatures only & Random pauses; a limit on logins in progress \\ \hline
+\end{tabular}
+\end{table}
+
+\section{Choosing}
+\label{sec:ch6-choosing}
+
+\begin{itemize}
+    \item \textbf{Blocking server:} one virtual thread per connection, with a \texttt{Semaphore} for the number of connections and an idle limit.
+    \item \textbf{Asynchronous server:} one event loop per core or two, and a bounded pool of workers. Prefer a library such as Netty.
+    \item \textbf{Platform thread pools} are for computing: about as many threads as cores, a bounded queue, \texttt{AbortPolicy}, and an answer that says ``busy''.
+    \item \textbf{Do not pool virtual threads.} Limit the scarce resource instead.
+    \item \textbf{Pool connections} when the login or the handshake costs more than the call. For databases use a proven pool such as HikariCP, and for your own protocols Apache Commons Pool or Netty's \texttt{FixedChannelPool}.
+    \item \textbf{Give every wait a limit}: for a place, for the connection, for the answer, and for the stop.
+    \item \textbf{Idle time below the shortest limit on the path,} a lifetime with a random part, and a test after a long rest.
+    \item \textbf{Multiplex} if your protocol can have request numbers. Put them into every new protocol; they cost four bytes.
+    \item \textbf{Pool direct buffers, not small heap buffers}, and lend them only while they are needed.
+    \item \textbf{Never block in a callback} of an event loop.
+    \item \textbf{One pool per identity.}
+\end{itemize}
+
+\section{Summary}
+\begin{itemize}
+    \item A pool saves the cost of creating something, and limits how much of it is used. The limit is the more important part.
+    \item A pool with one thread per connection can be occupied by idle clients. Virtual threads solve that, but need a limit of their own.
+    \item \texttt{ThreadPoolExecutor} fills the core, then the queue, then the maximum. With an unlimited queue the maximum has no effect.
+    \item The useful number of threads is the number of cores times one plus the ratio of waiting to computing.
+    \item A connection that failed in the middle of a call must never return to the pool.
+    \item A connection pool waits with a limit, drops connections that are idle or old, tests after a rest, and reports leaks.
+    \item Direct buffers from a pool cost nanoseconds instead of microseconds, but they keep old content.
+    \item The length of a queue decides the longest delay. A bounded queue kept the answers below 70~ms where an unlimited one reached three seconds.
+    \item In the asynchronous pool futures wait instead of threads. Their number needs a limit, and a connection for a cancelled future must be taken back.
+    \item \texttt{thenApply} runs in the event loop. Waiting there for the same loop never ends.
+    \item With slow calls, the number of calls in progress decides the speed, not the style of the client. One connection with request numbers did the work of 64.
+    \item A graceful stop closes the listener, takes no new requests, finishes the old ones, and has a limit.
+\end{itemize}
+
+\section{Further Reading}
+\begingroup\raggedright
+\begin{itemize}
+    \item \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html}{\texttt{ThreadPoolExecutor}} (the section on queuing explains the order of core, queue and maximum), \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ExecutorService.html}{\texttt{ExecutorService}}, \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html}{\texttt{Semaphore}} and \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CompletableFuture.html}{\texttt{CompletableFuture}}, Java SE 25 \gls{api} documentation; \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/BufferPoolMXBean.html}{\texttt{BufferPoolMXBean}}.
+    \item \href{https://openjdk.org/jeps/444}{\gls{jep}~444} (Virtual Threads, with the section ``Do not pool virtual threads'') and \href{https://openjdk.org/jeps/506}{\gls{jep}~506} (Scoped Values).
+    \item \href{https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing}{About Pool Sizing}, HikariCP, on why a small pool is often faster; \href{https://engineering.zalando.com/posts/2019/04/how-to-set-an-ideal-thread-pool-size.html}{How to set an ideal thread pool size}, Zalando Engineering.
+    \item \href{https://commons.apache.org/proper/commons-pool/}{Apache Commons Pool}; Netty~4.1 sources: \href{https://github.com/netty/netty/blob/4.1/transport/src/main/java/io/netty/channel/pool/FixedChannelPool.java}{\texttt{FixedChannelPool.java}} and \href{https://github.com/netty/netty/blob/4.1/buffer/src/main/java/io/netty/buffer/PooledByteBufAllocator.java}{\texttt{PooledByteBufAllocator.java}}.
+    \item \href{https://sre.google/sre-book/handling-overload/}{Handling Overload} and \href{https://sre.google/sre-book/addressing-cascading-failures/}{Addressing Cascading Failures}, two chapters of \emph{Site Reliability Engineering}, Google. The second has a section on queues.
+    \item \href{https://www.rfc-editor.org/rfc/rfc8032}{\gls{rfc}~8032}, Ed25519 and Ed25519ctx; \href{https://cwe.mitre.org/data/definitions/770.html}{CWE-770}, allocation of resources without limits; \href{https://cwe.mitre.org/data/definitions/488.html}{CWE-488}, exposure of data to the wrong session; \href{https://cwe.mitre.org/data/definitions/226.html}{CWE-226}, sensitive information not removed before reuse.
+\end{itemize}
+\endgroup
+
+\subsection{Books}
+\begin{itemize}
+    \item Brian Goetz and others, \href{https://jcip.net/}{\emph{Java Concurrency in Practice}}, Addison-Wesley, 2006. Older than futures and virtual threads, but still the best explanation of thread pools, their size and their shutdown.
+    \item W.~Richard Stevens, Bill Fenner and Andrew M.~Rudoff, \emph{UNIX Network Programming, Volume 1: The Sockets Networking API}, 3rd edition, Addison-Wesley, 2003. Its chapter on client/server design alternatives measures iterative, concurrent and pre-threaded servers.
+    \item Norman Maurer and Marvin Allen Wolfthal, \emph{Netty in Action}, Manning, 2015. Event loop groups and pooled buffers in a production library.
+\end{itemize}
+
+\subsection{Videos}
+\begin{itemize}
+    \item Ron Pressler, \href{https://www.infoq.com/presentations/virtual-threads-lightweight-concurrency/}{Virtual Threads for Lightweight Concurrency and Other JVM Enhancements}, InfoQ.
+    \item \href{https://inside.java/2024/02/04/sip094/}{Managing Throughput with Virtual Threads}, Sip of Java 94, Inside Java: a short video on limiting without a pool.
+\end{itemize}
+
+\subsection{Online Courses}
+\begin{itemize}
+    \item \href{https://www.pluralsight.com/courses/java-concurrent-programming-virtual-threads}{Concurrent Programming in Java with Virtual Threads}, Pluralsight, which compares them with the reactive style.
+\end{itemize}
+
+\subsection{Practice}
+\begin{itemize}
+    \item Replace the maximum idle time of \texttt{SyncPool} with \gls{tcp} keep-alive. Which of the cases of \texttt{SyncPoolDemo} does it solve?
+    \item Remove the check of the request number and the field \texttt{broken} from \texttt{SyncConnection}, and write a program in which Bob receives Alice's answer.
+    \item Ignore the result of \texttt{complete} in \texttt{hand}, cancel some futures, and watch the asynchronous pool stand still.
+    \item Give \texttt{AsyncServer} a limit on logins in progress, and move the verification to the workers.
+    \item Add a frame \texttt{GOAWAY} to the protocol. The pools should give up such a connection without an error.
+    \item Let \texttt{Clients} use pools of 16, 32 and 64 connections, and compare the times with Little's law.
+\end{itemize}
+
+All links were checked when this chapter was written. The page of the course and the videos were opened, but not watched in full. Nothing in this chapter was run on Linux.
