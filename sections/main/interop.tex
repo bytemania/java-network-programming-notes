@@ -1,2 +1,3432 @@
 \chapter{Network Interoperability}
 \label{sec:ch10-interop}
+
+% ---- Styles for the diagrams of this chapter ----
+\tikzset{
+  dbox/.style={draw,rounded corners=2pt,minimum height=0.75cm,minimum width=1.9cm,align=center,font=\small},
+  ddata/.style={dbox,fill=green!15},
+  dkey/.style={dbox,fill=yellow!30},
+  dfn/.style={dbox,fill=blue!15,thick},
+  dout/.style={dbox,fill=orange!20},
+  dgray/.style={dbox,fill=gray!15},
+}
+
+Two people agree on the telephone: ``We meet at seven, at the station.'' One of them waits in the evening, and the other one waited in the morning. Nobody lied, and the line was good. They only had a different idea of what ``seven'' means.
+
+Programs do this too. So far, both ends of our connections were written in Java, mostly by the same person. Then many things agree by accident. This chapter puts a program in another language at the other end. It shows where the two misunderstand each other, and how to prevent it. The shop of this chapter sells tea, and its customers use Python, C, JavaScript and \texttt{nc}.
+
+The chapter covers:
+\begin{itemize}
+    \item what two programs must agree on (Section~\ref{sec:ch10-agree});
+    \item numbers (Section~\ref{sec:ch10-numbers}) and text (Section~\ref{sec:ch10-text});
+    \item a protocol of text lines, used with \texttt{nc} (Section~\ref{sec:ch10-lines});
+    \item a binary protocol, used from Python (Section~\ref{sec:ch10-binary});
+    \item how two programs test each other (Section~\ref{sec:ch10-testing});
+    \item how to choose a format, and a signature that OpenSSL can check (Section~\ref{sec:ch10-formats});
+    \item how a format can change without breaking old programs (Section~\ref{sec:ch10-versions});
+    \item why Java serialization is not a format for a network (Section~\ref{sec:ch10-serial});
+    \item what an attacker does with two readers that disagree (Section~\ref{sec:ch10-security}).
+\end{itemize}
+
+The programs are in package \texttt{com.net.ch10} and use only the loopback interface. The programs in other languages were run with Python~3.15.2, Node.js~26.13.1, Apple clang~21 and OpenSSL~4.1.1, on macOS. \texttt{Sizes} and \texttt{SignedOrder} need \gls{bc} (\texttt{bcprov-jdk18on} 1.87). \texttt{ProtoOrder} needs \texttt{protobuf-java} 4.37.1 and the compiler \texttt{protoc} 37.1, and the Python side needs the package \texttt{protobuf} 7.37.1.
+
+\section{What Two Programs Must Agree On}
+\label{sec:ch10-agree}
+
+Two programs share nothing but bytes. A byte has no type and no name. Everything else is an agreement, and Figure~\ref{fig:ch10-agree} shows it in five layers.
+
+\begin{figure}[H]
+\caption{Five agreements between two programs, and what a mistake looks like}
+\label{fig:ch10-agree}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=base west,font=\small\bfseries] at (1.80,0.65) {what must be agreed};
+  \node[anchor=base west,font=\small\bfseries] at (9.40,0.65) {if it is not};
+  \node[dout,minimum width=2.6cm] at (0,0.00) {meaning};
+  \node[anchor=west] at (1.80,0.00) {Is 320 a price? In cents? Of which currency?};
+  \node[anchor=west,text=red!70!black] at (9.40,0.00) {wrong result};
+  \node[dfn,minimum width=2.6cm] at (0,-0.95) {text};
+  \node[anchor=west] at (1.80,-0.95) {Which charset? Which sign for the end?};
+  \node[anchor=west,text=red!70!black] at (9.40,-0.95) {strange letters};
+  \node[dkey,minimum width=2.6cm] at (0,-1.90) {numbers};
+  \node[anchor=west] at (1.80,-1.90) {How many bytes? Which order? With a sign?};
+  \node[anchor=west,text=red!70!black] at (9.40,-1.90) {wrong values};
+  \node[ddata,minimum width=2.6cm] at (0,-2.85) {frames};
+  \node[anchor=west] at (1.80,-2.85) {Where does a message end?};
+  \node[anchor=west,text=red!70!black] at (9.40,-2.85) {it hangs, or errors};
+  \node[dgray,minimum width=2.6cm] at (0,-3.80) {connection};
+  \node[anchor=west] at (1.80,-3.80) {TCP, address, port};
+  \node[anchor=west,text=red!70!black] at (9.40,-3.80) {refused, timeout};
+  \draw[->,thick,gray] (-1.80,-3.80) -- (-1.80,0.00);
+  \node[rotate=90,text=gray!80!black] at (-2.05,-1.9) {harder to notice};
+\end{tikzpicture}
+\end{figure}
+
+The figure also shows why this chapter is needed. A mistake at the bottom is loud: there is no connection, and you see it at once. A mistake at the top is silent. Both programs run, no exception appears, and somebody pays 320 euros for a cup of tea.
+
+The remedy is boring and it works: \textbf{write the agreement down}, before the code. A good specification of a format answers these questions:
+\begin{enumerate}
+    \item Where does a message begin and end, and how long may it be?
+    \item For each number: how many bytes, which order, with or without a sign, and which unit?
+    \item For each text: which charset, and is the length counted in bytes or in characters?
+    \item What must a reader do with something that it does not know?
+    \item What is an example, byte by byte?
+\end{enumerate}
+
+The last point is the most useful one. An example cannot be misunderstood.
+
+\section{Numbers}
+\label{sec:ch10-numbers}
+
+The order of the bytes was the subject of Section~\ref{sec:ch5-order}. It is only the first of several questions. Listing~\ref{lst:ch10-numbers} asks the others.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{One value, several ideas of what it is}
+\label{lst:ch10-numbers}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.time.Instant;
+
+/** The same bytes, read with different ideas of what they are. */
+public class Numbers {
+
+    public static void main(String[] args) {
+        ByteBuffer wire = ByteBuffer.wrap(new byte[] {-1, -1, -1, 56});
+        int asInt = wire.getInt(0);
+        System.out.println("ff ff ff 38 is");
+        System.out.println("  signed int       " + asInt);
+        System.out.println("  unsigned int     " + Integer.toUnsignedLong(asInt));
+        System.out.println("  little-endian    "
+                + wire.duplicate().order(ByteOrder.LITTLE_ENDIAN).getInt(0));
+        System.out.println("  float            " + wire.getFloat(0));
+
+        byte b = (byte) 200;
+        System.out.println("one byte c8:       " + b + " or " + (b & 0xff));
+
+        long id = 9_007_199_254_740_993L;                     // 2 to the 53, plus 1
+        System.out.println("id as a long       " + id);
+        System.out.println("id as a double     " + (long) (double) id);
+
+        System.out.println("ten cents + twenty " + (0.10 + 0.20));
+        System.out.println("BigDecimal         "
+                + new BigDecimal("0.10").add(new BigDecimal("0.20")));
+
+        long now = 1_800_000_000L;                            // seconds since 1970
+        System.out.println("as seconds         " + Instant.ofEpochSecond(now));
+        System.out.println("as milliseconds    " + Instant.ofEpochMilli(now));
+        System.out.println("largest signed int " + Instant.ofEpochSecond(
+                Integer.MAX_VALUE));
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of Numbers (Java 25.0.5.1)}
+\label{lst:ch10-numbers-output}
+\begin{minted}[linenos=false]{text}
+ff ff ff 38 is
+  signed int       -200
+  unsigned int     4294967096
+  little-endian    956301311
+  float            NaN
+one byte c8:       -56 or 200
+id as a long       9007199254740993
+id as a double     9007199254740992
+ten cents + twenty 0.30000000000000004
+BigDecimal         0.30
+as seconds         2027-01-15T08:00:00Z
+as milliseconds    1970-01-21T20:00:00Z
+largest signed int 2038-01-19T03:14:07Z
+\end{minted}
+\end{listing}
+
+\begin{figure}[H]
+\caption{Four bytes and four readings; the sender meant the second one}
+\label{fig:ch10-readings}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[fill=yellow!30] (0.00,-0.35) rectangle (0.80,0.35);
+  \node[] at (0.40,0.00) {\texttt{ff}};
+  \draw[fill=yellow!30] (0.80,-0.35) rectangle (1.60,0.35);
+  \node[] at (1.20,0.00) {\texttt{ff}};
+  \draw[fill=yellow!30] (1.60,-0.35) rectangle (2.40,0.35);
+  \node[] at (2.00,0.00) {\texttt{ff}};
+  \draw[fill=yellow!30] (2.40,-0.35) rectangle (3.20,0.35);
+  \node[] at (2.80,0.00) {\texttt{38}};
+  \node[] at (1.60,0.65) {on the wire};
+  \draw[->,thick,gray] (3.35,0.00) -- (5.20,1.20);
+  \node[anchor=west] at (5.30,1.20) {signed, big-endian};
+  \node[anchor=west,font=\small\bfseries,text=red!70!black] at (9.20,1.20) {$-200$};
+  \draw[->,thick,gray] (3.35,0.00) -- (5.20,0.40);
+  \node[anchor=west] at (5.30,0.40) {unsigned, big-endian};
+  \node[anchor=west,font=\small\bfseries,text=green!45!black] at (9.20,0.40) {4\,294\,967\,096};
+  \draw[->,thick,gray] (3.35,0.00) -- (5.20,-0.40);
+  \node[anchor=west] at (5.30,-0.40) {signed, little-endian};
+  \node[anchor=west,font=\small\bfseries,text=red!70!black] at (9.20,-0.40) {956\,301\,311};
+  \draw[->,thick,gray] (3.35,0.00) -- (5.20,-1.20);
+  \node[anchor=west] at (5.30,-1.20) {a \texttt{float}};
+  \node[anchor=west,font=\small\bfseries,text=red!70!black] at (9.20,-1.20) {not a number};
+\end{tikzpicture}
+\end{figure}
+
+\begin{itemize}
+    \item \textbf{With or without a sign.} Java has no unsigned \texttt{int}. C, Go and Rust have one, and most protocols use it. As Figure~\ref{fig:ch10-readings} shows, a large order number then becomes negative. Read it with \texttt{Integer.toUnsignedLong}, or a byte with \texttt{\& 0xff}. Small numbers hide this mistake for years.
+    \item \textbf{How large?} JavaScript stores a normal number as a \texttt{double}. This is exact only up to $2^{53}-1$. So an order number of 9\,007\,199\,254\,740\,993 loses its last digit (Listing~\ref{lst:ch10-bigid}).
+    \item \textbf{Money} is no \texttt{double} (0.1 plus 0.2 is not 0.3). Send whole cents, and send the currency too.
+    \item \textbf{Which unit?} Java often counts milliseconds since 1970, and Unix programs count seconds. The same number is a day in January 2027 or one in January 1970. Put the unit into the name: \texttt{timeout\_ms}, \texttt{price\_cents}.
+    \item \textbf{How long will it last?} Seconds in a signed 32-bit number end on 19~January~2038. Use 64~bits.
+\end{itemize}
+
+\begin{listing}[H]
+\caption{A large number in JSON, read by JavaScript and by Python}
+\label{lst:ch10-bigid}
+\begin{minted}[linenos=false]{text}
+$ node -e 'console.log(JSON.parse("{\"id\":9007199254740993}").id)'
+9007199254740992
+$ python3 -c 'import json; print(json.loads("{\"id\":9007199254740993}")["id"])'
+9007199254740993
+$ node -e 'console.log(JSON.parse("{\"id\":\"9007199254740993\"}").id)'
+9007199254740993
+\end{minted}
+\end{listing}
+
+Nobody made an error here. The \gls{json} standard allows numbers of any size, and it warns that only the range up to $2^{53}-1$ is safe between programs (\gls{rfc}~8259, Section~6). The usual remedy is the third command: send a large number as a text.
+
+\subsection{Do Not Send Your Memory}
+
+C programs sometimes write a whole \texttt{struct} to the socket. It is one line of code, and it works between two copies of the same program. Listing~\ref{lst:ch10-padding} shows what is really in this memory. It first fills it with \texttt{ee}, so that you can see the gaps.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A struct in memory, and the same fields written by hand (C)}
+\label{lst:ch10-padding}
+\begin{minted}{c}
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+struct order {               /* 1 + 4 + 2 = 7 bytes? */
+    uint8_t  version;
+    uint32_t id;
+    uint16_t quantity;
+};
+
+static void dump(const char *name, const void *data, size_t n) {
+    const unsigned char *p = data;
+    printf("%-12s %2zu bytes ", name, n);
+    for (size_t i = 0; i < n; i++) printf(" %02x", p[i]);
+    printf("\n");
+}
+
+int main(void) {
+    struct order o;
+    memset(&o, 0xee, sizeof o);              /* makes the gaps visible */
+    o.version = 1; o.id = 1001; o.quantity = 2;
+    dump("struct", &o, sizeof o);
+
+    unsigned char w[7] = { o.version,
+        o.id >> 24, o.id >> 16, o.id >> 8, o.id,
+        o.quantity >> 8, o.quantity };
+    dump("by hand", w, sizeof w);
+    printf("long has %zu bytes, char is %s\n", sizeof(long),
+           (char) 0xff < 0 ? "signed" : "unsigned");
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of padding.c (Apple clang 21, arm64)}
+\label{lst:ch10-padding-output}
+\begin{minted}[linenos=false]{text}
+$ cc -o padding padding.c && ./padding
+struct       12 bytes  01 ee ee ee e9 03 00 00 02 00 ee ee
+by hand       7 bytes  01 00 00 03 e9 00 02
+long has 8 bytes, char is signed
+\end{minted}
+\end{listing}
+
+\begin{figure}[H]
+\caption{The same three fields: 12 bytes in the memory of a C program, 7 bytes on the wire}
+\label{fig:ch10-padding}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east] at (-0.20,0.00) {\texttt{struct} in memory};
+  \draw[fill=yellow!30] (0.00,-0.29) rectangle (0.75,0.29);
+  \node[] at (0.38,0.00) {\texttt{01}};
+  \draw[fill=gray!30] (0.75,-0.29) rectangle (1.50,0.29);
+  \node[] at (1.12,0.00) {\texttt{ee}};
+  \draw[fill=gray!30] (1.50,-0.29) rectangle (2.25,0.29);
+  \node[] at (1.88,0.00) {\texttt{ee}};
+  \draw[fill=gray!30] (2.25,-0.29) rectangle (3.00,0.29);
+  \node[] at (2.62,0.00) {\texttt{ee}};
+  \draw[fill=blue!15] (3.00,-0.29) rectangle (3.75,0.29);
+  \node[] at (3.38,0.00) {\texttt{e9}};
+  \draw[fill=blue!15] (3.75,-0.29) rectangle (4.50,0.29);
+  \node[] at (4.12,0.00) {\texttt{03}};
+  \draw[fill=blue!15] (4.50,-0.29) rectangle (5.25,0.29);
+  \node[] at (4.88,0.00) {\texttt{00}};
+  \draw[fill=blue!15] (5.25,-0.29) rectangle (6.00,0.29);
+  \node[] at (5.62,0.00) {\texttt{00}};
+  \draw[fill=green!15] (6.00,-0.29) rectangle (6.75,0.29);
+  \node[] at (6.38,0.00) {\texttt{02}};
+  \draw[fill=green!15] (6.75,-0.29) rectangle (7.50,0.29);
+  \node[] at (7.12,0.00) {\texttt{00}};
+  \draw[fill=gray!30] (7.50,-0.29) rectangle (8.25,0.29);
+  \node[] at (7.88,0.00) {\texttt{ee}};
+  \draw[fill=gray!30] (8.25,-0.29) rectangle (9.00,0.29);
+  \node[] at (8.62,0.00) {\texttt{ee}};
+  \node[anchor=east] at (-0.20,-1.55) {the protocol};
+  \draw[fill=yellow!30] (0.00,-1.84) rectangle (0.75,-1.26);
+  \node[] at (0.38,-1.55) {\texttt{01}};
+  \draw[fill=blue!15] (0.75,-1.84) rectangle (1.50,-1.26);
+  \node[] at (1.12,-1.55) {\texttt{00}};
+  \draw[fill=blue!15] (1.50,-1.84) rectangle (2.25,-1.26);
+  \node[] at (1.88,-1.55) {\texttt{00}};
+  \draw[fill=blue!15] (2.25,-1.84) rectangle (3.00,-1.26);
+  \node[] at (2.62,-1.55) {\texttt{03}};
+  \draw[fill=blue!15] (3.00,-1.84) rectangle (3.75,-1.26);
+  \node[] at (3.38,-1.55) {\texttt{e9}};
+  \draw[fill=green!15] (3.75,-1.84) rectangle (4.50,-1.26);
+  \node[] at (4.12,-1.55) {\texttt{00}};
+  \draw[fill=green!15] (4.50,-1.84) rectangle (5.25,-1.26);
+  \node[] at (4.88,-1.55) {\texttt{02}};
+  \draw[decorate,decoration={brace,mirror},] (0.78,-0.38) -- node[below=3pt,align=center] {gap} (2.97,-0.38);
+  \draw[decorate,decoration={brace,mirror},] (3.03,-0.38) -- node[below=3pt,align=center] {1001, little-endian} (5.97,-0.38);
+  \draw[decorate,decoration={brace,mirror},] (6.03,-0.38) -- node[below=3pt,align=center] {2} (7.47,-0.38);
+  \draw[decorate,decoration={brace,mirror},] (7.53,-0.38) -- node[below=3pt,align=center] {gap} (8.97,-0.38);
+  \draw[decorate,decoration={brace,mirror},] (0.03,-1.93) -- node[below=3pt,align=center] {version} (0.72,-1.93);
+  \draw[decorate,decoration={brace,mirror},] (0.78,-1.93) -- node[below=3pt,align=center] {1001, big-endian} (3.72,-1.93);
+  \draw[decorate,decoration={brace,mirror},] (3.78,-1.93) -- node[below=3pt,align=center] {2} (5.22,-1.93);
+\end{tikzpicture}
+\end{figure}
+
+The three fields have 7~bytes, but the \texttt{struct} has 12 (Figure~\ref{fig:ch10-padding}). The compiler leaves gaps, so that each number begins at a good address. The size of the gaps, the order of the bytes, and even the size of \texttt{long} (8~bytes here, 4 on Windows) depend on the compiler and the processor. The gaps have one more problem. Without the \texttt{memset}, they contain old memory, perhaps a part of a password. So write each field by hand, as in the last lines of the program.
+
+Python has the same trap. \texttt{struct.calcsize("BIH")} is 10, with gaps. With the sign \texttt{>} in front, it is 7: big-endian, and no gaps. Java programs do not have this problem, but they often talk to programs that do.
+
+\section{Text}
+\label{sec:ch10-text}
+
+\subsection{Characters Are Not Bytes}
+
+A socket carries bytes. So each text must become bytes, and the table for this is the \emph{charset}. Unicode gives each sign a number, its \emph{code point}. UTF-8 then turns this number into one to four bytes (Figure~\ref{fig:ch10-utf8}).
+
+\begin{figure}[H]
+\caption{How UTF-8 packs the letter e with an accent into two bytes}
+\label{fig:ch10-utf8}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east] at (-0.20,0.00) {U+00E9 is};
+  \draw[fill=orange!25] (0.00,-0.25) rectangle (0.36,0.25);
+  \node[] at (0.18,0.00) {\texttt{0}};
+  \draw[fill=orange!25] (0.36,-0.25) rectangle (0.72,0.25);
+  \node[] at (0.54,0.00) {\texttt{0}};
+  \draw[fill=orange!25] (0.72,-0.25) rectangle (1.08,0.25);
+  \node[] at (0.90,0.00) {\texttt{0}};
+  \draw[fill=orange!25] (1.08,-0.25) rectangle (1.44,0.25);
+  \node[] at (1.26,0.00) {\texttt{1}};
+  \draw[fill=orange!25] (1.44,-0.25) rectangle (1.80,0.25);
+  \node[] at (1.62,0.00) {\texttt{1}};
+  \draw[fill=green!20] (1.80,-0.25) rectangle (2.16,0.25);
+  \node[] at (1.98,0.00) {\texttt{1}};
+  \draw[fill=green!20] (2.16,-0.25) rectangle (2.52,0.25);
+  \node[] at (2.34,0.00) {\texttt{0}};
+  \draw[fill=green!20] (2.52,-0.25) rectangle (2.88,0.25);
+  \node[] at (2.70,0.00) {\texttt{1}};
+  \draw[fill=green!20] (2.88,-0.25) rectangle (3.24,0.25);
+  \node[] at (3.06,0.00) {\texttt{0}};
+  \draw[fill=green!20] (3.24,-0.25) rectangle (3.60,0.25);
+  \node[] at (3.42,0.00) {\texttt{0}};
+  \draw[fill=green!20] (3.60,-0.25) rectangle (3.96,0.25);
+  \node[] at (3.78,0.00) {\texttt{1}};
+  \node[anchor=east] at (-0.20,-1.50) {in UTF-8};
+  \draw[fill=gray!30] (-0.00,-1.75) rectangle (0.36,-1.25);
+  \node[] at (0.18,-1.50) {\texttt{1}};
+  \draw[fill=gray!30] (0.36,-1.75) rectangle (0.72,-1.25);
+  \node[] at (0.54,-1.50) {\texttt{1}};
+  \draw[fill=gray!30] (0.72,-1.75) rectangle (1.08,-1.25);
+  \node[] at (0.90,-1.50) {\texttt{0}};
+  \draw[fill=orange!25] (1.08,-1.75) rectangle (1.44,-1.25);
+  \node[] at (1.26,-1.50) {\texttt{0}};
+  \draw[fill=orange!25] (1.44,-1.75) rectangle (1.80,-1.25);
+  \node[] at (1.62,-1.50) {\texttt{0}};
+  \draw[fill=orange!25] (1.80,-1.75) rectangle (2.16,-1.25);
+  \node[] at (1.98,-1.50) {\texttt{0}};
+  \draw[fill=orange!25] (2.16,-1.75) rectangle (2.52,-1.25);
+  \node[] at (2.34,-1.50) {\texttt{1}};
+  \draw[fill=orange!25] (2.52,-1.75) rectangle (2.88,-1.25);
+  \node[] at (2.70,-1.50) {\texttt{1}};
+  \draw[fill=gray!30] (3.60,-1.75) rectangle (3.96,-1.25);
+  \node[] at (3.78,-1.50) {\texttt{1}};
+  \draw[fill=gray!30] (3.96,-1.75) rectangle (4.32,-1.25);
+  \node[] at (4.14,-1.50) {\texttt{0}};
+  \draw[fill=green!20] (4.32,-1.75) rectangle (4.68,-1.25);
+  \node[] at (4.50,-1.50) {\texttt{1}};
+  \draw[fill=green!20] (4.68,-1.75) rectangle (5.04,-1.25);
+  \node[] at (4.86,-1.50) {\texttt{0}};
+  \draw[fill=green!20] (5.04,-1.75) rectangle (5.40,-1.25);
+  \node[] at (5.22,-1.50) {\texttt{1}};
+  \draw[fill=green!20] (5.40,-1.75) rectangle (5.76,-1.25);
+  \node[] at (5.58,-1.50) {\texttt{0}};
+  \draw[fill=green!20] (5.76,-1.75) rectangle (6.12,-1.25);
+  \node[] at (5.94,-1.50) {\texttt{0}};
+  \draw[fill=green!20] (6.12,-1.75) rectangle (6.48,-1.25);
+  \node[] at (6.30,-1.50) {\texttt{1}};
+  \draw[->,thick] (0.90,-0.30) -- (1.98,-1.20);
+  \draw[->,thick] (2.90,-0.30) -- (5.30,-1.20);
+  \node[font=\small] at (1.44,-2.00) {\texttt{c3}};
+  \node[font=\small] at (5.04,-2.00) {\texttt{a9}};
+  \node[anchor=west] at (7.00,-1.15) {\texttt{110}: first of two bytes};
+  \node[anchor=west] at (7.00,-1.60) {\texttt{10}: a following byte};
+\end{tikzpicture}
+\end{figure}
+
+The bits of the number are spread over the bytes, and the first bits of each byte say what it is. ASCII signs stay as they are, with one byte. Listing~\ref{lst:ch10-textbytes} writes four texts in three charsets.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Four texts in three charsets}
+\label{lst:ch10-textbytes}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
+
+/** How long is a text? It depends on what you count. */
+public class TextBytes {
+
+    static final Charset[] CHARSETS = {StandardCharsets.UTF_8,
+        StandardCharsets.UTF_16BE, StandardCharsets.ISO_8859_1};
+
+    public static void main(String[] args) {
+        String[] texts = {"tea", "th\u00e9", "\u8336", "\ud83c\udf75"};
+        String[] names = {"tea", "the (e with accent)", "tea in Chinese", "tea cup"};
+        for (int i = 0; i < texts.length; i++) {
+            String t = texts[i];
+            System.out.printf("%s: length() %d, code points %d%n", names[i],
+                    t.length(), t.codePointCount(0, t.length()));
+            for (Charset c : CHARSETS) {
+                byte[] bytes = t.getBytes(c);
+                System.out.printf("  %-10s  %d bytes  %s%n", c, bytes.length,
+                        HexFormat.ofDelimiter(" ").formatHex(bytes));
+            }
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of TextBytes (Java 25.0.5.1)}
+\label{lst:ch10-textbytes-output}
+\begin{minted}[linenos=false]{text}
+tea: length() 3, code points 3
+  UTF-8       3 bytes  74 65 61
+  UTF-16BE    6 bytes  00 74 00 65 00 61
+  ISO-8859-1  3 bytes  74 65 61
+the (e with accent): length() 3, code points 3
+  UTF-8       4 bytes  74 68 c3 a9
+  UTF-16BE    6 bytes  00 74 00 68 00 e9
+  ISO-8859-1  3 bytes  74 68 e9
+tea in Chinese: length() 1, code points 1
+  UTF-8       3 bytes  e8 8c b6
+  UTF-16BE    2 bytes  83 36
+  ISO-8859-1  1 bytes  3f
+tea cup: length() 2, code points 1
+  UTF-8       4 bytes  f0 9f 8d b5
+  UTF-16BE    4 bytes  d8 3c df 75
+  ISO-8859-1  1 bytes  3f
+\end{minted}
+\end{listing}
+
+Look at two things. The byte \texttt{3f} at the end is a question mark: Latin-1 has no Chinese signs, and \texttt{getBytes} replaces them without any warning. And the tea cup has a \texttt{length()} of~2, because Java counts \texttt{char} values of 16~bits, and this sign needs two of them. Figure~\ref{fig:ch10-lengths} compares four ways to count.
+
+\begin{figure}[H]
+\caption{How long is a text? Orange: not the number of signs that you see}
+\label{fig:ch10-lengths}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=base,font=\small\bfseries] at (4.00,0.70) {signs you see};
+  \node[anchor=base,font=\small\bfseries] at (6.60,0.70) {code points};
+  \node[anchor=base,font=\small\bfseries] at (9.20,0.70) {\texttt{length()}};
+  \node[anchor=base,font=\small\bfseries] at (11.80,0.70) {bytes in UTF-8};
+  \node[anchor=east] at (2.50,0.00) {tea};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=green!12] at (4.00,0.00) {3};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=green!12] at (6.60,0.00) {3};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=green!12] at (9.20,0.00) {3};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=green!12] at (11.80,0.00) {3};
+  \node[anchor=east] at (2.50,-0.70) {th\'e};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=green!12] at (4.00,-0.70) {3};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=green!12] at (6.60,-0.70) {3};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=green!12] at (9.20,-0.70) {3};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=orange!30] at (11.80,-0.70) {4};
+  \node[anchor=east] at (2.50,-1.40) {tea in Chinese, U+8336};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=green!12] at (4.00,-1.40) {1};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=green!12] at (6.60,-1.40) {1};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=green!12] at (9.20,-1.40) {1};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=orange!30] at (11.80,-1.40) {3};
+  \node[anchor=east] at (2.50,-2.10) {tea cup, U+1F375};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=green!12] at (4.00,-2.10) {1};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=green!12] at (6.60,-2.10) {1};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=orange!30] at (9.20,-2.10) {2};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=orange!30] at (11.80,-2.10) {4};
+  \node[anchor=east] at (2.50,-2.80) {th\'e, with a separate accent};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=green!12] at (4.00,-2.80) {3};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=orange!30] at (6.60,-2.80) {4};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=orange!30] at (9.20,-2.80) {4};
+  \node[draw,minimum width=1.5cm,minimum height=.5cm,fill=orange!30] at (11.80,-2.80) {5};
+\end{tikzpicture}
+\end{figure}
+
+This matters for every length in a protocol. If the specification says ``length of the name'', a Java programmer may send \texttt{name.length()}, and a Python programmer \texttt{len(name)}, which counts code points. Both are wrong as soon as a customer orders th\'e. \textbf{On the wire, count bytes}, after the conversion.
+
+\subsection{The Wrong Charset}
+
+What happens if the reader uses another table than the writer? Listing~\ref{lst:ch10-wrongcharset} tries it. It prints everything outside ASCII as a code point.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Right bytes, wrong table}
+\label{lst:ch10-wrongcharset}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
+import java.util.stream.Collectors;
+
+/** What happens when the reader uses another charset than the writer. */
+public class WrongCharset {
+
+    public static void main(String[] args) {
+        String text = "th\u00e9 \u8336";                      // the, tea in Chinese
+        byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
+        byte[] latin1 = text.getBytes(StandardCharsets.ISO_8859_1);
+
+        show("the text", text);
+        show("UTF-8 read as UTF-8", new String(utf8, StandardCharsets.UTF_8));
+        String wrong = new String(utf8, Charset.forName("windows-1252"));
+        show("UTF-8 read as windows-1252", wrong);
+        System.out.println("... and sent on as UTF-8:    " + utf8.length
+                + " bytes became " + wrong.getBytes(StandardCharsets.UTF_8).length);
+        show("written as Latin-1", new String(latin1, StandardCharsets.ISO_8859_1));
+        show("Latin-1 read as UTF-8", new String(latin1, StandardCharsets.UTF_8));
+
+        try {
+            StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(latin1));
+        } catch (CharacterCodingException e) {
+            System.out.println("strict decoder:  " + e);
+        }
+    }
+
+    static void show(String what, String text) {
+        System.out.printf("%-28s %s%n", what + ":", ascii(text));
+    }
+
+    /** Prints everything outside ASCII as a code point. */
+    static String ascii(String text) {
+        return text.codePoints()
+                .mapToObj(c -> c < 127 ? Character.toString(c)
+                        : "<%04X>".formatted(c))
+                .collect(Collectors.joining());
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of WrongCharset (Java 25.0.5.1)}
+\label{lst:ch10-wrongcharset-output}
+\begin{minted}[linenos=false]{text}
+the text:                    th<00E9> <8336>
+UTF-8 read as UTF-8:         th<00E9> <8336>
+UTF-8 read as windows-1252:  th<00C3><00A9> <00E8><0152><00B6>
+... and sent on as UTF-8:    8 bytes became 13
+written as Latin-1:          th<00E9> ?
+Latin-1 read as UTF-8:       th<FFFD> ?
+strict decoder:  java.nio.charset.MalformedInputException: Input length = 1
+\end{minted}
+\end{listing}
+
+\begin{figure}[H]
+\caption{The bytes are right in both cases, but only one reader uses the right table}
+\label{fig:ch10-charset}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[ddata] (t) at (0,0) {th\'e};
+  \node[dkey] (w) at (3.4,0) {\texttt{74 68 c3 a9}};
+  \node[dfn] (a) at (7.6,.75) {reads UTF-8};
+  \node[dgray] (c) at (7.6,-.75) {reads windows-1252};
+  \node[ddata] (x) at (11.8,.75) {th\'e};
+  \node[dout] (y) at (11.8,-.75) {th\~A\textcopyright};
+  \draw[->,thick] (t) -- node[above] {UTF-8} (w);
+  \draw[->,thick] (w) -- (a.west);
+  \draw[->,thick] (w) -- (c.west);
+  \draw[->,thick] (a) -- (x);
+  \draw[->,thick] (c) -- (y);
+  \node[text=red!70!black] at (9.40,-1.60) {no exception, only another text};
+\end{tikzpicture}
+\end{figure}
+
+There are two kinds of damage:
+\begin{itemize}
+    \item \textbf{The text looks strange, but nothing is lost.} UTF-8 was read as windows-1252 (Figure~\ref{fig:ch10-charset}). Each byte became one sign. If you see an A~with a tilde where an accent should be, this is the reason. But if the program sends the strange text on, it becomes longer: 8~bytes became 13. After three programs with this mistake, nobody can read it.
+    \item \textbf{Something is lost forever.} A question mark, or the sign \texttt{<FFFD>}, stands where a letter was. Java's \texttt{new String} and \texttt{getBytes} do this silently.
+\end{itemize}
+
+For a protocol, silence is bad. The last lines of the program use a decoder instead. \texttt{newDecoder} is strict, and it throws an exception at the first wrong byte. Then the sender learns about the mistake, and your database stays clean.
+
+\textbf{The rule is short: always UTF-8, and always say it in the code.} Since Java~18, UTF-8 is the default of the Java methods on every system (\gls{jep}~400). Before that, it depended on the operating system, and a program could work on the laptop and fail on the server.
+
+\subsection{A Character Cut in Two}
+
+A read from a socket can end anywhere (Section~\ref{sec:ch4-partial}), also in the middle of a character. Listing~\ref{lst:ch10-splittext} reads the same bytes in parts of three.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A text that arrives in small parts}
+\label{lst:ch10-splittext}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.io.ByteArrayInputStream;
+import java.io.FilterInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.Reader;
+import java.nio.charset.StandardCharsets;
+
+/** A character of several bytes that arrives in two reads. */
+public class SplitText {
+
+    public static void main(String[] args) throws IOException {
+        byte[] wire = "th\u00e9 \u8336".getBytes(StandardCharsets.UTF_8);
+
+        InputStream in = new ByteArrayInputStream(wire);
+        StringBuilder wrong = new StringBuilder();
+        for (byte[] part; (part = in.readNBytes(3)).length > 0; ) {
+            wrong.append(new String(part, StandardCharsets.UTF_8));
+        }
+        System.out.println("each part on its own: "
+                + WrongCharset.ascii(wrong.toString()));
+
+        Reader reader = new InputStreamReader(
+                new SmallReads(new ByteArrayInputStream(wire)),
+                StandardCharsets.UTF_8);
+        StringBuilder right = new StringBuilder();
+        for (int c; (c = reader.read()) >= 0; ) {
+            right.append((char) c);
+        }
+        System.out.println("one decoder for all:  "
+                + WrongCharset.ascii(right.toString()));
+    }
+
+    /** Gives at most three bytes per read, like a slow network. */
+    static class SmallReads extends FilterInputStream {
+
+        SmallReads(InputStream in) {
+            super(in);
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            return super.read(b, off, Math.min(len, 3));
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of SplitText (Java 25.0.5.1)}
+\label{lst:ch10-splittext-output}
+\begin{minted}[linenos=false]{text}
+each part on its own: th<FFFD><FFFD> <FFFD><FFFD><FFFD>
+one decoder for all:  th<00E9> <8336>
+\end{minted}
+\end{listing}
+
+\begin{figure}[H]
+\caption{Two characters are cut in two by the borders of the reads}
+\label{fig:ch10-split}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[fill=white] (0.00,-0.33) rectangle (1.00,0.33);
+  \node[] at (0.50,0.00) {\texttt{74}};
+  \draw[fill=white] (1.00,-0.33) rectangle (2.00,0.33);
+  \node[] at (1.50,0.00) {\texttt{68}};
+  \draw[fill=orange!30] (2.00,-0.33) rectangle (3.00,0.33);
+  \node[] at (2.50,0.00) {\texttt{c3}};
+  \draw[fill=orange!30] (3.00,-0.33) rectangle (4.00,0.33);
+  \node[] at (3.50,0.00) {\texttt{a9}};
+  \draw[fill=white] (4.00,-0.33) rectangle (5.00,0.33);
+  \node[] at (4.50,0.00) {\texttt{20}};
+  \draw[fill=green!20] (5.00,-0.33) rectangle (6.00,0.33);
+  \node[] at (5.50,0.00) {\texttt{e8}};
+  \draw[fill=green!20] (6.00,-0.33) rectangle (7.00,0.33);
+  \node[] at (6.50,0.00) {\texttt{8c}};
+  \draw[fill=green!20] (7.00,-0.33) rectangle (8.00,0.33);
+  \node[] at (7.50,0.00) {\texttt{b6}};
+  \node[] at (0.50,0.62) {t};
+  \node[] at (1.50,0.62) {h};
+  \node[] at (3.00,0.62) {\'e};
+  \node[] at (4.50,0.62) {space};
+  \node[] at (6.50,0.62) {U+8336};
+  \draw[decorate,decoration={brace,mirror},] (0.05,-0.42) -- node[below=3pt,align=center] {read 1} (2.95,-0.42);
+  \draw[decorate,decoration={brace,mirror},] (3.05,-0.42) -- node[below=3pt,align=center] {read 2} (5.95,-0.42);
+  \draw[decorate,decoration={brace,mirror},] (6.05,-0.42) -- node[below=3pt,align=center] {read 3} (7.95,-0.42);
+  \draw[dashed,thick,red!70!black] (3.00,0.42) -- (3.00,-1.35);
+  \draw[dashed,thick,red!70!black] (6.00,0.42) -- (6.00,-1.35);
+  \node[anchor=west,text=red!70!black] at (9.00,0.30) {each read alone:};
+  \node[anchor=west,text=red!70!black] at (9.00,-0.10) {5 replacement signs};
+  \node[anchor=west,text=green!45!black] at (9.00,-0.70) {one decoder: right};
+\end{tikzpicture}
+\end{figure}
+
+The first loop makes a \texttt{String} of each part. Two signs lie across a border (Figure~\ref{fig:ch10-split}), and both are destroyed. The second way uses one \texttt{InputStreamReader} for the whole stream. It keeps an unfinished sign until the rest arrives. With frames there is an even simpler way: collect the whole message first, and decode it once.
+
+This mistake is hard to find. With English texts it never happens, and on the loopback interface almost never.
+
+\subsection{UTF-16 Inside, UTF-8 Outside}
+\label{sec:ch10-inside}
+
+Is a text in Java UTF-16 or UTF-8? Both, but in different places. Table~\ref{tab:ch10-inside} shows where, and Figure~\ref{fig:ch10-inside} shows it for the tea cup of Listing~\ref{lst:ch10-textbytes}.
+
+\begin{table}[H]
+\caption{The two encodings of a Java program}
+\label{tab:ch10-inside}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{5.4cm}>{\raggedright\arraybackslash}p{3.8cm}}
+\hline
+\textbf{Where} & \textbf{In the code} & \textbf{Encoding} \\ \hline\hline
+Inside a \texttt{String} & \texttt{char}, \texttt{length()}, \texttt{charAt}, \texttt{substring} & UTF-16, always \\ \hline
+At the border, where text becomes bytes or bytes become text & \texttt{getBytes()}, \texttt{new String(bytes)}, \texttt{InputStreamReader} & The one you name. Without a name: UTF-8, since Java~18 \\ \hline
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\caption{One tea cup, U+1F375, on the two sides of the border}
+\label{fig:ch10-inside}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[draw=gray,rounded corners=3pt,fill=gray!8] (-0.30,-1.15) rectangle (4.30,1.35);
+  \draw[draw=gray,rounded corners=3pt,fill=gray!8] (8.70,-1.15) rectangle (13.30,1.35);
+  \node[anchor=base,font=\small\bfseries] at (2.00,0.90) {inside a \texttt{String}: UTF-16};
+  \node[anchor=base,font=\small\bfseries] at (11.00,0.90) {on the wire: UTF-8};
+  \draw[fill=blue!15] (0.60,-0.18) rectangle (2.00,0.47);
+  \node[] at (1.30,0.15) {\texttt{d83c}};
+  \draw[fill=blue!15] (2.00,-0.18) rectangle (3.40,0.47);
+  \node[] at (2.70,0.15) {\texttt{df75}};
+  \draw[fill=green!20] (9.40,-0.18) rectangle (10.20,0.47);
+  \node[] at (9.80,0.15) {\texttt{f0}};
+  \draw[fill=green!20] (10.20,-0.18) rectangle (11.00,0.47);
+  \node[] at (10.60,0.15) {\texttt{9f}};
+  \draw[fill=green!20] (11.00,-0.18) rectangle (11.80,0.47);
+  \node[] at (11.40,0.15) {\texttt{8d}};
+  \draw[fill=green!20] (11.80,-0.18) rectangle (12.60,0.47);
+  \node[] at (12.20,0.15) {\texttt{b5}};
+  \node[] at (2.00,-0.65) {\texttt{length()} is 2};
+  \node[] at (11.00,-0.65) {4 bytes};
+  \draw[->,thick] (4.50,0.50) -- (8.50,0.50);
+  \node[] at (6.50,0.80) {\texttt{getBytes()}};
+  \draw[->,thick] (8.50,-0.30) -- (4.50,-0.30);
+  \node[] at (6.50,-0.62) {\texttt{new String(bytes)}};
+\end{tikzpicture}
+\end{figure}
+
+Listing~\ref{lst:ch10-insideoutside} looks at the cup from both sides.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{One tea cup, inside a String and as bytes}
+\label{lst:ch10-insideoutside}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
+
+/** The same tea cup, inside a String and as bytes. */
+public class InsideOutside {
+
+    public static void main(String[] args) {
+        String cup = "\ud83c\udf75";
+        System.out.println("length()              " + cup.length());
+        System.out.println("code points           "
+                + cup.codePointCount(0, cup.length()));
+        System.out.printf("charAt(0), charAt(1)  %04x %04x%n",
+                (int) cup.charAt(0), (int) cup.charAt(1));
+
+        System.out.println("default charset       " + Charset.defaultCharset());
+        System.out.println("getBytes()            " + hex(cup.getBytes()));
+        System.out.println("getBytes(UTF_16BE)    "
+                + hex(cup.getBytes(StandardCharsets.UTF_16BE)));
+
+        String half = cup.substring(0, 1);                  // cuts the sign in two
+        System.out.println("half a cup            " + hex(half.getBytes()));
+    }
+
+    static String hex(byte[] bytes) {
+        return HexFormat.ofDelimiter(" ").formatHex(bytes);
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of InsideOutside (Java 25.0.5.1)}
+\label{lst:ch10-insideoutside-output}
+\begin{minted}[linenos=false]{text}
+length()              2
+code points           1
+charAt(0), charAt(1)  d83c df75
+default charset       UTF-8
+getBytes()            f0 9f 8d b5
+getBytes(UTF_16BE)    d8 3c df 75
+half a cup            3f
+\end{minted}
+\end{listing}
+
+\begin{enumerate}
+    \item \textbf{Inside,} the cup is two \texttt{char} values, \texttt{d83c} and \texttt{df75}. Its number, U+1F375, is too large for 16~bits, so UTF-16 splits it into two halves, a \emph{surrogate pair}. That is why \texttt{length()} is~2, although there is one code point.
+    \item \textbf{Outside,} \texttt{getBytes()} gives the four bytes of UTF-8. With UTF-16 there are four bytes as well, but other ones: the two \texttt{char} values, one after the other.
+    \item \textbf{A String can be cut in the wrong place too.} \texttt{substring(0, 1)} takes half a cup. Half a pair is not a character, so \texttt{getBytes} writes a question mark (\texttt{3f}), again without a warning.
+\end{enumerate}
+
+So \texttt{length()} counts neither signs nor bytes. It counts UTF-16 units. Use it to work inside a \texttt{String}, and never as a length on the wire.
+
+\subsection{writeUTF Is Not UTF-8}
+
+\texttt{DataOutputStream} has a method with a promising name. Listing~\ref{lst:ch10-modifiedutf8} compares it with real UTF-8.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{What writeUTF really writes}
+\label{lst:ch10-modifiedutf8}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
+
+/** writeUTF does not write UTF-8. */
+public class ModifiedUtf8 {
+
+    static final HexFormat HEX = HexFormat.ofDelimiter(" ");
+
+    public static void main(String[] args) throws IOException {
+        String[] texts = {"tea", "a\0b", "\ud83c\udf75"};
+        for (String t : texts) {
+            System.out.println(WrongCharset.ascii(t).replace("\0", "<0000>"));
+            System.out.println("  UTF-8     "
+                    + HEX.formatHex(t.getBytes(StandardCharsets.UTF_8)));
+            System.out.println("  writeUTF  " + HEX.formatHex(writeUtf(t)));
+        }
+        try {
+            writeUtf("x".repeat(65_536));
+        } catch (IOException e) {
+            System.out.println("65536 letters: " + e.getMessage());
+        }
+    }
+
+    static byte[] writeUtf(String text) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        new DataOutputStream(bytes).writeUTF(text);
+        return bytes.toByteArray();
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of ModifiedUtf8 (Java 25.0.5.1)}
+\label{lst:ch10-modifiedutf8-output}
+\begin{minted}[linenos=false]{text}
+tea
+  UTF-8     74 65 61
+  writeUTF  00 03 74 65 61
+a<0000>b
+  UTF-8     61 00 62
+  writeUTF  00 04 61 c0 80 62
+<1F375>
+  UTF-8     f0 9f 8d b5
+  writeUTF  00 06 ed a0 bc ed bd b5
+65536 letters: encoded string (xxxxxxxx...xxxxxxxx) too long: 65536 bytes
+\end{minted}
+\end{listing}
+
+First comes a length of two bytes, so a text can have at most 65\,535~bytes. Then come bytes that only look like UTF-8. The character~0 has two bytes instead of one, and the tea cup has six instead of four. The documentation calls this \emph{modified UTF-8}. A strict reader in another language refuses both, and it is right:
+
+\begin{listing}[H]
+\caption{Python does not accept the bytes of writeUTF}
+\label{lst:ch10-pyutf}
+\begin{minted}[linenos=false]{text}
+$ python3 -c 'print(bytes.fromhex("61 c0 80 62").decode("utf-8"))'
+UnicodeDecodeError: 'utf-8' codec can't decode byte 0xc0 in position 1:
+    invalid start byte
+$ python3 -c 'print(bytes.fromhex("ed a0 bc ed bd b5").decode("utf-8"))'
+UnicodeDecodeError: 'utf-8' codec can't decode byte 0xed in position 0:
+    invalid continuation byte
+\end{minted}
+\end{listing}
+
+With ``tea'' it works, so Listing~\ref{lst:ch10-pyutf} comes as a surprise only later, from a customer. Use \texttt{writeUTF} only between Java programs. For all others, write a length and the bytes of \texttt{getBytes(UTF\_8)}.
+
+\subsection{The Same Text?}
+\label{sec:ch10-sametext}
+
+Listing~\ref{lst:ch10-sametext} has two more surprises. Both have nothing to do with the charset.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Equal to the eye, and different for the program}
+\label{lst:ch10-sametext}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
+import java.util.HexFormat;
+import java.util.Locale;
+
+/** Texts that look the same, and methods that depend on the country. */
+public class SameText {
+
+    public static void main(String[] args) {
+        String one = "caf\u00e9";                          // e with accent, one sign
+        String two = "cafe\u0301";                         // e, then an accent
+        for (String s : new String[] {one, two}) {
+            System.out.println(HexFormat.ofDelimiter(" ")
+                    .formatHex(s.getBytes(StandardCharsets.UTF_8)));
+        }
+        System.out.println("equals:            " + one.equals(two));
+        System.out.println("equals after NFC:  " + one.equals(
+                Normalizer.normalize(two, Normalizer.Form.NFC)));
+
+        Locale turkey = Locale.of("tr", "TR");
+        for (Locale l : new Locale[] {Locale.US, Locale.GERMANY, turkey}) {
+            Locale.setDefault(l);
+            System.out.printf("%s  price %s  command %s%n", l,
+                    String.format("%.2f", 3.2),
+                    WrongCharset.ascii("QUIT".toLowerCase()));
+        }
+        System.out.println("fixed: price " + String.format(Locale.ROOT, "%.2f", 3.2)
+                + "  command " + "QUIT".toLowerCase(Locale.ROOT));
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of SameText (Java 25.0.5.1)}
+\label{lst:ch10-sametext-output}
+\begin{minted}[linenos=false]{text}
+63 61 66 c3 a9
+63 61 66 65 cc 81
+equals:            false
+equals after NFC:  true
+en_US  price 3.20  command quit
+de_DE  price 3,20  command quit
+tr_TR  price 3,20  command qu<0131>t
+fixed: price 3.20  command quit
+\end{minted}
+\end{listing}
+
+\begin{itemize}
+    \item \textbf{An accent can be written in two ways:} as one sign, or as a letter with a separate accent. You see no difference, but \texttt{equals} is false, and a user cannot log in. \texttt{Normalizer} turns both into the same form. Agree on NFC, and convert the text where it enters your system.
+    \item \textbf{Some methods depend on the country} that is set on the computer. In Germany, the price is \texttt{3,20}, and another program cannot read it. In Turkey, the small letter of \texttt{I} has no dot, so \texttt{QUIT} does not become \texttt{quit}. For everything that goes over the wire, name \texttt{Locale.ROOT}.
+\end{itemize}
+
+\section{A Text Protocol and nc}
+\label{sec:ch10-lines}
+
+The easiest protocol for other programs is one with lines of text. No library is needed, and you can test it by hand. The whole agreement of our first shop fits into a box:
+
+\begin{table}[H]
+\caption{The specification of the text protocol}
+\label{tab:ch10-lines}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.1cm}>{\raggedright\arraybackslash}p{9.7cm}}
+\hline
+\textbf{Point} & \textbf{Rule} \\ \hline\hline
+Line & UTF-8, at most 200~bytes. It ends with LF. A CR before the LF is allowed and has no meaning. The server ends its lines with CR~LF. \\ \hline
+Request & \texttt{PRICE} \emph{tea}, or \texttt{ORDER} \emph{number tea}. Capital letters, one space between the parts. The name comes last, so it may contain spaces. \\ \hline
+Number & 1 to 9999, only the digits 0 to 9, no zero in front \\ \hline
+Answer & \texttt{OK} \emph{cents}, or \texttt{ERR} \emph{text for people} \\ \hline
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:ch10-lines} is short, but it answers all the questions of Section~\ref{sec:ch10-agree}. Listing~\ref{lst:ch10-lineshop} is the server.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A shop with a text protocol}
+\label{lst:ch10-lineshop}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.io.BufferedInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Map;
+
+/** A shop with a text protocol. You can talk to it with nc. */
+public class LineShop {
+
+    static final int MAX_LINE = 200;                          // bytes
+    static final Map<String, Integer> CENTS = Map.of(
+            "tea", 320, "th\u00e9 vert", 410);
+
+    public static void main(String[] args) throws IOException {
+        int port = args.length > 0 ? Integer.parseInt(args[0]) : 7100;
+        try (ServerSocket listener = new ServerSocket(port, 50,
+                InetAddress.getLoopbackAddress())) {
+            while (true) {
+                Socket client = listener.accept();
+                Thread.startVirtualThread(() -> serve(client));
+            }
+        }
+    }
+
+    static void serve(Socket client) {
+        try (client) {
+            client.setSoTimeout(60_000);
+            InputStream in = new BufferedInputStream(client.getInputStream());
+            OutputStream out = client.getOutputStream();
+            for (byte[] line; (line = readLine(in)) != null; ) {
+                out.write((answer(line) + "\r\n").getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (IOException e) {
+            System.out.println("closed: " + e.getMessage());
+        }
+    }
+
+    /** A line ends with LF. A CR directly before it is dropped. */
+    static byte[] readLine(InputStream in) throws IOException {
+        byte[] line = new byte[MAX_LINE];
+        for (int n = 0; ; n++) {
+            int b = in.read();
+            if (b < 0) {
+                return null;                          // half a line is no line
+            }
+            if (b == '\n') {
+                int end = n > 0 && line[n - 1] == '\r' ? n - 1 : n;
+                return Arrays.copyOf(line, end);
+            }
+            if (n == MAX_LINE) {
+                throw new IOException("line longer than " + MAX_LINE + " bytes");
+            }
+            line[n] = (byte) b;
+        }
+    }
+
+    /** The commands: PRICE tea, and ORDER number tea. */
+    static String answer(byte[] line) {
+        String text;
+        try {
+            text = StandardCharsets.UTF_8.newDecoder()
+                    .decode(ByteBuffer.wrap(line)).toString();
+        } catch (CharacterCodingException e) {
+            return "ERR not UTF-8";
+        }
+        String[] word = text.split(" ", 2);
+        if (word.length == 2 && word[0].equals("PRICE")) {
+            Integer cents = CENTS.get(word[1]);
+            return cents == null ? "ERR no such tea" : "OK " + cents;
+        }
+        if (word.length == 2 && word[0].equals("ORDER")) {
+            String[] rest = word[1].split(" ", 2);
+            if (rest.length < 2 || !rest[0].matches("[1-9][0-9]{0,3}")) {
+                return "ERR number from 1 to 9999";
+            }
+            Integer cents = CENTS.get(rest[1]);
+            return cents == null ? "ERR no such tea"
+                    : "OK " + cents * Integer.parseInt(rest[0]);
+        }
+        return "ERR unknown command";
+    }
+}
+\end{minted}
+
+\begin{enumerate}
+    \item \texttt{serve} runs in a virtual thread for each client. It reads a line and writes an answer, until the client goes.
+    \item \texttt{readLine} works with bytes, because the limit is a number of bytes. It stops a line that never ends.
+    \item \texttt{answer} first turns the bytes into a text, and refuses wrong ones. Then it splits at the first space. The limit~2 in \texttt{split} keeps the spaces in the name.
+    \item The number must match a pattern before \texttt{parseInt} sees it. Section~\ref{sec:ch10-numbertext} shows why.
+\end{enumerate}
+
+Now somebody who has never seen Java can use the shop (Listing~\ref{lst:ch10-ncsession}). \texttt{printf} makes the bytes, and \texttt{nc} sends them.
+
+\begin{listing}[H]
+\caption{Talking to the shop with nc (macOS)}
+\label{lst:ch10-ncsession}
+\begin{minted}[linenos=false]{text}
+$ java com.net.ch10.LineShop 7100 &
+$ printf 'PRICE tea\nORDER 2 tea\nprice tea\n' | nc -w 1 127.0.0.1 7100
+OK 320
+OK 640
+ERR unknown command
+$ printf 'PRICE th\303\251 vert\r\nPRICE th\351 vert\r\n' | nc -w 1 127.0.0.1 7100
+OK 410
+ERR not UTF-8
+$ printf 'PRICE tea\n' | nc -w 1 127.0.0.1 7100 | xxd
+00000000: 4f4b 2033 3230 0d0a                      OK 320..
+$ head -c 300 /dev/zero | nc -w 1 127.0.0.1 7100
+closed: line longer than 200 bytes
+\end{minted}
+\end{listing}
+
+\begin{figure}[H]
+\caption{A session with the text protocol}
+\label{fig:ch10-lines}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn] at (0,0) {\texttt{nc}};
+  \node[dkey] at (8.50,0) {LineShop};
+  \draw[gray] (0.00,-0.40) -- (0.00,-4.35);
+  \draw[gray] (8.50,-0.40) -- (8.50,-4.35);
+  \draw[->,thick] (0,-1.00) -- node[above] {\texttt{PRICE tea} \textcolor{gray}{LF}} (8.50,-1.00);
+  \draw[<-,thick] (0,-1.55) -- node[above] {\texttt{OK 320} \textcolor{gray}{CR LF}} (8.50,-1.55);
+  \draw[->,thick] (0,-2.30) -- node[above] {\texttt{ORDER 2 tea} \textcolor{gray}{LF}} (8.50,-2.30);
+  \draw[<-,thick] (0,-2.85) -- node[above] {\texttt{OK 640} \textcolor{gray}{CR LF}} (8.50,-2.85);
+  \draw[->,thick] (0,-3.60) -- node[above] {\texttt{price tea} \textcolor{gray}{LF}} (8.50,-3.60);
+  \draw[<-,thick,red!70!black] (0,-4.15) -- node[above] {\texttt{ERR unknown command} \textcolor{gray}{CR LF}} (8.50,-4.15);
+  \node[anchor=west,text=blue!70!black] at (8.80,-1.30) {a question and its answer};
+  \node[anchor=west,text=blue!70!black] at (8.80,-2.60) {cents, no comma, no sign};
+  \node[anchor=west,text=blue!70!black] at (8.80,-3.90) {the connection stays open};
+\end{tikzpicture}
+\end{figure}
+
+The first command is the session of Figure~\ref{fig:ch10-lines}. The second one sends the \'e twice: as UTF-8, with two bytes, and as Latin-1, with one. The server understands the first and refuses the second. The third shows with \texttt{xxd} that the answer ends with \texttt{0d 0a}. The last one sends 300~zeros and no line end. The server closes the connection, and its message says why.
+
+In a terminal, \texttt{nc} ends a line with LF only. Telnet, and many protocols of Volume~3, use CR~LF. This is why the shop accepts both. Such a kindness is dangerous when several programs read the same bytes (Section~\ref{sec:ch4-framing}). It is safe here for one reason only: the specification says so, and nobody has to guess.
+
+\subsection{What Is a Number?}
+\label{sec:ch10-numbertext}
+
+``The client sends a number'' sounds clear. Listing~\ref{lst:ch10-numbertext} asks \texttt{Integer.parseInt} what it thinks of ten texts, and compares it with the pattern \texttt{0|[1-9][0-9]\{0,8\}}.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Ten texts that may be numbers}
+\label{lst:ch10-numbertext}
+\begin{minted}{java}
+package com.net.ch10;
+
+/** Which texts are numbers? Compare the answers of other languages. */
+public class NumberText {
+
+    static final String[] TEXTS = {"5", "05", "+5", " 5", "\u0665", "1_000", "0x10",
+        "1e3", "", "4294967296"};
+
+    public static void main(String[] args) {
+        for (String t : TEXTS) {
+            String java;
+            try {
+                java = String.valueOf(Integer.parseInt(t));
+            } catch (NumberFormatException e) {
+                java = "error";
+            }
+            boolean strict = t.matches("0|[1-9][0-9]{0,8}");
+            System.out.printf("%-14s %-8s %s%n", "\"" + WrongCharset.ascii(t) + "\"",
+                    java, strict ? "accepted" : "rejected");
+        }
+    }
+}
+\end{minted}
+
+We asked Python's \texttt{int} and JavaScript's \texttt{Number} too. Table~\ref{tab:ch10-numbertext} has all the answers.
+
+\begin{table}[H]
+\caption{Is it a number? Three languages and one strict pattern (all answers from a run)}
+\label{tab:ch10-numbertext}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{4.3cm}>{\raggedleft\arraybackslash}p{1.8cm}>{\raggedleft\arraybackslash}p{2.1cm}>{\raggedleft\arraybackslash}p{2.1cm}>{\raggedright\arraybackslash}p{1.7cm}}
+\hline
+\textbf{Text} & \textbf{Java} & \textbf{Python} & \textbf{JavaScript} & \textbf{Pattern} \\ \hline\hline
+\texttt{"5"} & 5 & 5 & 5 & accepted \\ \hline
+\texttt{"05"} & 5 & 5 & 5 & rejected \\ \hline
+\texttt{"+5"} & 5 & 5 & 5 & rejected \\ \hline
+\texttt{" 5"} with a space & \textbf{error} & 5 & 5 & rejected \\ \hline
+Arabic digit five, U+0665 & 5 & 5 & \textbf{NaN} & rejected \\ \hline
+\texttt{"1\_000"} & \textbf{error} & 1000 & \textbf{NaN} & rejected \\ \hline
+\texttt{"0x10"} & \textbf{error} & \textbf{error} & 16 & rejected \\ \hline
+\texttt{"1e3"} & \textbf{error} & \textbf{error} & 1000 & rejected \\ \hline
+\texttt{""} (empty) & \textbf{error} & \textbf{error} & 0 & rejected \\ \hline
+\texttt{"4294967296"} & \textbf{error} & 4294967296 & 4294967296 & rejected \\ \hline
+\end{tabular}
+\end{table}
+
+Only the first three rows are the same everywhere. And in JavaScript, an empty text is the number~0! So do not write ``a number'' in a specification. Write which signs are allowed and how many, and check this before you convert.
+
+\section{A Binary Protocol and Python}
+\label{sec:ch10-binary}
+
+A shop with many customers may want something smaller and stricter. This time, the specification is a table of bytes. Table~\ref{tab:ch10-binary} is all that the author of the Python client gets from us.
+
+\begin{table}[H]
+\caption{The specification of an order. All numbers are unsigned and big-endian}
+\label{tab:ch10-binary}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{1.6cm}>{\raggedright\arraybackslash}p{1.6cm}>{\raggedright\arraybackslash}p{2.8cm}>{\raggedright\arraybackslash}p{6.0cm}}
+\hline
+\textbf{Offset} & \textbf{Bytes} & \textbf{Field} & \textbf{Meaning} \\ \hline\hline
+0 & 2 & length & bytes that follow, 12 to 267 \\ \hline
+2 & 1 & version & 1. Close the connection if it is another one. \\ \hline
+3 & 4 & order number & chosen by the client \\ \hline
+7 & 4 & price & of one cup, in euro cents \\ \hline
+11 & 2 & quantity & 0 to 65\,535 \\ \hline
+13 & 1 & name length & in \emph{bytes}; must reach exactly to the end \\ \hline
+14 & 0 to 255 & name & UTF-8 \\ \hline
+\end{tabular}
+\end{table}
+
+The answer has 12~bytes: the order number (4~bytes) and the total in cents (8~bytes). Figure~\ref{fig:ch10-layout} is the example that belongs to every specification.
+
+\begin{figure}[H]
+\caption{An order for two cups of tea, byte by byte (recorded)}
+\label{fig:ch10-layout}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[fill=orange!25] (0.00,-0.33) rectangle (0.80,0.33);
+  \node[] at (0.40,0.00) {\texttt{00}};
+  \draw[fill=orange!25] (0.80,-0.33) rectangle (1.60,0.33);
+  \node[] at (1.20,0.00) {\texttt{0f}};
+  \draw[fill=yellow!30] (1.60,-0.33) rectangle (2.40,0.33);
+  \node[] at (2.00,0.00) {\texttt{01}};
+  \draw[fill=blue!15] (2.40,-0.33) rectangle (3.20,0.33);
+  \node[] at (2.80,0.00) {\texttt{00}};
+  \draw[fill=blue!15] (3.20,-0.33) rectangle (4.00,0.33);
+  \node[] at (3.60,0.00) {\texttt{00}};
+  \draw[fill=blue!15] (4.00,-0.33) rectangle (4.80,0.33);
+  \node[] at (4.40,0.00) {\texttt{03}};
+  \draw[fill=blue!15] (4.80,-0.33) rectangle (5.60,0.33);
+  \node[] at (5.20,0.00) {\texttt{e9}};
+  \draw[fill=blue!28] (5.60,-0.33) rectangle (6.40,0.33);
+  \node[] at (6.00,0.00) {\texttt{00}};
+  \draw[fill=blue!28] (6.40,-0.33) rectangle (7.20,0.33);
+  \node[] at (6.80,0.00) {\texttt{00}};
+  \draw[fill=blue!28] (7.20,-0.33) rectangle (8.00,0.33);
+  \node[] at (7.60,0.00) {\texttt{01}};
+  \draw[fill=blue!28] (8.00,-0.33) rectangle (8.80,0.33);
+  \node[] at (8.40,0.00) {\texttt{40}};
+  \draw[fill=green!15] (8.80,-0.33) rectangle (9.60,0.33);
+  \node[] at (9.20,0.00) {\texttt{00}};
+  \draw[fill=green!15] (9.60,-0.33) rectangle (10.40,0.33);
+  \node[] at (10.00,0.00) {\texttt{02}};
+  \draw[fill=orange!12] (10.40,-0.33) rectangle (11.20,0.33);
+  \node[] at (10.80,0.00) {\texttt{03}};
+  \draw[fill=green!28] (11.20,-0.33) rectangle (12.00,0.33);
+  \node[] at (11.60,0.00) {\texttt{74}};
+  \draw[fill=green!28] (12.00,-0.33) rectangle (12.80,0.33);
+  \node[] at (12.40,0.00) {\texttt{65}};
+  \draw[fill=green!28] (12.80,-0.33) rectangle (13.60,0.33);
+  \node[] at (13.20,0.00) {\texttt{61}};
+  \node[text=gray,font=\tiny] at (0.40,0.52) {0};
+  \node[text=gray,font=\tiny] at (1.20,0.52) {1};
+  \node[text=gray,font=\tiny] at (2.00,0.52) {2};
+  \node[text=gray,font=\tiny] at (2.80,0.52) {3};
+  \node[text=gray,font=\tiny] at (3.60,0.52) {4};
+  \node[text=gray,font=\tiny] at (4.40,0.52) {5};
+  \node[text=gray,font=\tiny] at (5.20,0.52) {6};
+  \node[text=gray,font=\tiny] at (6.00,0.52) {7};
+  \node[text=gray,font=\tiny] at (6.80,0.52) {8};
+  \node[text=gray,font=\tiny] at (7.60,0.52) {9};
+  \node[text=gray,font=\tiny] at (8.40,0.52) {10};
+  \node[text=gray,font=\tiny] at (9.20,0.52) {11};
+  \node[text=gray,font=\tiny] at (10.00,0.52) {12};
+  \node[text=gray,font=\tiny] at (10.80,0.52) {13};
+  \node[text=gray,font=\tiny] at (11.60,0.52) {14};
+  \node[text=gray,font=\tiny] at (12.40,0.52) {15};
+  \node[text=gray,font=\tiny] at (13.20,0.52) {16};
+  \draw[decorate,decoration={brace,mirror},] (0.04,-0.40) -- node[below=3pt,align=center] {length\\15} (1.56,-0.40);
+  \draw[decorate,decoration={brace,mirror},] (1.64,-0.40) -- node[below=3pt,align=center] {version\\1} (2.36,-0.40);
+  \draw[decorate,decoration={brace,mirror},] (2.44,-0.40) -- node[below=3pt,align=center] {order number\\1001} (5.56,-0.40);
+  \draw[decorate,decoration={brace,mirror},] (5.64,-0.40) -- node[below=3pt,align=center] {price in cents\\320} (8.76,-0.40);
+  \draw[decorate,decoration={brace,mirror},] (8.84,-0.40) -- node[below=3pt,align=center] {quantity\\2} (10.36,-0.40);
+  \draw[decorate,decoration={brace,mirror},] (10.44,-0.40) -- node[below=3pt,align=center] {\kern-3pt name\\3} (11.16,-0.40);
+  \draw[decorate,decoration={brace,mirror},] (11.24,-0.40) -- node[below=3pt,align=center] {name\\tea} (13.56,-0.40);
+  \draw[decorate,decoration={brace},blue!70!black] (1.64,.78) -- node[above=3pt] {the body: 15 bytes} (13.56,.78);
+\end{tikzpicture}
+\end{figure}
+
+Listing~\ref{lst:ch10-order} is the Java side. It is a record with two methods, one for each direction.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{An order in Java}
+\label{lst:ch10-order}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.io.DataInputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.net.ProtocolException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+
+/** An order as bytes, exactly as in the specification. */
+record Order(long id, long cents, int quantity, String tea) {
+
+    static final int VERSION = 1;
+    static final int HEAD = 12;                       // the body without the name
+    static final long U32 = 0xffff_ffffL;
+
+    byte[] toBytes() {
+        byte[] name = tea.getBytes(StandardCharsets.UTF_8);
+        if (id < 0 || id > U32 || cents < 0 || cents > U32
+                || quantity < 0 || quantity > 0xffff || name.length > 0xff) {
+            throw new IllegalArgumentException("does not fit: " + this);
+        }
+        return ByteBuffer.allocate(2 + HEAD + name.length)
+                .putShort((short) (HEAD + name.length))
+                .put((byte) VERSION)
+                .putInt((int) id)
+                .putInt((int) cents)
+                .putShort((short) quantity)
+                .put((byte) name.length)
+                .put(name).array();
+    }
+
+    static Order read(DataInputStream in) throws IOException {
+        int length = in.readUnsignedShort();
+        if (length < HEAD || length > HEAD + 0xff) {
+            throw new ProtocolException("length " + length);
+        }
+        byte[] body = in.readNBytes(length);
+        if (body.length < length) {
+            throw new EOFException("half an order");
+        }
+        ByteBuffer b = ByteBuffer.wrap(body);
+        int version = b.get() & 0xff;
+        if (version != VERSION) {
+            throw new ProtocolException("version " + version);
+        }
+        long id = Integer.toUnsignedLong(b.getInt());
+        long cents = Integer.toUnsignedLong(b.getInt());
+        int quantity = Short.toUnsignedInt(b.getShort());
+        if ((b.get() & 0xff) != b.remaining()) {
+            throw new ProtocolException("length of the name");
+        }
+        String tea = StandardCharsets.UTF_8.newDecoder().decode(b).toString();
+        return new Order(id, cents, quantity, tea);
+    }
+}
+\end{minted}
+
+\begin{itemize}
+    \item \texttt{toBytes} refuses values that do not fit. Without this check, the cast to \texttt{int} would cut them off silently.
+    \item \texttt{read} converts each number \emph{at the border}, with \texttt{toUnsignedLong} and \texttt{toUnsignedInt}. The rest of the program then has normal numbers. This is why \texttt{id} is a \texttt{long}.
+    \item There are two lengths, and they must agree. A reader that ignores a contradiction invites the attack of Section~\ref{sec:ch10-security}.
+\end{itemize}
+
+The Python side in Listing~\ref{lst:ch10-orderpy} was written from the table. The text \texttt{>BIIHB} is almost the table itself: big-endian, one byte, two numbers of four bytes, one of two bytes, and one byte. Capital letters mean unsigned.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The same order in Python}
+\label{lst:ch10-orderpy}
+\begin{minted}{python}
+"""The order format in Python, written from the specification."""
+import struct
+
+HEAD = struct.Struct(">BIIHB")            # version, id, cents, quantity, name length
+
+
+def pack(order_id, cents, quantity, tea):
+    name = tea.encode("utf-8")
+    body = HEAD.pack(1, order_id, cents, quantity, len(name)) + name
+    return struct.pack(">H", len(body)) + body
+
+
+def unpack(body, head=HEAD):
+    version, order_id, cents, quantity, n = head.unpack_from(body)
+    name = body[head.size:]
+    if version != 1 or n != len(name):
+        raise ValueError("not an order")
+    return order_id, cents, quantity, name.decode("utf-8")
+\end{minted}
+
+A small server and a small client complete the picture (Listings~\ref{lst:ch10-binaryshop} and~\ref{lst:ch10-clientpy}).
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The server in Java}
+\label{lst:ch10-binaryshop}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.io.BufferedInputStream;
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+
+/** A shop with a binary protocol. It answers each order with its total. */
+public class BinaryShop {
+
+    public static void main(String[] args) throws IOException {
+        int port = args.length > 0 ? Integer.parseInt(args[0]) : 7200;
+        try (ServerSocket listener = new ServerSocket(port, 50,
+                InetAddress.getLoopbackAddress())) {
+            while (true) {
+                Socket client = listener.accept();
+                Thread.startVirtualThread(() -> serve(client));
+            }
+        }
+    }
+
+    static void serve(Socket client) {
+        try (client) {
+            client.setSoTimeout(60_000);
+            DataInputStream in = new DataInputStream(
+                    new BufferedInputStream(client.getInputStream()));
+            while (true) {
+                Order order = Order.read(in);
+                System.out.println(order);
+                client.getOutputStream().write(ByteBuffer.allocate(12)
+                        .putInt((int) order.id())
+                        .putLong(order.cents() * order.quantity()).array());
+            }
+        } catch (IOException e) {
+            System.out.println("closed: " + e);
+        }
+    }
+}
+\end{minted}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The client in Python}
+\label{lst:ch10-clientpy}
+\begin{minted}{python}
+"""Orders tea from BinaryShop."""
+import socket
+import struct
+import sys
+
+import order
+
+
+def read_exactly(sock, n):
+    data = b""
+    while len(data) < n:
+        part = sock.recv(n - len(data))
+        if not part:
+            raise EOFError("the shop closed the connection")
+        data += part
+    return data
+
+
+port = int(sys.argv[1]) if len(sys.argv) > 1 else 7200
+with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+    for message in (order.pack(1001, 320, 2, "tea"),
+                    order.pack(4294967096, 410, 3, "th\u00e9 vert")):
+        print("sent    ", message.hex(" "))
+        sock.sendall(message)
+        answer = read_exactly(sock, 12)
+        print("received", answer.hex(" "))
+        print("order %d costs %d cents" % struct.unpack(">IQ", answer))
+\end{minted}
+
+Python has the same rule as Java: \texttt{recv} may return less than you want, so \texttt{read\_exactly} needs a loop.
+
+\begin{listing}[H]
+\caption{Output of client.py (Python 3.15.2)}
+\label{lst:ch10-client-output}
+\begin{minted}[linenos=false]{text}
+sent     00 0f 01 00 00 03 e9 00 00 01 40 00 02 03 74 65 61
+received 00 00 03 e9 00 00 00 00 00 00 02 80
+order 1001 costs 640 cents
+sent     00 15 01 ff ff ff 38 00 00 01 9a 00 03 09 74 68 c3 a9 20 76 65 72 74
+received ff ff ff 38 00 00 00 00 00 00 04 ce
+order 4294967096 costs 1230 cents
+\end{minted}
+\end{listing}
+
+The second order in Listing~\ref{lst:ch10-client-output} and Figure~\ref{fig:ch10-session} was not chosen by accident. Its number is larger than the largest Java \texttt{int}, and its name has an accent. An example with ``1'' and ``tea'' tests almost nothing.
+
+\begin{figure}[H]
+\caption{A Python client and a Java server (recorded)}
+\label{fig:ch10-session}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn] at (0,0) {client.py};
+  \node[dkey] at (8.50,0) {BinaryShop};
+  \draw[gray] (0.00,-0.40) -- (0.00,-4.00);
+  \draw[gray] (8.50,-0.40) -- (8.50,-4.00);
+  \draw[->,thick] (0,-1.05) -- node[above] {order 1001: 17 bytes} (8.50,-1.05);
+  \draw[<-,thick] (0,-1.65) -- node[above] {\texttt{00 00 03 e9 00 00 00 00 00 00 02 80}} (8.50,-1.65);
+  \draw[->,thick] (0,-2.75) -- node[above] {order 4\,294\,967\,096: 23 bytes} (8.50,-2.75);
+  \draw[<-,thick] (0,-3.35) -- node[above] {\texttt{ff ff ff 38 00 00 00 00 00 00 04 ce}} (8.50,-3.35);
+  \node[anchor=west,text=blue!70!black] at (8.80,-1.65) {640 cents};
+  \node[anchor=west,text=blue!70!black] at (8.80,-3.35) {1230 cents};
+\end{tikzpicture}
+\end{figure}
+
+\section{Testing Both Sides}
+\label{sec:ch10-testing}
+
+A test in one language only shows that you agree with yourself. If the writer and the reader have the same wrong idea, all tests are green. So let two programs test each other, written by two people if possible, from the same specification (Figure~\ref{fig:ch10-cross}).
+
+\begin{figure}[H]
+\caption{Two programs, written from one specification, test each other}
+\label{fig:ch10-cross}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn] (j) at (0,0) {CrossTest\\(Java)};
+  \node[dkey] (p) at (8.2,0) {echo.py\\(Python)};
+  \draw[->,thick] (j.20) -- node[above] {10\,000 orders as bytes} (p.160);
+  \draw[->,thick] (p.200) -- node[below] {the values as text, and the bytes again} (j.340);
+  \node[draw,align=left] (c) at (0,-2.0) {1. same bytes?\\2. same values?};
+  \draw[->,thick] (j) -- (c);
+  \node[dgray] (s) at (4.1,-2.0) {the specification};
+  \draw[->,dashed] (s) -- (j);
+  \draw[->,dashed] (s) -- (p);
+\end{tikzpicture}
+\end{figure}
+
+The Python side reads orders, and answers in two ways: with the values as text, and with the bytes, packed again. With the argument \texttt{signed}, it has a small mistake, a small \texttt{i} instead of a capital~\texttt{I} (Listing~\ref{lst:ch10-echopy}).
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The partner of the test in Python}
+\label{lst:ch10-echopy}
+\begin{minted}{python}
+"""Reads orders, and answers with the values as text and with the bytes again."""
+import struct
+import sys
+
+import order
+
+# with the argument "signed", this peer has a mistake: i instead of I
+head = struct.Struct(">BiIHB") if sys.argv[1:] == ["signed"] else order.HEAD
+inp, out = sys.stdin.buffer, sys.stdout.buffer
+while prefix := inp.read(2):
+    body = inp.read(struct.unpack(">H", prefix)[0])
+    order_id, cents, quantity, tea = order.unpack(body, head)
+    out.write(f"{order_id}|{cents}|{quantity}|{tea}\n".encode("utf-8"))
+    name = tea.encode("utf-8")
+    again = head.pack(1, order_id, cents, quantity, len(name)) + name
+    out.write(struct.pack(">H", len(again)) + again)
+    out.flush()
+\end{minted}
+
+The Java side in Listing~\ref{lst:ch10-crosstest} starts this program and talks to it through its standard input and output. No socket is needed.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Ten thousand orders for a program in another language}
+\label{lst:ch10-crosstest}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Random;
+
+/** Sends many orders to a peer in another language and compares the answers. */
+public class CrossTest {
+
+    static final String[] NAMES = {"", "tea", "th\u00e9 vert", "\u8336",
+        "\ud83c\udf75", "x".repeat(255)};
+
+    public static void main(String[] args) throws Exception {
+        List<String> command = new ArrayList<>(List.of("python3", "peers/echo.py"));
+        command.addAll(List.of(args));
+        Process peer = new ProcessBuilder(command)
+                .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        DataInputStream in = new DataInputStream(
+                new BufferedInputStream(peer.getInputStream()));
+        int wrongBytes = 0;
+        int wrongValues = 0;
+        String example = "";
+        List<Order> orders = orders();
+        for (Order o : orders) {
+            byte[] sent = o.toBytes();
+            peer.getOutputStream().write(sent);
+            peer.getOutputStream().flush();
+            String expected = o.id() + "|" + o.cents() + "|" + o.quantity()
+                    + "|" + o.tea();
+            String values = readLine(in);
+            if (!values.equals(expected)) {
+                wrongValues++;
+                example = "sent id " + o.id() + ", the peer read "
+                        + values.substring(0, values.indexOf('|'));
+            }
+            if (!Arrays.equals(in.readNBytes(sent.length), sent)) {
+                wrongBytes++;
+            }
+        }
+        peer.getOutputStream().close();
+        System.out.println(orders.size() + " orders, exit code " + peer.waitFor());
+        System.out.println("different bytes:  " + wrongBytes);
+        System.out.println("different values: " + wrongValues + "  " + example);
+    }
+
+    /** First the values at the limits, then random ones, always the same. */
+    static List<Order> orders() {
+        List<Order> list = new ArrayList<>();
+        for (long n : new long[] {0, 1, 0x7fff_ffffL, 0x8000_0000L, Order.U32}) {
+            for (String name : NAMES) {
+                list.add(new Order(n, n, (int) (n & 0xffff), name));
+            }
+        }
+        Random random = new Random(10);
+        while (list.size() < 10_000) {
+            list.add(new Order(random.nextLong(Order.U32 + 1),
+                    random.nextLong(Order.U32 + 1), random.nextInt(0x1_0000),
+                    NAMES[random.nextInt(NAMES.length)]));
+        }
+        return list;
+    }
+
+    static String readLine(DataInputStream in) throws IOException {
+        ByteArrayOutputStream line = new ByteArrayOutputStream();
+        for (int b; (b = in.readUnsignedByte()) != '\n'; ) {
+            line.write(b);
+        }
+        return line.toString(StandardCharsets.UTF_8);
+    }
+}
+\end{minted}
+
+The method \texttt{orders} is the important part. It does not begin with random values. It begins with the borders: 0, 1, the largest signed number, the next one, and the largest of all, each with an empty name, a long name, and names with accents. The random numbers start from a fixed value, so every run is the same.
+
+\begin{listing}[H]
+\caption{The test with a correct partner and with a wrong one}
+\label{lst:ch10-crosstest-output}
+\begin{minted}[linenos=false]{text}
+$ java com.net.ch10.CrossTest
+10000 orders, exit code 0
+different bytes:  0
+different values: 0
+$ java com.net.ch10.CrossTest signed
+10000 orders, exit code 0
+different bytes:  0
+different values: 4944  sent id 2822450791, the peer read -1472516505
+\end{minted}
+\end{listing}
+
+Now look at the second run in Listing~\ref{lst:ch10-crosstest-output}. Almost half of the values are wrong. But not one byte is different! Figure~\ref{fig:ch10-hidden} explains it. Python reads the number with the wrong sign, and then writes it with the same wrong idea. The two mistakes cancel each other out.
+
+\begin{figure}[H]
+\caption{The same mistake twice cancels itself out}
+\label{fig:ch10-hidden}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn,minimum width=2.3cm,minimum height=.95cm] (n0) at (0.00,0) {4294967096\\in Java};
+  \node[ddata,minimum width=2.3cm,minimum height=.95cm] (n1) at (3.70,0) {\texttt{ff ff ff 38}};
+  \draw[->,thick] (n0) -- node[above] {writes} (n1);
+  \node[dout,minimum width=2.3cm,minimum height=.95cm] (n2) at (7.40,0) {$-200$\\in Python};
+  \draw[->,thick] (n1) -- node[above] {reads} (n2);
+  \node[ddata,minimum width=2.3cm,minimum height=.95cm] (n3) at (11.10,0) {\texttt{ff ff ff 38}};
+  \draw[->,thick] (n2) -- node[above] {writes} (n3);
+  \draw[<->,thick,green!45!black] (n1.south) -- ++(0,-.55) -| node[pos=.25,below] {same bytes: test 1 is happy} (n3.south);
+  \draw[<->,thick,red!70!black] (n0.north) -- ++(0,.55) -| node[pos=.25,above] {different values: only test 2 sees it} (n2.north);
+\end{tikzpicture}
+\end{figure}
+
+This is the lesson of the whole section: \textbf{sending a message there and back proves little. Compare the values.}
+
+If the other program is not available, use files instead. Put a few messages as hexadecimal text into the specification, together with their values. Such \emph{test vectors} are normal in cryptography, and Volume~1 uses them all the time. Each side then tests against the file, today and after each change.
+
+\section{Which Format?}
+\label{sec:ch10-formats}
+
+You do not have to invent a format. Listing~\ref{lst:ch10-sizes} writes the same orders in five formats: our binary format, Protocol Buffers, \gls{der}, \gls{json}, and Java serialization. The bytes of Protocol Buffers come from \texttt{ProtoBytes}, which Section~\ref{sec:ch10-protobuf} explains.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The same orders in five formats}
+\label{lst:ch10-sizes}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.ObjectOutputStream;
+import java.io.Serializable;
+import java.nio.charset.StandardCharsets;
+import java.util.Random;
+import java.util.zip.DeflaterOutputStream;
+import org.bouncycastle.asn1.ASN1Encodable;
+import org.bouncycastle.asn1.ASN1Integer;
+import org.bouncycastle.asn1.DERSequence;
+import org.bouncycastle.asn1.DERUTF8String;
+
+/** The same orders in five formats: how many bytes? */
+public class Sizes {
+
+    record JavaOrder(long id, long cents, int quantity, String tea)
+            implements Serializable { }
+
+    static final String[] TEAS = {"tea", "Earl Grey", "th\u00e9 vert", "Assam"};
+
+    public static void main(String[] args) throws IOException {
+        for (int count : new int[] {1, 1000}) {
+            Random random = new Random(1);
+            ByteArrayOutputStream json = new ByteArrayOutputStream();
+            ByteArrayOutputStream binary = new ByteArrayOutputStream();
+            ByteArrayOutputStream proto = new ByteArrayOutputStream();
+            ByteArrayOutputStream der = new ByteArrayOutputStream();
+            ByteArrayOutputStream java = new ByteArrayOutputStream();
+            ObjectOutputStream objects = new ObjectOutputStream(java);
+            for (int i = 0; i < count; i++) {
+                Order o = new Order(1001 + i, 320 + random.nextInt(500),
+                        1 + random.nextInt(9), TEAS[(i + 1) % TEAS.length]);
+                json.write(json(o).getBytes(StandardCharsets.UTF_8));
+                binary.write(o.toBytes());
+                byte[] message = ProtoBytes.encode(o);
+                proto.write(message.length);            // it does not know its length
+                proto.write(message);
+                der.write(der(o));
+                objects.writeObject(new JavaOrder(
+                        o.id(), o.cents(), o.quantity(), o.tea()));
+            }
+            objects.flush();
+            System.out.println(count + " order(s), plain and deflated");
+            print("binary", binary);
+            print("Protobuf", proto);
+            print("DER", der);
+            print("JSON", json);
+            print("Java objects", java);
+        }
+    }
+
+    static String json(Order o) {
+        return "{\"id\":" + o.id() + ",\"cents\":" + o.cents() + ",\"quantity\":"
+                + o.quantity() + ",\"tea\":\"" + o.tea() + "\"}\n";
+    }
+
+    static byte[] der(Order o) throws IOException {
+        return new DERSequence(new ASN1Encodable[] {
+            new ASN1Integer(o.id()), new ASN1Integer(o.cents()),
+            new ASN1Integer(o.quantity()), new DERUTF8String(o.tea())}).getEncoded();
+    }
+
+    static void print(String name, ByteArrayOutputStream bytes) throws IOException {
+        ByteArrayOutputStream small = new ByteArrayOutputStream();
+        try (DeflaterOutputStream out = new DeflaterOutputStream(small)) {
+            bytes.writeTo(out);
+        }
+        System.out.printf("  %-13s %6d %6d%n", name, bytes.size(), small.size());
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of Sizes: bytes as they are, and compressed (Java 25.0.5.1, BC 1.87)}
+\label{lst:ch10-sizes-output}
+\begin{minted}[linenos=false]{text}
+1 order(s), plain and deflated
+  binary            23     29
+  Protobuf          20     28
+  DER               24     30
+  JSON              55     63
+  Java objects     132    122
+1000 order(s), plain and deflated
+  binary         20500   5826
+  Protobuf       17500   5788
+  DER            21500   5988
+  JSON           52500   6755
+  Java objects   31112   6611
+\end{minted}
+\end{listing}
+
+\begin{figure}[H]
+\caption{1000 orders in five formats, in bytes (measured)}
+\label{fig:ch10-sizes}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east] at (-0.15,0.00) {binary};
+  \draw[fill=blue!25] (0.00,0.00) rectangle (3.54,0.34);
+  \draw[fill=orange!35] (0.00,-0.34) rectangle (1.01,0.00);
+  \node[anchor=west] at (3.64,0.17) {20\,500};
+  \node[anchor=west] at (1.11,-0.17) {5\,826};
+  \node[anchor=east] at (-0.15,-1.05) {Protobuf};
+  \draw[fill=blue!25] (0.00,-1.05) rectangle (3.02,-0.71);
+  \draw[fill=orange!35] (0.00,-1.39) rectangle (1.00,-1.05);
+  \node[anchor=west] at (3.12,-0.88) {17\,500};
+  \node[anchor=west] at (1.10,-1.22) {5\,788};
+  \node[anchor=east] at (-0.15,-2.10) {DER};
+  \draw[fill=blue!25] (0.00,-2.10) rectangle (3.71,-1.76);
+  \draw[fill=orange!35] (0.00,-2.44) rectangle (1.03,-2.10);
+  \node[anchor=west] at (3.81,-1.93) {21\,500};
+  \node[anchor=west] at (1.13,-2.27) {5\,988};
+  \node[anchor=east] at (-0.15,-3.15) {JSON};
+  \draw[fill=blue!25] (0.00,-3.15) rectangle (9.07,-2.81);
+  \draw[fill=orange!35] (0.00,-3.49) rectangle (1.17,-3.15);
+  \node[anchor=west] at (9.17,-2.98) {52\,500};
+  \node[anchor=west] at (1.27,-3.32) {6\,755};
+  \node[anchor=east] at (-0.15,-4.20) {Java serialization};
+  \draw[fill=blue!25] (0.00,-4.20) rectangle (5.37,-3.86);
+  \draw[fill=orange!35] (0.00,-4.54) rectangle (1.14,-4.20);
+  \node[anchor=west] at (5.47,-4.03) {31\,112};
+  \node[anchor=west] at (1.24,-4.37) {6\,611};
+  \draw[fill=blue!25] (6.60,-3.60) rectangle (6.95,-3.35);
+  \node[anchor=west] at (7.05,-3.48) {as it is};
+  \draw[fill=orange!35] (6.60,-4.05) rectangle (6.95,-3.80);
+  \node[anchor=west] at (7.05,-3.93) {after \texttt{Deflater}};
+\end{tikzpicture}
+\end{figure}
+
+\gls{json} needs more than twice as many bytes as the binary format, because each order carries the names of its fields. But after compression the difference is only 16\,\% (Figure~\ref{fig:ch10-sizes}), because repeated names cost almost nothing then. So the size is seldom the reason for a binary format. (Compression has its own problem when secrets and foreign text are mixed; see Volume~1.) One order alone gets larger, not smaller.
+
+Protocol Buffers is the smallest here, although it also sends a number for each field. The reason is that small values take fewer bytes: a price of 320~cents needs two, and not four.
+
+Table~\ref{tab:ch10-formats} compares what matters more.
+
+\begin{table}[H]
+\caption{Common formats for messages}
+\label{tab:ch10-formats}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{2.5cm}>{\raggedright\arraybackslash}p{4.9cm}>{\raggedright\arraybackslash}p{5.3cm}}
+\hline
+\textbf{Format} & \textbf{Good} & \textbf{Know this} \\ \hline\hline
+JSON (RFC~8259) & every language, readable by people & large numbers, no bytes (use Base64), the same key twice \\ \hline
+CBOR (RFC~8949) & like JSON, but binary, with real bytes and large numbers & less known, not readable without a tool \\ \hline
+Protocol Buffers & small and fast, a schema that both sides share, made to change & needs a compiler and a library; a missing field is~0 (Section~\ref{sec:ch10-protobuf}) \\ \hline
+DER (ASN.1) & exactly one way to write each value, so it can be signed; used by all certificates & old and unusual notation \\ \hline
+Your own bytes & small, no library & you write the specification, the tests and all the readers \\ \hline
+Java serialization & nothing to write & only Java, and dangerous (Section~\ref{sec:ch10-serial}) \\ \hline
+\end{tabular}
+\end{table}
+
+\subsection{Protocol Buffers}
+\label{sec:ch10-protobuf}
+
+With \emph{Protocol Buffers}, often called Protobuf, you write down the fields once, in a file of its own: the \emph{schema}. A compiler, \texttt{protoc}, turns this file into classes for Java, Python, C++, Go and other languages. Nobody writes a reader by hand, so nobody can write it wrongly (Figure~\ref{fig:ch10-protoflow}).
+
+\begin{figure}[H]
+\caption{One schema gives both programs their classes}
+\label{fig:ch10-protoflow}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[ddata] (p) at (6,0) {\texttt{order.proto}\\the schema};
+  \node[dfn] (c) at (6,-1.5) {\texttt{protoc}};
+  \node[dkey] (j) at (1.6,-3.1) {\texttt{TeaOrder.java}\\in the Java program};
+  \node[dkey] (y) at (10.4,-3.1) {\texttt{order\_pb2.py}\\in the Python program};
+  \draw[->,thick] (p) -- (c);
+  \draw[->,thick] (c.west) -| (j.north);
+  \draw[->,thick] (c.east) -| (y.north);
+  \draw[<->,thick,green!45!black] (j.east) -- node[above] {\texttt{08 e9 07 10 c0 02 \ldots}} node[below] {only numbers and values, no names} (y.west);
+  \node[align=left,anchor=west,text=gray] at (-0.20,-0.75) {once, when you\\build the program};
+\end{tikzpicture}
+\end{figure}
+
+Listing~\ref{lst:ch10-orderproto} is the schema for our order. The numbers behind the names are not values. They are the numbers of the fields. The wire carries these numbers, and never the names.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The schema of an order}
+\label{lst:ch10-orderproto}
+\begin{minted}{protobuf}
+syntax = "proto3";
+
+option java_package = "com.net.ch10.pb";
+option java_multiple_files = true;
+
+// The order of the tea shop. The numbers go over the wire, the names do not.
+message TeaOrder {
+  uint32 id = 1;
+  uint32 cents = 2;
+  uint32 quantity = 3;
+  string tea = 4;
+}
+\end{minted}
+
+\paragraph{The bytes.} The format is small enough to write it by hand. It needs only two ideas. The first is the \emph{varint}, a number that takes only as many bytes as it needs. Each byte carries seven bits, and its top bit says whether another byte follows (Figure~\ref{fig:ch10-varint}).
+
+\begin{figure}[H]
+\caption{A varint has seven bits of the number in each byte, the lowest first}
+\label{fig:ch10-varint}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east] at (-0.20,0.00) {320 is};
+  \draw[fill=orange!25] (0.00,-0.25) rectangle (0.36,0.25);
+  \node[] at (0.18,0.00) {\texttt{0}};
+  \draw[fill=orange!25] (0.36,-0.25) rectangle (0.72,0.25);
+  \node[] at (0.54,0.00) {\texttt{0}};
+  \draw[fill=orange!25] (0.72,-0.25) rectangle (1.08,0.25);
+  \node[] at (0.90,0.00) {\texttt{0}};
+  \draw[fill=orange!25] (1.08,-0.25) rectangle (1.44,0.25);
+  \node[] at (1.26,0.00) {\texttt{0}};
+  \draw[fill=orange!25] (1.44,-0.25) rectangle (1.80,0.25);
+  \node[] at (1.62,0.00) {\texttt{0}};
+  \draw[fill=orange!25] (1.80,-0.25) rectangle (2.16,0.25);
+  \node[] at (1.98,0.00) {\texttt{1}};
+  \draw[fill=orange!25] (2.16,-0.25) rectangle (2.52,0.25);
+  \node[] at (2.34,0.00) {\texttt{0}};
+  \draw[fill=green!20] (2.52,-0.25) rectangle (2.88,0.25);
+  \node[] at (2.70,0.00) {\texttt{1}};
+  \draw[fill=green!20] (2.88,-0.25) rectangle (3.24,0.25);
+  \node[] at (3.06,0.00) {\texttt{0}};
+  \draw[fill=green!20] (3.24,-0.25) rectangle (3.60,0.25);
+  \node[] at (3.42,0.00) {\texttt{0}};
+  \draw[fill=green!20] (3.60,-0.25) rectangle (3.96,0.25);
+  \node[] at (3.78,0.00) {\texttt{0}};
+  \draw[fill=green!20] (3.96,-0.25) rectangle (4.32,0.25);
+  \node[] at (4.14,0.00) {\texttt{0}};
+  \draw[fill=green!20] (4.32,-0.25) rectangle (4.68,0.25);
+  \node[] at (4.50,0.00) {\texttt{0}};
+  \draw[fill=green!20] (4.68,-0.25) rectangle (5.04,0.25);
+  \node[] at (4.86,0.00) {\texttt{0}};
+  \node[anchor=east] at (-0.20,-1.50) {on the wire};
+  \draw[fill=gray!30] (0.00,-1.75) rectangle (0.36,-1.25);
+  \node[] at (0.18,-1.50) {\texttt{1}};
+  \draw[fill=green!20] (0.36,-1.75) rectangle (0.72,-1.25);
+  \node[] at (0.54,-1.50) {\texttt{1}};
+  \draw[fill=green!20] (0.72,-1.75) rectangle (1.08,-1.25);
+  \node[] at (0.90,-1.50) {\texttt{0}};
+  \draw[fill=green!20] (1.08,-1.75) rectangle (1.44,-1.25);
+  \node[] at (1.26,-1.50) {\texttt{0}};
+  \draw[fill=green!20] (1.44,-1.75) rectangle (1.80,-1.25);
+  \node[] at (1.62,-1.50) {\texttt{0}};
+  \draw[fill=green!20] (1.80,-1.75) rectangle (2.16,-1.25);
+  \node[] at (1.98,-1.50) {\texttt{0}};
+  \draw[fill=green!20] (2.16,-1.75) rectangle (2.52,-1.25);
+  \node[] at (2.34,-1.50) {\texttt{0}};
+  \draw[fill=green!20] (2.52,-1.75) rectangle (2.88,-1.25);
+  \node[] at (2.70,-1.50) {\texttt{0}};
+  \draw[fill=gray!30] (3.60,-1.75) rectangle (3.96,-1.25);
+  \node[] at (3.78,-1.50) {\texttt{0}};
+  \draw[fill=orange!25] (3.96,-1.75) rectangle (4.32,-1.25);
+  \node[] at (4.14,-1.50) {\texttt{0}};
+  \draw[fill=orange!25] (4.32,-1.75) rectangle (4.68,-1.25);
+  \node[] at (4.50,-1.50) {\texttt{0}};
+  \draw[fill=orange!25] (4.68,-1.75) rectangle (5.04,-1.25);
+  \node[] at (4.86,-1.50) {\texttt{0}};
+  \draw[fill=orange!25] (5.04,-1.75) rectangle (5.40,-1.25);
+  \node[] at (5.22,-1.50) {\texttt{0}};
+  \draw[fill=orange!25] (5.40,-1.75) rectangle (5.76,-1.25);
+  \node[] at (5.58,-1.50) {\texttt{0}};
+  \draw[fill=orange!25] (5.76,-1.75) rectangle (6.12,-1.25);
+  \node[] at (5.94,-1.50) {\texttt{1}};
+  \draw[fill=orange!25] (6.12,-1.75) rectangle (6.48,-1.25);
+  \node[] at (6.30,-1.50) {\texttt{0}};
+  \draw[->,thick] (3.78,-0.30) -- (1.70,-1.20);
+  \draw[->,thick] (1.26,-0.30) -- (5.10,-1.20);
+  \node[font=\small] at (1.44,-2.00) {\texttt{c0}};
+  \node[font=\small] at (5.04,-2.00) {\texttt{02}};
+  \node[anchor=west] at (7.00,-1.15) {\texttt{1}: more follows};
+  \node[anchor=west] at (7.00,-1.60) {\texttt{0}: the last byte};
+\end{tikzpicture}
+\end{figure}
+
+The second idea is the \emph{key} in front of each value. It holds the number of the field and a type of three bits. Type~0 is a varint. Type~2 means that a length follows, and then so many bytes. Listing~\ref{lst:ch10-protobytes} needs nothing more.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Protocol Buffers without a library}
+\label{lst:ch10-protobytes}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HexFormat;
+
+/** An order in the format of Protocol Buffers, written by hand. */
+public class ProtoBytes {
+
+    static final int VARINT = 0, LEN = 2;                    // two of the wire types
+
+    public static void main(String[] args) throws IOException {
+        for (long n : new long[] {1, 127, 128, 320, 4_294_967_295L}) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            varint(out, n);
+            System.out.printf("%10d  %s%n", n, hex(out.toByteArray()));
+        }
+        byte[] order = encode(new Order(1001, 320, 2, "Earl Grey"));
+        System.out.println("order       " + hex(order));
+        Files.write(Path.of("order.bin"), order);
+    }
+
+    static byte[] encode(Order o) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        number(out, 1, o.id());
+        number(out, 2, o.cents());
+        number(out, 3, o.quantity());
+        byte[] tea = o.tea().getBytes(StandardCharsets.UTF_8);
+        if (tea.length > 0) {
+            varint(out, 4 << 3 | LEN);
+            varint(out, tea.length);
+            out.writeBytes(tea);
+        }
+        return out.toByteArray();
+    }
+
+    static void number(ByteArrayOutputStream out, int field, long value) {
+        if (value != 0) {                                    // a zero is not sent
+            varint(out, field << 3 | VARINT);
+            varint(out, value);
+        }
+    }
+
+    /** Seven bits in each byte, the lowest first. The top bit says: more follows. */
+    static void varint(ByteArrayOutputStream out, long n) {
+        while (n > 127) {
+            out.write((int) (n & 0x7f | 0x80));
+            n >>>= 7;
+        }
+        out.write((int) n);
+    }
+
+    static String hex(byte[] bytes) {
+        return HexFormat.ofDelimiter(" ").formatHex(bytes);
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of ProtoBytes (Java 25.0.5.1)}
+\label{lst:ch10-protobytes-output}
+\begin{minted}[linenos=false]{text}
+         1  01
+       127  7f
+       128  80 01
+       320  c0 02
+4294967295  ff ff ff ff 0f
+order       08 e9 07 10 c0 02 18 02 22 09 45 61 72 6c 20 47 72 65 79
+\end{minted}
+\end{listing}
+
+\begin{figure}[H]
+\caption{The same order in Protocol Buffers: each value begins with a key (blue)}
+\label{fig:ch10-protobytes}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[fill=blue!30] (0.00,-0.30) rectangle (0.66,0.30);
+  \node[] at (0.33,0.00) {\texttt{08}};
+  \draw[fill=white] (0.66,-0.30) rectangle (1.32,0.30);
+  \node[] at (0.99,0.00) {\texttt{e9}};
+  \draw[fill=white] (1.32,-0.30) rectangle (1.98,0.30);
+  \node[] at (1.65,0.00) {\texttt{07}};
+  \draw[fill=blue!30] (1.98,-0.30) rectangle (2.64,0.30);
+  \node[] at (2.31,0.00) {\texttt{10}};
+  \draw[fill=white] (2.64,-0.30) rectangle (3.30,0.30);
+  \node[] at (2.97,0.00) {\texttt{c0}};
+  \draw[fill=white] (3.30,-0.30) rectangle (3.96,0.30);
+  \node[] at (3.63,0.00) {\texttt{02}};
+  \draw[fill=blue!30] (3.96,-0.30) rectangle (4.62,0.30);
+  \node[] at (4.29,0.00) {\texttt{18}};
+  \draw[fill=white] (4.62,-0.30) rectangle (5.28,0.30);
+  \node[] at (4.95,0.00) {\texttt{02}};
+  \draw[fill=blue!30] (5.28,-0.30) rectangle (5.94,0.30);
+  \node[] at (5.61,0.00) {\texttt{22}};
+  \draw[fill=yellow!30] (5.94,-0.30) rectangle (6.60,0.30);
+  \node[] at (6.27,0.00) {\texttt{09}};
+  \draw[fill=white] (6.60,-0.30) rectangle (7.26,0.30);
+  \node[] at (6.93,0.00) {\texttt{45}};
+  \draw[fill=white] (7.26,-0.30) rectangle (7.92,0.30);
+  \node[] at (7.59,0.00) {\texttt{61}};
+  \draw[fill=white] (7.92,-0.30) rectangle (8.58,0.30);
+  \node[] at (8.25,0.00) {\texttt{72}};
+  \draw[fill=white] (8.58,-0.30) rectangle (9.24,0.30);
+  \node[] at (8.91,0.00) {\texttt{6c}};
+  \draw[fill=white] (9.24,-0.30) rectangle (9.90,0.30);
+  \node[] at (9.57,0.00) {\texttt{20}};
+  \draw[fill=white] (9.90,-0.30) rectangle (10.56,0.30);
+  \node[] at (10.23,0.00) {\texttt{47}};
+  \draw[fill=white] (10.56,-0.30) rectangle (11.22,0.30);
+  \node[] at (10.89,0.00) {\texttt{72}};
+  \draw[fill=white] (11.22,-0.30) rectangle (11.88,0.30);
+  \node[] at (11.55,0.00) {\texttt{65}};
+  \draw[fill=white] (11.88,-0.30) rectangle (12.54,0.30);
+  \node[] at (12.21,0.00) {\texttt{79}};
+  \draw[decorate,decoration={brace,mirror},] (0.04,-0.38) -- node[below=3pt,align=center] {field 1\\1001} (1.94,-0.38);
+  \draw[decorate,decoration={brace,mirror},] (2.02,-0.38) -- node[below=3pt,align=center] {field 2\\320} (3.92,-0.38);
+  \draw[decorate,decoration={brace,mirror},] (4.00,-0.38) -- node[below=3pt,align=center] {field 3\\2} (5.24,-0.38);
+  \draw[decorate,decoration={brace,mirror},] (5.32,-0.38) -- node[below=3pt,align=center] {field 4, 9 bytes\\Earl Grey} (12.50,-0.38);
+  \node[anchor=east] at (1.90,-1.95) {the key \texttt{10} is};
+  \draw[fill=blue!15] (2.10,-2.20) rectangle (2.46,-1.70);
+  \node[] at (2.28,-1.95) {\texttt{0}};
+  \draw[fill=blue!15] (2.46,-2.20) rectangle (2.82,-1.70);
+  \node[] at (2.64,-1.95) {\texttt{0}};
+  \draw[fill=blue!15] (2.82,-2.20) rectangle (3.18,-1.70);
+  \node[] at (3.00,-1.95) {\texttt{0}};
+  \draw[fill=blue!15] (3.18,-2.20) rectangle (3.54,-1.70);
+  \node[] at (3.36,-1.95) {\texttt{1}};
+  \draw[fill=blue!15] (3.54,-2.20) rectangle (3.90,-1.70);
+  \node[] at (3.72,-1.95) {\texttt{0}};
+  \draw[fill=gray!20] (3.90,-2.20) rectangle (4.26,-1.70);
+  \node[] at (4.08,-1.95) {\texttt{0}};
+  \draw[fill=gray!20] (4.26,-2.20) rectangle (4.62,-1.70);
+  \node[] at (4.44,-1.95) {\texttt{0}};
+  \draw[fill=gray!20] (4.62,-2.20) rectangle (4.98,-1.70);
+  \node[] at (4.80,-1.95) {\texttt{0}};
+  \node[anchor=west] at (5.30,-1.95) {field 2, and type 0: a varint follows};
+\end{tikzpicture}
+\end{figure}
+
+The order needs 19~bytes (Figure~\ref{fig:ch10-protobytes}). Because of the type, a reader can jump over a field that it does not know. Section~\ref{sec:ch10-versions} builds the same thing step by step.
+
+Is our result correct? Listing~\ref{lst:ch10-protosession} asks the official tools. \texttt{protoc} can print a message even without the schema, but then it knows only the numbers of the fields. The names are not in the bytes. With the schema, it prints them too. Then Python reads the same file with the class that \texttt{protoc} made (Listing~\ref{lst:ch10-readorder}).
+
+\begin{listing}[H]
+\caption{Other programs read the bytes that we wrote by hand}
+\label{lst:ch10-protosession}
+\begin{minted}[linenos=false]{text}
+$ protoc --version
+libprotoc 37.1
+$ protoc --java_out=gen --python_out=. order.proto
+$ java com.net.ch10.ProtoBytes > numbers.txt
+$ protoc --decode_raw < order.bin
+1: 1001
+2: 320
+3: 2
+4: "Earl Grey"
+$ protoc --decode=TeaOrder order.proto < order.bin
+id: 1001
+cents: 320
+quantity: 2
+tea: "Earl Grey"
+$ python3 read_order.py < order.bin
+1001 320 2 Earl Grey
+\end{minted}
+\end{listing}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The whole reader in Python}
+\label{lst:ch10-readorder}
+\begin{minted}{python}
+"""Reads one order from the standard input. protoc made order_pb2."""
+import sys
+
+import order_pb2
+
+order = order_pb2.TeaOrder()
+order.ParseFromString(sys.stdin.buffer.read())
+print(order.id, order.cents, order.quantity, order.tea)
+\end{minted}
+
+\paragraph{The library, and its surprises.} In a real program, use the classes from \texttt{protoc}. Listing~\ref{lst:ch10-protoorder} writes an order with them. Then it reads five messages that are a little strange.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The generated classes in Java}
+\label{lst:ch10-protoorder}
+\begin{minted}{java}
+package com.net.ch10;
+
+import com.google.protobuf.InvalidProtocolBufferException;
+import com.net.ch10.pb.TeaOrder;
+import java.util.Arrays;
+import java.util.HexFormat;
+
+/** The classes that protoc made, and what they accept. */
+public class ProtoOrder {
+
+    public static void main(String[] args) throws InvalidProtocolBufferException {
+        TeaOrder order = TeaOrder.newBuilder()
+                .setId(1001).setCents(320).setQuantity(2).setTea("Earl Grey").build();
+        byte[] byHand = ProtoBytes.encode(new Order(1001, 320, 2, "Earl Grey"));
+        System.out.println("same bytes as by hand: "
+                + Arrays.equals(order.toByteArray(), byHand));
+
+        byte[] large = ProtoBytes.encode(new Order(1, 3_000_000_000L, 1, "tea"));
+        int cents = TeaOrder.parseFrom(large).getCents();
+        System.out.println("3000000000 cents: " + cents + ", or "
+                + Integer.toUnsignedLong(cents));
+
+        read("cents twice", "08 e9 07 10 c0 02 10 05");
+        read("field 5 is unknown", "08 e9 07 10 c0 02 2a 02 68 69");
+        read("no cents", "08 e9 07");
+        read("no bytes at all", "");
+        read("cut off", "08 e9 07 10 c0");
+    }
+
+    static void read(String name, String hex) {
+        byte[] bytes = HexFormat.ofDelimiter(" ").parseHex(hex);
+        try {
+            TeaOrder o = TeaOrder.parseFrom(bytes);
+            System.out.printf("%-18s  id %d, cents %d, written again: %s%n", name,
+                    o.getId(), o.getCents(), ProtoBytes.hex(o.toByteArray()));
+        } catch (InvalidProtocolBufferException e) {
+            System.out.printf("%-18s  refused%n", name);
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of ProtoOrder (Java 25.0.5.1, protobuf-java 4.37.1)}
+\label{lst:ch10-protoorder-output}
+\begin{minted}[linenos=false]{text}
+same bytes as by hand: true
+3000000000 cents: -1294967296, or 3000000000
+cents twice         id 1001, cents 5, written again: 08 e9 07 10 05
+field 5 is unknown  id 1001, cents 320, written again: 08 e9 07 10 c0 02 2a 02 68 69
+no cents            id 1001, cents 0, written again: 08 e9 07
+no bytes at all     id 0, cents 0, written again: 
+cut off             refused
+\end{minted}
+\end{listing}
+
+\begin{itemize}
+    \item \textbf{The numbers are unsigned, but Java's \texttt{int} is not.} A \texttt{uint32} becomes an \texttt{int} in Java, so a large price is negative. This is the mistake of Section~\ref{sec:ch10-numbers} again. The library does not protect you from it.
+    \item \textbf{A field that comes twice is no error.} The last value wins. That is dangerous if another program takes the first one (Section~\ref{sec:ch10-security}).
+    \item \textbf{An unknown field is kept,} and written again. So an old program in the middle does not destroy the fields of a new one. But there is no ``must know'': the old program never refuses the message.
+    \item \textbf{A missing field is~0.} You cannot see whether the sender wrote a zero or forgot the price. Even no bytes at all are a correct order. If the difference matters, write \texttt{optional} in front of the field, and Java gets a method \texttt{hasCents()}.
+    \item \textbf{A message does not know where it ends.} One that is cut inside a field is refused. One that is cut \emph{between} two fields is accepted: ``no cents'' is the start of a longer order. On a socket, send the length first, and set a maximum (Section~\ref{sec:ch4-framing}).
+\end{itemize}
+
+So the schema says how to read the bytes, but not whether the order makes sense. \textbf{Check the values yourself} after reading: is there an order number, and is the price more than zero?
+
+If you change the schema, follow the rules of Section~\ref{sec:ch10-versions}. When you remove a field, write \mbox{\texttt{reserved 3;}} in its place. Then \texttt{protoc} stops everybody who wants to use the number again.
+
+\subsection{A Signature that Another Language Can Check}
+\label{sec:ch10-signed}
+
+Signatures make one property of a format important. Take this order in \gls{json}, and the same order after another program has read it and written it again:
+
+\begin{minted}[linenos=false]{json}
+{"id":1001,"cents":320}
+{"cents":320,"id":1001}
+\end{minted}
+
+The meaning is the same, but the bytes are not, and the signature is broken. There are two ways out:
+\begin{itemize}
+    \item \textbf{Sign the bytes that you send, and keep them.} The receiver checks the signature over exactly the bytes that arrived, \emph{before} it reads them. This works with each format.
+    \item \textbf{Use a format with one spelling only.} \gls{der} is one: for each value there is exactly one correct sequence of bytes. For \gls{json}, \gls{rfc}~8785 defines such a spelling. Protocol Buffers has none: its documentation warns that the same message can become other bytes with another version of the library.
+\end{itemize}
+
+The \gls{jdk} can sign with Ed25519, but it has no public classes for \gls{der}. \gls{bc} has both. Listing~\ref{lst:ch10-signedorder} writes three files: the order, the signature and the public key (Figure~\ref{fig:ch10-sign}). The key is created new each time, because this is only a demonstration.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{An order signed with Bouncy Castle}
+\label{lst:ch10-signedorder}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.SecureRandom;
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
+import org.bouncycastle.crypto.signers.Ed25519Signer;
+import org.bouncycastle.crypto.util.SubjectPublicKeyInfoFactory;
+
+/** Writes a signed order that a program in another language can check. */
+public class SignedOrder {
+
+    public static void main(String[] args) throws Exception {
+        Path folder = Path.of(args.length > 0 ? args[0] : ".");
+        byte[] order = Sizes.der(new Order(1001, 320, 2, "Earl Grey"));
+
+        Ed25519PrivateKeyParameters key =
+                new Ed25519PrivateKeyParameters(new SecureRandom());
+        Ed25519Signer signer = new Ed25519Signer();
+        signer.init(true, key);
+        signer.update(order, 0, order.length);
+
+        Files.write(folder.resolve("order.der"), order);
+        Files.write(folder.resolve("order.sig"), signer.generateSignature());
+        Files.write(folder.resolve("shop.pub"), SubjectPublicKeyInfoFactory
+                .createSubjectPublicKeyInfo(key.generatePublicKey()).getEncoded());
+        System.out.println("order.der has " + order.length + " bytes");
+    }
+}
+\end{minted}
+
+\begin{figure}[H]
+\caption{Java signs, and OpenSSL checks: both see the same bytes}
+\label{fig:ch10-sign}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn] (s) at (0,0) {SignedOrder\\Java, Bouncy Castle};
+  \node[dkey] (o) at (11.0,0) {OpenSSL};
+  \node[ddata] (f0) at (5.4,1.00) {order.der};
+  \draw[->,thick] (s.east) -- (f0.west);
+  \draw[->,thick] (f0.east) -- (o.west);
+  \node[ddata] (f1) at (5.4,0.00) {order.sig};
+  \draw[->,thick] (s.east) -- (f1.west);
+  \draw[->,thick] (f1.east) -- (o.west);
+  \node[dgray] (f2) at (5.4,-1.00) {shop.pub};
+  \draw[->,thick] (s.east) -- (f2.west);
+  \draw[->,thick] (f2.east) -- (o.west);
+  \node[text=green!45!black] at (11.00,-0.75) {verified, or not};
+\end{tikzpicture}
+\end{figure}
+
+\texttt{Sizes.der} made the bytes of the order. Figure~\ref{fig:ch10-der} shows them. No field names are sent, but each value has a tag and a length, as in Section~\ref{sec:ch4-framing}.
+
+\begin{figure}[H]
+\caption{The order in DER: each value says what it is and how long it is}
+\label{fig:ch10-der}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[fill=gray!30] (0.00,-0.30) rectangle (0.57,0.30);
+  \node[] at (0.28,0.00) {\texttt{30}};
+  \draw[fill=gray!15] (0.57,-0.30) rectangle (1.14,0.30);
+  \node[] at (0.85,0.00) {\texttt{16}};
+  \draw[fill=blue!30] (1.14,-0.30) rectangle (1.71,0.30);
+  \node[] at (1.42,0.00) {\texttt{02}};
+  \draw[fill=blue!10] (1.71,-0.30) rectangle (2.28,0.30);
+  \node[] at (1.99,0.00) {\texttt{02}};
+  \draw[fill=white] (2.28,-0.30) rectangle (2.85,0.30);
+  \node[] at (2.56,0.00) {\texttt{03}};
+  \draw[fill=white] (2.85,-0.30) rectangle (3.42,0.30);
+  \node[] at (3.13,0.00) {\texttt{e9}};
+  \draw[fill=blue!30] (3.42,-0.30) rectangle (3.99,0.30);
+  \node[] at (3.70,0.00) {\texttt{02}};
+  \draw[fill=blue!10] (3.99,-0.30) rectangle (4.56,0.30);
+  \node[] at (4.27,0.00) {\texttt{02}};
+  \draw[fill=white] (4.56,-0.30) rectangle (5.13,0.30);
+  \node[] at (4.84,0.00) {\texttt{01}};
+  \draw[fill=white] (5.13,-0.30) rectangle (5.70,0.30);
+  \node[] at (5.41,0.00) {\texttt{40}};
+  \draw[fill=blue!30] (5.70,-0.30) rectangle (6.27,0.30);
+  \node[] at (5.98,0.00) {\texttt{02}};
+  \draw[fill=blue!10] (6.27,-0.30) rectangle (6.84,0.30);
+  \node[] at (6.55,0.00) {\texttt{01}};
+  \draw[fill=white] (6.84,-0.30) rectangle (7.41,0.30);
+  \node[] at (7.12,0.00) {\texttt{02}};
+  \draw[fill=green!35] (7.41,-0.30) rectangle (7.98,0.30);
+  \node[] at (7.69,0.00) {\texttt{0c}};
+  \draw[fill=green!12] (7.98,-0.30) rectangle (8.55,0.30);
+  \node[] at (8.26,0.00) {\texttt{09}};
+  \draw[fill=white] (8.55,-0.30) rectangle (9.12,0.30);
+  \node[] at (8.83,0.00) {\texttt{45}};
+  \draw[fill=white] (9.12,-0.30) rectangle (9.69,0.30);
+  \node[] at (9.40,0.00) {\texttt{61}};
+  \draw[fill=white] (9.69,-0.30) rectangle (10.26,0.30);
+  \node[] at (9.97,0.00) {\texttt{72}};
+  \draw[fill=white] (10.26,-0.30) rectangle (10.83,0.30);
+  \node[] at (10.54,0.00) {\texttt{6c}};
+  \draw[fill=white] (10.83,-0.30) rectangle (11.40,0.30);
+  \node[] at (11.11,0.00) {\texttt{20}};
+  \draw[fill=white] (11.40,-0.30) rectangle (11.97,0.30);
+  \node[] at (11.68,0.00) {\texttt{47}};
+  \draw[fill=white] (11.97,-0.30) rectangle (12.54,0.30);
+  \node[] at (12.25,0.00) {\texttt{72}};
+  \draw[fill=white] (12.54,-0.30) rectangle (13.11,0.30);
+  \node[] at (12.82,0.00) {\texttt{65}};
+  \draw[fill=white] (13.11,-0.30) rectangle (13.68,0.30);
+  \node[] at (13.39,0.00) {\texttt{79}};
+  \draw[decorate,decoration={brace,mirror},] (0.04,-0.38) -- node[below=3pt,align=center] {list of\\22 bytes} (1.10,-0.38);
+  \draw[decorate,decoration={brace,mirror},] (1.18,-0.38) -- node[below=3pt,align=center] {number\\1001} (3.38,-0.38);
+  \draw[decorate,decoration={brace,mirror},] (3.46,-0.38) -- node[below=3pt,align=center] {number\\320} (5.66,-0.38);
+  \draw[decorate,decoration={brace,mirror},] (5.74,-0.38) -- node[below=3pt,align=center] {number\\2} (7.37,-0.38);
+  \draw[decorate,decoration={brace,mirror},] (7.45,-0.38) -- node[below=3pt,align=center] {UTF-8 text, 9 bytes\\Earl Grey} (13.64,-0.38);
+\end{tikzpicture}
+\end{figure}
+
+OpenSSL is written in C, and it knows nothing about our program. Listing~\ref{lst:ch10-openssl} shows that it can still read the order and check the signature. Then we change two letters in the name, and the check fails.
+
+The numbers in the output are hexadecimal: \texttt{03E9} is 1001, and \texttt{0140} is 320. Both programs follow public standards, \gls{der} and \gls{rfc}~8032, and this is why they agree without knowing each other.
+
+\begin{listing}[H]
+\caption{OpenSSL reads the order and checks the signature}
+\label{lst:ch10-openssl}
+\begin{minted}[linenos=false]{text}
+$ java com.net.ch10.SignedOrder .
+order.der has 24 bytes
+$ openssl asn1parse -inform DER -in order.der
+    0:d=0  hl=2 l=  22 cons: SEQUENCE
+    2:d=1  hl=2 l=   2 prim: INTEGER           :03E9
+    6:d=1  hl=2 l=   2 prim: INTEGER           :0140
+   10:d=1  hl=2 l=   1 prim: INTEGER           :02
+   13:d=1  hl=2 l=   9 prim: UTF8STRING        :Earl Grey
+$ openssl pkeyutl -verify -pubin -inkey shop.pub \
+      -rawin -in order.der -sigfile order.sig
+Signature Verified Successfully
+$ LC_ALL=C sed 's/Earl/Eagl/' order.der > other.der
+$ openssl pkeyutl -verify -pubin -inkey shop.pub \
+      -rawin -in other.der -sigfile order.sig
+Signature Verification Failure
+\end{minted}
+\end{listing}
+
+\section{Changing a Format}
+\label{sec:ch10-versions}
+
+A format lives longer than the program that invented it. One day, the shop wants to send more. But you cannot change all programs in the same second. For some time, old and new ones talk to each other.
+
+\subsection{The Silent Accident}
+
+The first idea is to put the new field where it looks nice. Listing~\ref{lst:ch10-silentchange} puts a new byte, the priority, before the name. The old reader is not changed.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A new field in the middle}
+\label{lst:ch10-silentchange}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+
+/** A new field in the middle, and an old reader that does not know it. */
+public class SilentChange {
+
+    public static void main(String[] args) throws IOException {
+        ByteArrayOutputStream wire = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(wire);
+        writeNew(out, 1001, 320, 3, "tea");
+        writeNew(out, 1002, 410, 1, "Assam");
+
+        DataInputStream in = new DataInputStream(
+                new ByteArrayInputStream(wire.toByteArray()));
+        try {
+            while (in.available() > 0) {
+                System.out.println("old reader: " + readOld(in));
+            }
+        } catch (IOException e) {
+            System.out.println("old reader: " + e);
+        }
+    }
+
+    /** The new version has one more byte, the priority, before the name. */
+    static void writeNew(DataOutputStream out, int id, int cents, int priority,
+            String tea) throws IOException {
+        byte[] name = tea.getBytes(StandardCharsets.UTF_8);
+        out.writeInt(id);
+        out.writeInt(cents);
+        out.writeByte(priority);
+        out.writeByte(name.length);
+        out.write(name);
+    }
+
+    static String readOld(DataInputStream in) throws IOException {
+        int id = in.readInt();
+        int cents = in.readInt();
+        byte[] name = in.readNBytes(in.readUnsignedByte());
+        return "id " + id + ", cents " + cents + ", tea \""
+                + WrongCharset.ascii(new String(name, StandardCharsets.UTF_8))
+                        .replaceAll("\\p{Cntrl}", "?") + "\"";
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of SilentChange (Java 25.0.5.1)}
+\label{lst:ch10-silentchange-output}
+\begin{minted}[linenos=false]{text}
+old reader: id 1001, cents 320, tea "?te"
+old reader: id 1627389955, cents -369098751, tea "??Assam"
+\end{minted}
+\end{listing}
+
+\begin{figure}[H]
+\caption{One new byte, and from there on the old reader reads everything in the wrong place}
+\label{fig:ch10-silent}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[fill=blue!15] (0.00,-0.30) rectangle (0.63,0.30);
+  \node[] at (0.32,0.00) {\texttt{00}};
+  \draw[fill=blue!15] (0.63,-0.30) rectangle (1.26,0.30);
+  \node[] at (0.95,0.00) {\texttt{00}};
+  \draw[fill=blue!15] (1.26,-0.30) rectangle (1.89,0.30);
+  \node[] at (1.57,0.00) {\texttt{03}};
+  \draw[fill=blue!15] (1.89,-0.30) rectangle (2.52,0.30);
+  \node[] at (2.21,0.00) {\texttt{e9}};
+  \draw[fill=blue!28] (2.52,-0.30) rectangle (3.15,0.30);
+  \node[] at (2.83,0.00) {\texttt{00}};
+  \draw[fill=blue!28] (3.15,-0.30) rectangle (3.78,0.30);
+  \node[] at (3.46,0.00) {\texttt{00}};
+  \draw[fill=blue!28] (3.78,-0.30) rectangle (4.41,0.30);
+  \node[] at (4.09,0.00) {\texttt{01}};
+  \draw[fill=blue!28] (4.41,-0.30) rectangle (5.04,0.30);
+  \node[] at (4.72,0.00) {\texttt{40}};
+  \draw[fill=red!30] (5.04,-0.30) rectangle (5.67,0.30);
+  \node[] at (5.36,0.00) {\texttt{03}};
+  \draw[fill=orange!25] (5.67,-0.30) rectangle (6.30,0.30);
+  \node[] at (5.99,0.00) {\texttt{03}};
+  \draw[fill=green!20] (6.30,-0.30) rectangle (6.93,0.30);
+  \node[] at (6.62,0.00) {\texttt{74}};
+  \draw[fill=green!20] (6.93,-0.30) rectangle (7.56,0.30);
+  \node[] at (7.25,0.00) {\texttt{65}};
+  \draw[fill=green!20] (7.56,-0.30) rectangle (8.19,0.30);
+  \node[] at (7.88,0.00) {\texttt{61}};
+  \draw[fill=blue!15] (8.19,-0.30) rectangle (8.82,0.30);
+  \node[] at (8.51,0.00) {\texttt{00}};
+  \draw[fill=blue!15] (8.82,-0.30) rectangle (9.45,0.30);
+  \node[] at (9.13,0.00) {\texttt{00}};
+  \draw[fill=blue!15] (9.45,-0.30) rectangle (10.08,0.30);
+  \node[] at (9.77,0.00) {\texttt{03}};
+  \draw[fill=blue!15] (10.08,-0.30) rectangle (10.71,0.30);
+  \node[] at (10.39,0.00) {\texttt{ea}};
+  \draw[fill=blue!28] (10.71,-0.30) rectangle (11.34,0.30);
+  \node[] at (11.03,0.00) {\texttt{00}};
+  \draw[fill=blue!28] (11.34,-0.30) rectangle (11.97,0.30);
+  \node[] at (11.65,0.00) {\texttt{00}};
+  \draw[fill=blue!28] (11.97,-0.30) rectangle (12.60,0.30);
+  \node[] at (12.29,0.00) {\texttt{01}};
+  \draw[fill=blue!28] (12.60,-0.30) rectangle (13.23,0.30);
+  \node[] at (12.92,0.00) {\texttt{9a}};
+  \draw[decorate,decoration={brace},green!45!black] (0.04,0.38) -- node[above=3pt,align=center] {1001} (2.48,0.38);
+  \draw[decorate,decoration={brace},green!45!black] (2.56,0.38) -- node[above=3pt,align=center] {320} (5.00,0.38);
+  \draw[decorate,decoration={brace},green!45!black] (5.08,0.38) -- node[above=3pt,align=center] {3} (5.63,0.38);
+  \draw[decorate,decoration={brace},green!45!black] (5.71,0.38) -- node[above=3pt,align=center] {3} (6.26,0.38);
+  \draw[decorate,decoration={brace},green!45!black] (6.34,0.38) -- node[above=3pt,align=center] {tea} (8.15,0.38);
+  \draw[decorate,decoration={brace},green!45!black] (8.23,0.38) -- node[above=3pt,align=center] {1002} (10.67,0.38);
+  \draw[decorate,decoration={brace},green!45!black] (10.75,0.38) -- node[above=3pt,align=center] {410} (13.19,0.38);
+  \draw[decorate,decoration={brace,mirror},red!70!black] (0.04,-0.38) -- node[below=3pt,align=center] {1001} (2.48,-0.38);
+  \draw[decorate,decoration={brace,mirror},red!70!black] (2.56,-0.38) -- node[below=3pt,align=center] {320} (5.00,-0.38);
+  \draw[decorate,decoration={brace,mirror},red!70!black] (5.08,-0.38) -- node[below=3pt,align=center] {3} (5.63,-0.38);
+  \draw[decorate,decoration={brace,mirror},red!70!black] (5.71,-0.38) -- node[below=3pt,align=center] {\texttt{?te}} (7.52,-0.38);
+  \draw[decorate,decoration={brace,mirror},red!70!black] (7.60,-0.38) -- node[below=3pt,align=center] {1\,627\,389\,955} (10.04,-0.38);
+  \draw[decorate,decoration={brace,mirror},red!70!black] (10.12,-0.38) -- node[below=3pt,align=center] {$-369\,098\,751$} (12.56,-0.38);
+  \node[anchor=east,text=green!45!black] at (-0.15,0.65) {new writer};
+  \node[anchor=east,text=red!70!black] at (-0.15,-0.70) {old reader};
+  \node[text=red!70!black] at (5.36,1.50) {the new byte: priority};
+  \draw[->,thick,red!70!black] (5.36,1.32) -- (5.36,1.00);
+\end{tikzpicture}
+\end{figure}
+
+There is no exception. The old reader takes the priority~3 for the length of the name (Figure~\ref{fig:ch10-silent}). It then stops three bytes later, in the middle of the name, and takes the rest for the next order. This one has an order number of 1.6~billion and a negative price. All later messages are lost too, until somebody closes the connection.
+
+Our format from Section~\ref{sec:ch10-binary} has two protections against this. The version says ``I am different'', and the length in front keeps an error inside one message. It is still not enough: each small change would need a new version, and an old reader could then read nothing at all.
+
+\subsection{Fields that a Reader May Skip}
+
+Figure~\ref{fig:ch10-matrix} shows what we really want.
+
+\begin{figure}[H]
+\caption{Four pairs that meet while a new version is rolled out}
+\label{fig:ch10-matrix}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=base,font=\small\bfseries] at (4.30,0.95) {old message};
+  \node[anchor=base,font=\small\bfseries] at (9.40,0.95) {new message};
+  \node[font=\small\bfseries] at (0.60,0.00) {old reader};
+  \node[font=\small\bfseries] at (0.60,-1.35) {new reader};
+  \node[ddata,minimum width=4.6cm,minimum height=1.05cm] at (4.30,0.00) {works, of course};
+  \node[dout,minimum width=4.6cm,minimum height=1.05cm] at (9.40,0.00) {must skip what is new\\(forward compatible)};
+  \node[dkey,minimum width=4.6cm,minimum height=1.05cm] at (4.30,-1.35) {must live without it\\(backward compatible)};
+  \node[ddata,minimum width=4.6cm,minimum height=1.05cm] at (9.40,-1.35) {works, of course};
+\end{tikzpicture}
+\end{figure}
+
+For this, each field needs its own number and its own length. A reader that does not know a number looks at the length and jumps over the field (Figure~\ref{fig:ch10-fields}).
+
+\begin{figure}[H]
+\caption{The length lets an old reader jump over a field that it does not know}
+\label{fig:ch10-fields}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[fill=blue!15] (0.00,-0.30) rectangle (0.52,0.30);
+  \node[] at (0.26,0.00) {\texttt{01}};
+  \draw[fill=yellow!30] (0.52,-0.30) rectangle (1.04,0.30);
+  \node[] at (0.78,0.00) {\texttt{04}};
+  \draw[fill=white] (1.04,-0.30) rectangle (1.56,0.30);
+  \node[] at (1.30,0.00) {\texttt{1}};
+  \draw[fill=white] (1.56,-0.30) rectangle (2.08,0.30);
+  \node[] at (1.82,0.00) {\texttt{0}};
+  \draw[fill=white] (2.08,-0.30) rectangle (2.60,0.30);
+  \node[] at (2.34,0.00) {\texttt{0}};
+  \draw[fill=white] (2.60,-0.30) rectangle (3.12,0.30);
+  \node[] at (2.86,0.00) {\texttt{2}};
+  \draw[decorate,decoration={brace,mirror},] (0.04,-0.38) -- node[below=3pt,align=center] {order number} (3.08,-0.38);
+  \draw[fill=blue!15] (3.57,-0.30) rectangle (4.09,0.30);
+  \node[] at (3.83,0.00) {\texttt{02}};
+  \draw[fill=yellow!30] (4.09,-0.30) rectangle (4.61,0.30);
+  \node[] at (4.35,0.00) {\texttt{03}};
+  \draw[fill=white] (4.61,-0.30) rectangle (5.13,0.30);
+  \node[] at (4.87,0.00) {\texttt{3}};
+  \draw[fill=white] (5.13,-0.30) rectangle (5.65,0.30);
+  \node[] at (5.39,0.00) {\texttt{2}};
+  \draw[fill=white] (5.65,-0.30) rectangle (6.17,0.30);
+  \node[] at (5.91,0.00) {\texttt{0}};
+  \draw[decorate,decoration={brace,mirror},] (3.61,-0.38) -- node[below=3pt,align=center] {cents} (6.13,-0.38);
+  \draw[fill=orange!30] (6.62,-0.30) rectangle (7.14,0.30);
+  \node[] at (6.88,0.00) {\texttt{04}};
+  \draw[fill=yellow!30] (7.14,-0.30) rectangle (7.66,0.30);
+  \node[] at (7.40,0.00) {\texttt{08}};
+  \draw[fill=white] (7.66,-0.30) rectangle (8.18,0.30);
+  \node[] at (7.92,0.00) {\texttt{n}};
+  \draw[fill=white] (8.18,-0.30) rectangle (8.70,0.30);
+  \node[] at (8.44,0.00) {\texttt{o}};
+  \draw[fill=white] (8.70,-0.30) rectangle (9.22,0.30);
+  \node[] at (8.96,0.00) {\texttt{~}};
+  \draw[fill=white] (9.22,-0.30) rectangle (9.74,0.30);
+  \node[] at (9.48,0.00) {\texttt{s}};
+  \draw[fill=white] (9.74,-0.30) rectangle (10.26,0.30);
+  \node[] at (10.00,0.00) {\texttt{u}};
+  \draw[fill=white] (10.26,-0.30) rectangle (10.78,0.30);
+  \node[] at (10.52,0.00) {\texttt{g}};
+  \draw[fill=white] (10.78,-0.30) rectangle (11.30,0.30);
+  \node[] at (11.04,0.00) {\texttt{a}};
+  \draw[fill=white] (11.30,-0.30) rectangle (11.82,0.30);
+  \node[] at (11.56,0.00) {\texttt{r}};
+  \draw[decorate,decoration={brace,mirror},] (6.66,-0.38) -- node[below=3pt,align=center] {note: unknown} (11.78,-0.38);
+  \draw[->,thick,red!70!black] (6.88,.35) .. controls +(0.2,.65) and +(-.2,.65) .. (11.85,.35);
+  \node[text=red!70!black] at (9.37,1.05) {jump over 8 bytes};
+  \node[anchor=center] at (1.00,1.05) {\colorbox{blue!15}{number}\ \colorbox{yellow!30}{length}\ value};
+\end{tikzpicture}
+\end{figure}
+
+But some new fields must not be ignored. Suppose that a new version can send prices in yen. An old reader that skips the currency takes 320~yen for 320~euro cents. So the format needs a second kind of field: ``if you do not know this, do not go on''. Listing~\ref{lst:ch10-fields} uses the highest bit of the number for it.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Fields with a number, a length and a value}
+\label{lst:ch10-fields}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.io.ByteArrayOutputStream;
+import java.net.ProtocolException;
+import java.nio.BufferUnderflowException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+
+/** Messages made of fields: number, length, value. New fields can be added. */
+public class Fields {
+
+    static final int ID = 1, CENTS = 2, TEA = 3;             // version 1
+    static final int NOTE = 4;                               // new, can be ignored
+    static final int CURRENCY = 0x80 | 5;                    // new, must be known
+    static final int MUST_KNOW = 0x80;
+
+    static final Set<Integer> OLD = Set.of(ID, CENTS, TEA);
+    static final Set<Integer> NEW = Set.of(ID, CENTS, TEA, NOTE, CURRENCY);
+
+    public static void main(String[] args) {
+        byte[] plain = write(Map.of(ID, "1001", CENTS, "320", TEA, "Assam"));
+        byte[] note = write(Map.of(ID, "1002", CENTS, "320", TEA, "Assam",
+                NOTE, "no sugar"));
+        byte[] yen = write(Map.of(ID, "1003", CENTS, "320", TEA, "Assam",
+                CURRENCY, "JPY"));
+        show("old message, new reader", plain, NEW);
+        show("with a note, new reader", note, NEW);
+        show("with a note, old reader", note, OLD);
+        show("in yen, new reader", yen, NEW);
+        show("in yen, old reader", yen, OLD);
+        show("cut off", Arrays.copyOf(plain, 9), NEW);
+    }
+
+    static byte[] write(Map<Integer, String> fields) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        new TreeMap<>(fields).forEach((number, text) -> {
+            byte[] value = text.getBytes(StandardCharsets.UTF_8);
+            out.write(number);
+            out.write(value.length);                             // at most 255
+            out.writeBytes(value);
+        });
+        return out.toByteArray();
+    }
+
+    static Map<Integer, String> read(byte[] message, Set<Integer> known)
+            throws ProtocolException {
+        Map<Integer, String> fields = new TreeMap<>();
+        ByteBuffer b = ByteBuffer.wrap(message);
+        try {
+            while (b.hasRemaining()) {
+                int number = b.get() & 0xff;
+                byte[] value = new byte[b.get() & 0xff];
+                b.get(value);
+                if (known.contains(number)) {
+                    String text = new String(value, StandardCharsets.UTF_8);
+                    if (fields.put(number, text) != null) {
+                        throw new ProtocolException("field " + number + " twice");
+                    }
+                } else if ((number & MUST_KNOW) != 0) {
+                    throw new ProtocolException("unknown field " + number);
+                }                                                // else: skip it
+            }
+        } catch (BufferUnderflowException e) {
+            throw new ProtocolException("message is cut off");
+        }
+        return fields;
+    }
+
+    static void show(String what, byte[] message, Set<Integer> known) {
+        String result;
+        try {
+            result = read(message, known).toString();
+        } catch (ProtocolException e) {
+            result = "refused: " + e.getMessage();
+        }
+        System.out.printf("%-24s %s%n", what, result);
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of Fields (Java 25.0.5.1)}
+\label{lst:ch10-fields-output}
+\begin{minted}[linenos=false]{text}
+old message, new reader  {1=1001, 2=320, 3=Assam}
+with a note, new reader  {1=1002, 2=320, 3=Assam, 4=no sugar}
+with a note, old reader  {1=1002, 2=320, 3=Assam}
+in yen, new reader       {1=1003, 2=320, 3=Assam, 133=JPY}
+in yen, old reader       refused: unknown field 133
+cut off                  refused: message is cut off
+\end{minted}
+\end{listing}
+
+\begin{enumerate}
+    \item \texttt{write} puts the fields one after the other. The values are texts here, to keep the program short.
+    \item \texttt{read} takes a number and a length, and always moves over the value. Then it decides: known, unknown but harmless, or unknown and important.
+    \item A field that comes twice is an error, and so is a message that ends too early. Section~\ref{sec:ch10-security} shows why the first one matters.
+\end{enumerate}
+
+In Listing~\ref{lst:ch10-fields-output}, the old reader sells the tea without sugar and knows nothing about the note. That is acceptable. The order in yen is refused, and that is right too.
+
+Protocol Buffers and the extensions of \gls{tls} and X.509 certificates work in this way. X.509 also has the bit for ``must know'': it is called \emph{critical}. The rules for changes are the same everywhere:
+\begin{itemize}
+    \item \textbf{Never use a number again,} even if the old field is gone. Some old program still sends it.
+    \item \textbf{Never change the meaning or the unit of a field.} Take a new number.
+    \item \textbf{A new field must be optional.} Old writers do not send it, so the reader needs a sensible value without it.
+    \item \textbf{Test today that readers skip unknown fields.} Send one on purpose. A rule that nobody uses is forgotten: some \gls{tls} servers refused each unknown extension, and nobody noticed until a new one was needed. Browsers now send random unknown values all the time, so that such mistakes are found early. This trick is called GREASE (\gls{rfc}~8701).
+\end{itemize}
+
+The order of the steps matters as well. Figure~\ref{fig:ch10-rollout} shows it.
+
+\begin{figure}[H]
+\caption{First the readers, then the writers, and the old version goes last}
+\label{fig:ch10-rollout}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[->,thick] (0.00,-2.45) -- (13.20,-2.45);
+  \node[] at (13.00,-2.72) {time};
+  \draw[dashed,thick,blue!70!black] (3.60,0.65) -- (3.60,-2.45);
+  \node[text=blue!70!black,font=\small\bfseries] at (3.60,0.85) {1.};
+  \draw[dashed,thick,blue!70!black] (7.20,0.65) -- (7.20,-2.45);
+  \node[text=blue!70!black,font=\small\bfseries] at (7.20,0.85) {2.};
+  \draw[dashed,thick,blue!70!black] (10.80,0.65) -- (10.80,-2.45);
+  \node[text=blue!70!black,font=\small\bfseries] at (10.80,0.85) {3.};
+  \node[anchor=east] at (-0.15,0.00) {readers};
+  \draw[fill=gray!20] (0.00,-0.27) rectangle (3.60,0.27);
+  \node[] at (1.80,0.00) {know version 1};
+  \draw[fill=green!20] (3.60,-0.27) rectangle (13.00,0.27);
+  \node[] at (8.30,0.00) {know versions 1 and 2};
+  \node[anchor=east] at (-0.15,-0.85) {writers};
+  \draw[fill=gray!20] (0.00,-1.12) rectangle (7.20,-0.58);
+  \node[] at (3.60,-0.85) {write version 1};
+  \draw[fill=blue!15] (7.20,-1.12) rectangle (13.00,-0.58);
+  \node[] at (10.10,-0.85) {write version 2};
+  \node[anchor=east] at (-0.15,-1.70) {version 1};
+  \draw[fill=yellow!25] (0.00,-1.97) rectangle (10.80,-1.43);
+  \node[] at (5.40,-1.70) {is still understood};
+\end{tikzpicture}
+\end{figure}
+
+First, all readers learn the new version (1). Only then do the writers begin to use it (2). When no old message comes any more, the old version can go (3). To know this moment, count the old messages in your log (Section~\ref{sec:ch9-log}). And keep in mind that messages can wait in files and queues for a long time.
+
+\subsection{Choosing a Version Together}
+
+Sometimes everything changes, and fields are not enough. Then the two sides should choose a version at the beginning of the connection. The client says which versions it knows, and the server takes the highest one that both know. Listing~\ref{lst:ch10-versionhello} contains only this decision.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Choosing the highest common version}
+\label{lst:ch10-versionhello}
+\begin{minted}{java}
+package com.net.ch10;
+
+/** Two programs choose the highest version that both know. */
+public class VersionHello {
+
+    record Range(int lowest, int highest) {
+
+        /** The answer of a server, or 0 if there is no common version. */
+        int choose(Range offer) {
+            int best = Math.min(highest, offer.highest());
+            return best >= Math.max(lowest, offer.lowest()) ? best : 0;
+        }
+    }
+
+    public static void main(String[] args) {
+        Range[] clients = {new Range(1, 1), new Range(1, 2), new Range(2, 3)};
+        Range[] servers = {new Range(1, 1), new Range(1, 3), new Range(3, 3)};
+        System.out.println("              server 1-1  server 1-3  server 3-3");
+        for (Range c : clients) {
+            System.out.printf("client %d-%d  ", c.lowest(), c.highest());
+            for (Range s : servers) {
+                int v = s.choose(c);
+                System.out.printf("%12s", v == 0 ? "none" : "version " + v);
+            }
+            System.out.println();
+        }
+
+        Range client = new Range(1, 3);
+        Range server = new Range(1, 3);
+        System.out.println("without an attacker: version " + server.choose(client));
+        Range changed = new Range(1, 1);                      // changed on the way
+        System.out.println("with an attacker:    version " + server.choose(changed));
+        System.out.println("client compares what the server saw: "
+                + (changed.equals(client) ? "same" : "different, stop"));
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of VersionHello (Java 25.0.5.1)}
+\label{lst:ch10-versionhello-output}
+\begin{minted}[linenos=false]{text}
+              server 1-1  server 1-3  server 3-3
+client 1-1     version 1   version 1        none
+client 1-2     version 1   version 2        none
+client 2-3          none   version 3   version 3
+without an attacker: version 3
+with an attacker:    version 1
+client compares what the server saw: different, stop
+\end{minted}
+\end{listing}
+
+The table in Listing~\ref{lst:ch10-versionhello-output} is easy. The last three lines are about an attacker (Figure~\ref{fig:ch10-hello}).
+
+\begin{figure}[H]
+\caption{An attacker makes two modern programs speak an old version}
+\label{fig:ch10-hello}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn] at (0,0) {client\\knows 1 to 3};
+  \node[dkey] at (8.50,0) {server\\knows 1 to 3};
+  \draw[gray] (0.00,-0.45) -- (0.00,-3.30);
+  \draw[gray] (8.50,-0.40) -- (8.50,-3.30);
+  \node[dout] at (4.25,0) {attacker};
+  \draw[gray] (4.25,-0.40) -- (4.25,-3.30);
+  \draw[->,thick] (0.00,-1.10) -- node[above] {I know 1 to 3} (4.25,-1.10);
+  \draw[->,thick,red!70!black] (4.25,-1.10) -- node[above] {I know \textcolor{red!70!black}{only 1}} (8.50,-1.10);
+  \draw[->,thick] (8.50,-1.80) -- node[above] {then version 1} (4.25,-1.80);
+  \draw[->,thick] (4.25,-1.80) -- node[above] {then version 1} (0.00,-1.80);
+  \draw[->,thick,green!45!black] (0.00,-2.95) -- node[above] {\colorbox{white}{protected: ``I had said 1 to 3''}} (8.50,-2.95);
+  \node[anchor=west,text=red!70!black] at (8.80,-1.45) {looks normal to both};
+  \node[anchor=west,text=green!45!black] at (8.80,-2.95) {now the server knows};
+\end{tikzpicture}
+\end{figure}
+
+The attacker sits between the two and changes ``1 to~3'' into ``only~1''. Now two modern programs use the oldest version, perhaps one with a known weakness, and both think that this is normal. This is a \emph{downgrade attack}. The defence is to repeat the first messages later, when the connection is protected, and to compare. The secure channel of Chapter~\ref{sec:ch11-sec} does this, and so does \gls{tls} (\vthree{tls}). An even simpler defence is to remove old versions. A version that nobody speaks cannot be chosen.
+
+\section{Java Serialization}
+\label{sec:ch10-serial}
+
+Java can turn almost any object into bytes, with one call of \texttt{writeObject}, and \texttt{readObject} makes an object of them again. It looks like the perfect answer to this whole chapter. It is not, for two reasons: it is not interoperable, and it is dangerous.
+
+\subsection{What Is in the Bytes}
+
+Listing~\ref{lst:ch10-serialbytes} writes an object with a number and a text. Then it changes one byte, as if the sender had another version of the class.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{An object with two fields, as bytes}
+\label{lst:ch10-serialbytes}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.io.Serializable;
+import java.util.HexFormat;
+
+/** What Java writes for an object with two fields. */
+public class SerialBytes {
+
+    static class Tea implements Serializable {
+
+        private static final long serialVersionUID = 1;
+        int cents = 320;
+        String name = "Assam";
+    }
+
+    public static void main(String[] args) throws Exception {
+        byte[] bytes = write(new Tea());
+        System.out.println(bytes.length + " bytes");
+        for (int i = 0; i < bytes.length; i += 16) {
+            int end = Math.min(i + 16, bytes.length);
+            StringBuilder text = new StringBuilder();
+            for (int k = i; k < end; k++) {
+                char c = (char) bytes[k];
+                text.append(c >= ' ' && c < 127 ? c : '.');
+            }
+            System.out.printf("%3d  %-47s  %s%n", i, HexFormat.ofDelimiter(" ")
+                    .formatHex(bytes, i, end), text);
+        }
+
+        bytes[43] = 2;                            // as if the class had version 2
+        try {
+            new ObjectInputStream(new ByteArrayInputStream(bytes)).readObject();
+        } catch (IOException e) {
+            System.out.println(e.toString().replace(": ", ":\n  ")
+                    .replace(", ", ",\n  "));
+        }
+    }
+
+    static byte[] write(Object o) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
+            out.writeObject(o);
+        }
+        return bytes.toByteArray();
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of SerialBytes (Java 25.0.5.1, the exception on four lines)}
+\label{lst:ch10-serialbytes-output}
+\begin{minted}[linenos=false]{text}
+97 bytes
+  0  ac ed 00 05 73 72 00 1c 63 6f 6d 2e 6e 65 74 2e  ....sr..com.net.
+ 16  63 68 31 30 2e 53 65 72 69 61 6c 42 79 74 65 73  ch10.SerialBytes
+ 32  24 54 65 61 00 00 00 00 00 00 00 01 02 00 02 49  $Tea...........I
+ 48  00 05 63 65 6e 74 73 4c 00 04 6e 61 6d 65 74 00  ..centsL..namet.
+ 64  12 4c 6a 61 76 61 2f 6c 61 6e 67 2f 53 74 72 69  .Ljava/lang/Stri
+ 80  6e 67 3b 78 70 00 00 01 40 74 00 05 41 73 73 61  ng;xp...@t..Assa
+ 96  6d                                               m
+java.io.InvalidClassException:
+  com.net.ch10.SerialBytes$Tea; local class incompatible:
+  stream classdesc serialVersionUID = 2,
+  local class serialVersionUID = 1
+\end{minted}
+\end{listing}
+
+Of 97~bytes, only 12 are the data (Figure~\ref{fig:ch10-serial}). The rest describes a Java class: its package, its name, the names of its private fields, and the types. So the format of the wire is the inside of your class. If you rename a private field, you change the protocol. A program in Python has no such class.
+
+\begin{figure}[H]
+\caption{What the 97 bytes are for: only the last 12 are the data}
+\label{fig:ch10-serial}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[fill=gray!30] (0.00,-0.27) rectangle (7.30,0.27);
+  \node[anchor=west] at (0.10,0.00) {\texttt{ac ed 00 05}};
+  \node[anchor=east] at (7.90,0.00) {4};
+  \node[anchor=west] at (8.20,0.00) {magic number and version};
+  \draw[fill=blue!15] (0.00,-0.87) rectangle (7.30,-0.33);
+  \node[anchor=west] at (0.10,-0.60) {\texttt{73 72} ... \texttt{com.net.ch10.SerialBytes\$Tea}};
+  \node[anchor=east] at (7.90,-0.60) {32};
+  \node[anchor=west] at (8.20,-0.60) {an object, and the name of its class};
+  \draw[fill=orange!30] (0.00,-1.47) rectangle (7.30,-0.93);
+  \node[anchor=west] at (0.10,-1.20) {\texttt{00 00 00 00 00 00 00 01}};
+  \node[anchor=east] at (7.90,-1.20) {8};
+  \node[anchor=west] at (8.20,-1.20) {the \texttt{serialVersionUID}};
+  \draw[fill=yellow!30] (0.00,-2.07) rectangle (7.30,-1.53);
+  \node[anchor=west] at (0.10,-1.80) {\texttt{02 00 02} ... \texttt{cents}, \texttt{name}, \texttt{Ljava/lang/String;} ...};
+  \node[anchor=east] at (7.90,-1.80) {41};
+  \node[anchor=west] at (8.20,-1.80) {flags, and the names and types of the fields};
+  \draw[fill=green!20] (0.00,-2.67) rectangle (7.30,-2.13);
+  \node[anchor=west] at (0.10,-2.40) {\texttt{00 00 01 40}};
+  \node[anchor=east] at (7.90,-2.40) {4};
+  \node[anchor=west] at (8.20,-2.40) {320, the first value};
+  \draw[fill=green!35] (0.00,-3.27) rectangle (7.30,-2.73);
+  \node[anchor=west] at (0.10,-3.00) {\texttt{74 00 05 41 73 73 61 6d}};
+  \node[anchor=east] at (7.90,-3.00) {8};
+  \node[anchor=west] at (8.20,-3.00) {Assam, the second value};
+  \node[anchor=base east,font=\bfseries] at (7.90,0.50) {bytes};
+\end{tikzpicture}
+\end{figure}
+
+The \texttt{serialVersionUID} is the version. If you do not write it yourself, Java computes it from the class, and even a new method changes it. Then you see the exception at the end of Listing~\ref{lst:ch10-serialbytes-output}.
+
+The first four bytes, \texttt{ac ed 00 05}, are worth remembering. If you see them in a wiretap (Section~\ref{sec:ch9-wire}), or \texttt{rO0AB} in a Base64 text, somebody sends Java objects, and you should read the next section.
+
+\subsection{Why It Is Dangerous}
+
+Look at this line again: \texttt{(Tea) in.readObject()}. It seems to say that only a \texttt{Tea} is accepted. But who chooses the class? \emph{The sender does}, because the name of the class is in the bytes. Java creates this object first, and only then comes your cast (Figure~\ref{fig:ch10-filter}).
+
+\begin{figure}[H]
+\caption{The cast comes too late, but a filter comes in time}
+\label{fig:ch10-filter}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[ddata,minimum width=2.2cm,minimum height=1cm] (s0) at (0.00,0) {bytes from\\the network};
+  \node[dkey,minimum width=2.2cm,minimum height=1cm] (s1) at (3.50,0) {name of\\the class};
+  \draw[->,thick] (s0) -- (s1);
+  \node[dout,minimum width=2.2cm,minimum height=1cm] (s2) at (7.00,0) {\texttt{readObject}\\of that class};
+  \draw[->,thick] (s1) -- (s2);
+  \node[dfn,minimum width=2.2cm,minimum height=1cm] (s3) at (10.60,0) {your cast:\\\texttt{(Tea)}};
+  \draw[->,thick] (s2) -- (s3);
+  \draw[very thick,green!45!black] (5.25,1.15) -- (5.25,-1.00);
+  \node[text=green!45!black] at (5.25,1.35) {a filter stops it here};
+  \draw[dashed,thick,red!70!black] (8.80,0.90) -- (8.80,-1.00);
+  \node[text=red!70!black] at (8.80,-1.25) {without a filter, foreign code has already run};
+\end{tikzpicture}
+\end{figure}
+
+A class can have its own \texttt{readObject} method, and Java calls it while it reads. Listing~\ref{lst:ch10-serialrisk} shows this with a harmless class.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The code of a foreign class runs before the cast}
+\label{lst:ch10-serialrisk}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.ObjectInputFilter;
+import java.io.ObjectInputStream;
+import java.io.Serializable;
+
+/** Code runs before your cast. A filter stops it. */
+public class SerialRisk {
+
+    /** Some class that happens to be on the class path. */
+    static class Surprise implements Serializable {
+
+        private static final long serialVersionUID = 1;
+
+        private void readObject(ObjectInputStream in) {
+            System.out.println("  code of Surprise is running");
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        byte[] good = SerialBytes.write(new SerialBytes.Tea());
+        byte[] bad = SerialBytes.write(new Surprise());
+
+        System.out.println("without a filter");
+        receive(bad, null);
+
+        ObjectInputFilter filter = ObjectInputFilter.Config.createFilter(
+                "maxbytes=1000;maxdepth=5;com.net.ch10.SerialBytes$Tea;!*");
+        System.out.println("with a filter");
+        receive(bad, filter);
+        receive(good, filter);
+    }
+
+    static void receive(byte[] bytes, ObjectInputFilter filter) throws Exception {
+        try (ObjectInputStream in = new ObjectInputStream(
+                new ByteArrayInputStream(bytes))) {
+            if (filter != null) {
+                in.setObjectInputFilter(filter);
+            }
+            SerialBytes.Tea tea = (SerialBytes.Tea) in.readObject();
+            System.out.println("  received " + tea.name);
+        } catch (ClassCastException e) {
+            System.out.println("  too late: ClassCastException");
+        } catch (IOException e) {
+            System.out.println("  " + e);
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of SerialRisk (Java 25.0.5.1)}
+\label{lst:ch10-serialrisk-output}
+\begin{minted}[linenos=false]{text}
+without a filter
+  code of Surprise is running
+  too late: ClassCastException
+with a filter
+  java.io.InvalidClassException: filter status: REJECTED
+  received Assam
+\end{minted}
+\end{listing}
+
+Without a filter, the code of \texttt{Surprise} ran, and the \texttt{ClassCastException} came too late. The attacker cannot send new code. But every library on your class path brings classes, and some combinations of them can be used to start a program. In 2015, this happened to Oracle WebLogic, by way of a library that almost everybody had, Apache Commons Collections (CVE-2015-4852). Many other products had the same problem.
+
+It does not even need a strange class. Listing~\ref{lst:ch10-serialbomb} uses only sets inside sets.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Sets inside sets inside sets}
+\label{lst:ch10-serialbomb}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.ObjectInputFilter;
+import java.io.ObjectInputStream;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+/** A small message that keeps the reader busy: sets inside sets. */
+public class SerialBomb {
+
+    public static void main(String[] args) throws Exception {
+        read(bomb(18), null);                                 // warm up
+        for (int depth = 18; depth <= 26; depth += 2) {
+            byte[] bytes = bomb(depth);
+            System.out.printf("depth %d  %5d bytes  %6d ms%n", depth, bytes.length,
+                    read(bytes, null));
+        }
+        try {
+            read(bomb(26), ObjectInputFilter.Config.createFilter("maxdepth=10"));
+        } catch (IOException e) {
+            System.out.println("maxdepth=10: " + e.getMessage());
+        }
+    }
+
+    /** Each level has two sets, and both contain both sets of the next level. */
+    static byte[] bomb(int depth) throws IOException {
+        Set<Object> root = new HashSet<>();
+        Set<Object> a = root;
+        Set<Object> b = new HashSet<>();
+        for (int i = 0; i < depth; i++) {
+            Set<Object> nextA = new HashSet<>(Set.of("x"));   // makes the two unequal
+            Set<Object> nextB = new HashSet<>();
+            a.addAll(List.of(nextA, nextB));
+            b.addAll(List.of(nextA, nextB));
+            a = nextA;
+            b = nextB;
+        }
+        return SerialBytes.write(root);
+    }
+
+    static long read(byte[] bytes, ObjectInputFilter filter) throws Exception {
+        try (ObjectInputStream in = new ObjectInputStream(
+                new ByteArrayInputStream(bytes))) {
+            if (filter != null) {
+                in.setObjectInputFilter(filter);
+            }
+            long start = System.nanoTime();
+            in.readObject();
+            return (System.nanoTime() - start) / 1_000_000;
+        }
+    }
+}
+\end{minted}
+
+To put a set into a \texttt{HashSet}, Java needs its hash code. For this it must visit everything inside, again and again, because nothing remembers the result. With each level, the number of ways doubles (Figure~\ref{fig:ch10-bombtree}).
+
+\begin{figure}[H]
+\caption{Few objects, but many ways through them: each level doubles the work}
+\label{fig:ch10-bombtree}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dkey,minimum width=1.2cm] (a0) at (0,0) {set};
+  \node[anchor=west] at (3.60,0.00) {the message};
+  \node[anchor=west,text=red!70!black] at (6.40,0.00) {1 way to get here};
+  \node[dkey,minimum width=1.2cm] (a1) at (-1.4,-1.00) {set A};
+  \node[dout,minimum width=1.2cm] (b1) at (1.4,-1.00) {set B};
+  \draw[->] (a0) -- (a1);
+  \draw[->] (a0) -- (b1);
+  \node[anchor=west] at (3.60,-1.00) {level 1};
+  \node[anchor=west,text=red!70!black] at (6.40,-1.00) {2 ways to get here};
+  \node[dkey,minimum width=1.2cm] (a2) at (-1.4,-2.00) {set A};
+  \node[dout,minimum width=1.2cm] (b2) at (1.4,-2.00) {set B};
+  \draw[->] (a1) -- (a2);
+  \draw[->] (a1) -- (b2);
+  \draw[->] (b1) -- (a2);
+  \draw[->] (b1) -- (b2);
+  \node[anchor=west] at (3.60,-2.00) {level 2};
+  \node[anchor=west,text=red!70!black] at (6.40,-2.00) {4 ways to get here};
+  \node[dkey,minimum width=1.2cm] (a3) at (-1.4,-3.00) {set A};
+  \node[dout,minimum width=1.2cm] (b3) at (1.4,-3.00) {set B};
+  \draw[->] (a2) -- (a3);
+  \draw[->] (a2) -- (b3);
+  \draw[->] (b2) -- (a3);
+  \draw[->] (b2) -- (b3);
+  \node[anchor=west] at (3.60,-3.00) {level 3};
+  \node[anchor=west,text=red!70!black] at (6.40,-3.00) {8 ways to get here};
+  \node[anchor=west] at (3.60,-3.75) {level 26};
+  \node[anchor=west,text=red!70!black] at (6.40,-3.75) {67 million ways};
+  \node[] at (0.00,-3.60) {$\vdots$};
+\end{tikzpicture}
+\end{figure}
+
+\begin{listing}[H]
+\caption{Output of SerialBomb (Java 25.0.5.1)}
+\label{lst:ch10-serialbomb-output}
+\begin{minted}[linenos=false]{text}
+depth 18   1068 bytes      16 ms
+depth 20   1182 bytes      62 ms
+depth 22   1296 bytes     242 ms
+depth 24   1410 bytes    1028 ms
+depth 26   1524 bytes    3919 ms
+maxdepth=10: filter status: REJECTED
+\end{minted}
+\end{listing}
+
+\begin{figure}[H]
+\caption{456 bytes more, and about 240 times as long (measured)}
+\label{fig:ch10-bombtime}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[->] (0.00,0.00) -- (10.60,0.00);
+  \draw[->] (0.00,0.00) -- (0.00,3.50);
+  \node[anchor=east] at (-0.10,3.45) {ms};
+  \draw[fill=red!30] (0.60,0.00) rectangle (1.60,0.03);
+  \node[] at (1.10,0.19) {16};
+  \node[] at (1.10,-0.22) {depth 18};
+  \node[text=gray!80!black] at (1.10,-0.55) {1\,068 bytes};
+  \draw[fill=red!30] (2.60,0.00) rectangle (3.60,0.05);
+  \node[] at (3.10,0.23) {62};
+  \node[] at (3.10,-0.22) {depth 20};
+  \node[text=gray!80!black] at (3.10,-0.55) {1\,182 bytes};
+  \draw[fill=red!30] (4.60,0.00) rectangle (5.60,0.19);
+  \node[] at (5.10,0.37) {242};
+  \node[] at (5.10,-0.22) {depth 22};
+  \node[text=gray!80!black] at (5.10,-0.55) {1\,296 bytes};
+  \draw[fill=red!30] (6.60,0.00) rectangle (7.60,0.79);
+  \node[] at (7.10,0.97) {1028};
+  \node[] at (7.10,-0.22) {depth 24};
+  \node[text=gray!80!black] at (7.10,-0.55) {1\,410 bytes};
+  \draw[fill=red!30] (8.60,0.00) rectangle (9.60,3.00);
+  \node[] at (9.10,3.18) {3919};
+  \node[] at (9.10,-0.22) {depth 26};
+  \node[text=gray!80!black] at (9.10,-0.55) {1\,524 bytes};
+\end{tikzpicture}
+\end{figure}
+
+A message of 1.5~KB keeps one processor busy for almost four seconds (Figure~\ref{fig:ch10-bombtime}). Two more levels need four times as long. With depth~50, it would take about two years. A limit on the size of the message does not help here at all.
+
+\subsection{The Filter}
+
+If you cannot get rid of serialization, use a filter. Java asks it before it creates an object (\gls{jep}~290, since Java~9). The text in Listing~\ref{lst:ch10-serialrisk} is a complete filter:
+
+\begin{table}[H]
+\caption{The parts of a serialization filter}
+\label{tab:ch10-filter}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{5.2cm}>{\raggedright\arraybackslash}p{7.6cm}}
+\hline
+\textbf{Part} & \textbf{Meaning} \\ \hline\hline
+\texttt{maxbytes=1000} & the message may have at most this many bytes \\ \hline
+\texttt{maxdepth=5} & objects inside objects, at most five levels \\ \hline
+\texttt{com.net.ch10.SerialBytes\$Tea} & this class is allowed \\ \hline
+\texttt{!*} & everything else is not. \textbf{Do not forget this one.} \\ \hline
+\end{tabular}
+\end{table}
+
+As Table~\ref{tab:ch10-filter} shows, the filter is a list of what is \emph{allowed}. Never write a list of what is forbidden, because new dangerous classes are found all the time. In Listing~\ref{lst:ch10-serialrisk-output}, \texttt{Surprise} is now refused before its code runs, and the \texttt{Tea} still arrives. The option \texttt{-Djdk.serialFilter=...} sets a filter for the whole program, also for libraries that you cannot change. Since Java~17, a program can choose a filter for each stream (\gls{jep}~415).
+
+But a filter only makes a bad idea less bad. For new programs, the rule is simple: \textbf{never read serialized Java objects from a network.} Use one of the formats of Table~\ref{tab:ch10-formats}. Then you, and not the sender, decide which class is created. Other languages have the same problem. Python's \texttt{pickle}, for example, can run any command while it reads.
+
+\section{Security: Two Readers, Two Meanings}
+\label{sec:ch10-security}
+
+Often, two programs read the same message. A proxy checks it, and a server executes it. If they read it differently, the check is worth nothing. Listing~\ref{lst:ch10-tworeaders} has a check that allows payments of up to 100~euros, and a bank that pays.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A check and a bank that read differently}
+\label{lst:ch10-tworeaders}
+\begin{minted}{java}
+package com.net.ch10;
+
+import java.util.HashMap;
+import java.util.Map;
+
+/** One message, two readers, two meanings. */
+public class TwoReaders {
+
+    static final int LIMIT = 100;
+
+    public static void main(String[] args) {
+        for (String message : new String[] {
+                "to=anna;amount=50", "to=anna;amount=50;amount=5000"}) {
+            System.out.println(message);
+            int checked = Integer.parseInt(first(message, "amount"));
+            int paid = Integer.parseInt(last(message).get("amount"));
+            System.out.println("  the check sees " + checked
+                    + (checked <= LIMIT ? ", which is allowed" : ", too much"));
+            System.out.println("  the bank pays  " + paid);
+            System.out.println("  strict reader: " + strict(message));
+        }
+    }
+
+    /** The first program searches from the left and stops at the first one. */
+    static String first(String message, String name) {
+        for (String field : message.split(";")) {
+            if (field.startsWith(name + "=")) {
+                return field.substring(name.length() + 1);
+            }
+        }
+        return "0";
+    }
+
+    /** The second program fills a map, so the last one wins. */
+    static Map<String, String> last(String message) {
+        Map<String, String> fields = new HashMap<>();
+        for (String field : message.split(";")) {
+            String[] part = field.split("=", 2);
+            fields.put(part[0], part[1]);
+        }
+        return fields;
+    }
+
+    static String strict(String message) {
+        Map<String, String> fields = new HashMap<>();
+        for (String field : message.split(";")) {
+            String[] part = field.split("=", 2);
+            if (part.length < 2 || fields.put(part[0], part[1]) != null) {
+                return "refused, bad or repeated field \"" + part[0] + "\"";
+            }
+        }
+        return "accepted";
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of TwoReaders (Java 25.0.5.1)}
+\label{lst:ch10-tworeaders-output}
+\begin{minted}[linenos=false]{text}
+to=anna;amount=50
+  the check sees 50, which is allowed
+  the bank pays  50
+  strict reader: accepted
+to=anna;amount=50;amount=5000
+  the check sees 50, which is allowed
+  the bank pays  5000
+  strict reader: refused, bad or repeated field "amount"
+\end{minted}
+\end{listing}
+
+\begin{figure}[H]
+\caption{Both programs read the same bytes, and they disagree}
+\label{fig:ch10-readers}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[ddata,align=left] (m) at (0,0) {\texttt{to=anna}\\\texttt{amount=50}\\\texttt{amount=5000}};
+  \node[dfn] (c) at (5.0,.85) {the check};
+  \node[dkey] (p) at (5.0,-.85) {the bank};
+  \draw[->,thick] (m.east) -- (c.west);
+  \draw[->,thick] (m.east) -- (p.west);
+  \node[anchor=west] at (6.30,0.85) {takes the first: 50, allowed};
+  \node[anchor=west,text=red!70!black] at (6.30,-0.85) {takes the last: pays 5000};
+  \draw[->,thick] (c) -- node[right] {``fine''} (p);
+\end{tikzpicture}
+\end{figure}
+
+Neither program has a bug that a normal test would find. One takes the first \texttt{amount}, and the other takes the last (Figure~\ref{fig:ch10-readers}). An attacker looks for exactly such differences. This is a real case: Apache CouchDB read \gls{json} with two parsers, one in JavaScript and one in Erlang. A user could send the key \texttt{roles} twice. One parser saw a harmless role, and the other made the user an administrator (CVE-2017-12635). The standard had warned about it: with two equal names, the behaviour is ``unpredictable'' (\gls{rfc}~8259, Section~4).
+
+Table~\ref{tab:ch10-security} collects the places where readers disagree. Most of them are old friends from this chapter.
+
+\begin{table}[H]
+\caption{Differences between readers, and what an attacker makes of them}
+\label{tab:ch10-security}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.7cm}>{\raggedright\arraybackslash}p{4.7cm}>{\raggedright\arraybackslash}p{4.3cm}}
+\hline
+\textbf{Difference} & \textbf{Attack} & \textbf{Defence} \\ \hline\hline
+The same field twice & the check sees another value & refuse repeated fields \\ \hline
+Two lengths that disagree & a message inside another one (smuggling) & refuse a contradiction \\ \hline
+Wrong UTF-8, such as \texttt{c0 af} for a slash & a forbidden sign gets past the check (Microsoft IIS, CVE-2000-0884) & a strict decoder, and check \emph{after} decoding \\ \hline
+Two spellings of one text & a second user with the ``same'' name & normalise first, then compare \\ \hline
+Signs in numbers & \texttt{0x10} is an error for one, and 16 for the other & a pattern of allowed signs \\ \hline
+Unknown field ignored & the old check does not see the new command & ``must know'' fields \\ \hline
+Class name in the message & foreign code, endless work & no Java serialization \\ \hline
+\end{tabular}
+\end{table}
+
+There is an old rule for the Internet: ``be conservative in what you send, and liberal in what you accept''. It helped programs to work together in the early days. Today, its second half is seen with more care. If every reader repairs mistakes in its own way, there are as many formats as readers, and the wrong senders are never corrected. \gls{rfc}~9413 explains this in detail. A good compromise for your own protocols:
+\begin{itemize}
+    \item Be generous only where the specification says so, as with the CR in Table~\ref{tab:ch10-lines}, or with unknown fields.
+    \item Refuse everything else, early and with a clear message.
+    \item Read a message once. After the check, pass on the values that you have read, and not the original bytes.
+\end{itemize}
+
+\section{Choosing}
+
+Figure~\ref{fig:ch10-choose} helps with the format, and Table~\ref{tab:ch10-choosing} with the details.
+
+\begin{figure}[H]
+\caption{Which format for a new protocol?}
+\label{fig:ch10-choose}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn] (q) at (0,0) {Who is on the other side?};
+  \node[ddata,minimum width=3.7cm,minimum height=1cm] (c0) at (-4.80,-1.7) {people, scripts,\\many languages};
+  \draw[->,thick] (q) -- (c0.north);
+  \node[draw,align=center,minimum width=3.7cm,minimum height=1cm] (d0) at (-4.80,-3.2) {\textbf{JSON}, or lines of text,\\in UTF-8};
+  \draw[->,thick] (c0) -- (d0);
+  \node[dkey,minimum width=3.7cm,minimum height=1cm] (c1) at (0.00,-1.7) {your own programs,\\many messages};
+  \draw[->,thick] (q) -- (c1.north);
+  \node[draw,align=center,minimum width=3.7cm,minimum height=1cm] (d1) at (0.00,-3.2) {\textbf{a schema}: Protocol\\Buffers, CBOR};
+  \draw[->,thick] (c1) -- (d1);
+  \node[dout,minimum width=3.7cm,minimum height=1cm] (c2) at (4.80,-1.7) {it must be signed,\\or the format is given};
+  \draw[->,thick] (q) -- (c2.north);
+  \node[draw,align=center,minimum width=3.7cm,minimum height=1cm] (d2) at (4.80,-3.2) {\textbf{DER}, or the bytes of\\the specification};
+  \draw[->,thick] (c2) -- (d2);
+  \node[text=red!70!black,font=\small\bfseries] at (0.00,-4.15) {never for data from outside: Java serialization};
+\end{tikzpicture}
+\end{figure}
+
+\begin{table}[H]
+\caption{Good defaults for a new protocol}
+\label{tab:ch10-choosing}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}p{9.3cm}}
+\hline
+\textbf{Question} & \textbf{Good default} \\ \hline\hline
+Numbers & big-endian, unsigned, 64~bits for identifiers and times \\ \hline
+Identifiers in JSON & as text \\ \hline
+Money & whole cents, with the currency \\ \hline
+Time & UTC; the unit in the name of the field \\ \hline
+Text & UTF-8, NFC, strict decoder, length in bytes \\ \hline
+Commands and formatting & \texttt{Locale.ROOT} \\ \hline
+Message & length in front, and a maximum \\ \hline
+New fields & number, length, value; unknown ones are skipped, unless ``must know'' \\ \hline
+Repeated or contradictory fields & refuse \\ \hline
+Tests & a second language, test vectors, values at the borders \\ \hline
+\end{tabular}
+\end{table}
+
+\section{Summary}
+
+\begin{itemize}
+    \item Two programs share only bytes. Write down what the bytes mean, with an example, before you write the code.
+    \item Java has no unsigned \texttt{int}, and JavaScript is exact only up to $2^{53}-1$. Convert numbers where they enter your program.
+    \item Do not send a \texttt{struct} from memory. It has gaps, and they can contain old data.
+    \item The length of a text is a number of bytes. Name UTF-8 in the code, and use a strict decoder.
+    \item \texttt{writeUTF} does not write UTF-8. Use it only between Java programs.
+    \item Everything that depends on the country, such as a decimal comma, must stay away from the wire.
+    \item A message that comes back with the same bytes was not necessarily understood. Compare the values.
+    \item Protocol Buffers gives all sides the same reader, made from one schema. But a missing field is~0, and a repeated one is no error, so check the values.
+    \item Sign the bytes that you send, and check them before you read them.
+    \item Give each field a number and a length. Then old readers can skip new fields. First change the readers, then the writers.
+    \item An attacker can lower the version if the choice is not checked later.
+    \item With Java serialization, the sender chooses the class. Do not read it from a network. If you must, use a filter that ends with \texttt{!*}.
+    \item When two programs read one message differently, a check in the first one protects nothing.
+\end{itemize}
+
+\section{Further Reading}
+
+\begingroup\raggedright
+\begin{itemize}
+    \item \href{https://www.rfc-editor.org/rfc/rfc3629}{\gls{rfc}~3629}, UTF-8; Section~10 is about wrong sequences. \href{https://unicode.org/reports/tr15/}{Unicode Annex~15}, normalisation forms.
+    \item Joel Spolsky, \href{https://www.joelonsoftware.com/2003/10/08/the-absolute-minimum-every-software-developer-absolutely-positively-must-know-about-unicode-and-character-sets-no-excuses/}{The Absolute Minimum Every Software Developer Must Know About Unicode}: old, short, and still right.
+    \item \href{https://www.rfc-editor.org/rfc/rfc8259}{\gls{rfc}~8259}, \gls{json}; \href{https://www.rfc-editor.org/rfc/rfc8785}{\gls{rfc}~8785}, one spelling for \gls{json}; \href{https://www.rfc-editor.org/rfc/rfc8949}{\gls{rfc}~8949}, CBOR; \href{https://www.rfc-editor.org/rfc/rfc8032}{\gls{rfc}~8032}, Ed25519.
+    \item Protocol Buffers: the \href{https://protobuf.dev/programming-guides/proto3/}{language guide}, with the rules for changing a message, and the \href{https://protobuf.dev/programming-guides/encoding/}{encoding}, and why its bytes are \href{https://protobuf.dev/programming-guides/serialization-not-canonical/}{not canonical}.
+    \item \href{https://www.rfc-editor.org/rfc/rfc9413}{\gls{rfc}~9413}, Maintaining Robust Protocols; \href{https://www.rfc-editor.org/rfc/rfc9170}{\gls{rfc}~9170}, Long-Term Viability of Protocol Extension Mechanisms; \href{https://www.rfc-editor.org/rfc/rfc8701}{\gls{rfc}~8701}, GREASE.
+    \item Java~25 documentation: \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/io/DataInput.html}{\texttt{DataInput}}, with modified UTF-8; \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/charset/CharsetDecoder.html}{\texttt{CharsetDecoder}}; \href{https://docs.oracle.com/en/java/javase/25/core/java-serialization-filters.html}{serialization filters}; the \href{https://docs.oracle.com/en/java/javase/25/docs/specs/serialization/protocol.html}{format of a serialization stream}.
+    \item \href{https://openjdk.org/jeps/400}{\gls{jep}~400}, UTF-8 by Default; \href{https://openjdk.org/jeps/290}{\gls{jep}~290}, Filter Incoming Serialization Data; \href{https://openjdk.org/jeps/415}{\gls{jep}~415}, Context-Specific Deserialization Filters.
+    \item \href{https://docs.python.org/3/library/struct.html}{\texttt{struct}}, Python documentation: the letters for each kind of number.
+    \item \href{https://cheatsheetseries.owasp.org/cheatsheets/Deserialization_Cheat_Sheet.html}{Deserialization Cheat Sheet}, OWASP; \href{https://cwe.mitre.org/data/definitions/502.html}{CWE-502}; \href{https://www.cve.org/CVERecord?id=CVE-2017-12635}{CVE-2017-12635}, the two parsers of CouchDB.
+\end{itemize}
+\endgroup
+
+\subsection{Books}
+
+\begin{itemize}
+    \item Martin Kleppmann, \emph{Designing Data-Intensive Applications}, O'Reilly, 2017. Its fourth chapter, \emph{Encoding and Evolution}, is about formats that change over time.
+    \item Joshua Bloch, \emph{Effective Java}, 3rd edition, Addison-Wesley, 2018. The last chapter explains the dangers of serialization, and also has the example with the sets.
+\end{itemize}
+
+\subsection{Videos}
+
+\begin{itemize}
+    \item Tom Scott, \href{https://www.youtube.com/watch?v=MijmeoH9LT4}{Characters, Symbols and the Unicode Miracle}, Computerphile: how UTF-8 works, in ten minutes.
+    \item Brian Goetz and Stuart Marks, \href{https://inside.java/2019/11/07/whywehateserialization/}{Why We Hate Java Serialization}, Devoxx Belgium 2019: two engineers of the Java team on its mistakes.
+\end{itemize}
+
+\subsection{Online Courses}
+
+\begin{itemize}
+    \item PortSwigger Web Security Academy, \href{https://portswigger.net/web-security/deserialization}{Insecure deserialization}, free, with exercises.
+\end{itemize}
+
+\subsection{Practice}
+
+\begin{itemize}
+    \item Write a client for \texttt{BinaryShop} in a language of your choice, only from Table~\ref{tab:ch10-binary}. What did the table forget to say?
+    \item Put the \texttt{Wiretap} of Section~\ref{sec:ch9-wire} between \texttt{client.py} and \texttt{BinaryShop}, and find each field in the dump.
+    \item Change \texttt{echo.py} so that it counts the length of the name in characters. Which orders fail first?
+    \item Add a field for the currency to \texttt{Order}. Which programs must be changed first?
+    \item Add \texttt{string currency = 5;} to \texttt{order.proto}, but give the new classes only to the writer. What does the old reader do with an order in yen?
+    \item Give \texttt{SerialBomb} a filter that allows only \texttt{HashSet} and \texttt{String}. Does it help without \texttt{maxdepth}?
+    \item Add a test to \texttt{Fields} that sends an unknown field with each message, as GREASE does.
+\end{itemize}
+
+All links were checked when this chapter was written. The videos and the course were found and listed, but not watched or done.
