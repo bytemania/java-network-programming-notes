@@ -1,0 +1,2775 @@
+\chapter{Reliable Requests}
+\label{sec:ch11-rel}
+
+% ---- Styles for the diagrams of this chapter ----
+\tikzset{
+  dbox/.style={draw,rounded corners=2pt,minimum height=0.75cm,minimum width=1.9cm,align=center,font=\small},
+  ddata/.style={dbox,fill=green!15},
+  dkey/.style={dbox,fill=yellow!30},
+  dfn/.style={dbox,fill=blue!15,thick},
+  dout/.style={dbox,fill=orange!20},
+  dgray/.style={dbox,fill=gray!15},
+}
+
+You pay for a cup of tea with a card. The machine thinks for a while, and then it shows ``connection lost''. Did you pay? If you hold your card to it again, you may pay twice. If you walk away, you may not have paid at all. The machine does not know it either.
+
+Each program that sends a request over a network can get into this situation. \gls{tcp} does not help: it repeats lost packets, but it cannot tell you what a server did before the connection broke. This chapter shows how a client can ask again without harm, what a server must remember, and when it is better not to ask at all. Our shop now has a cash desk, and the rule for the whole chapter is simple: \textbf{each payment is taken exactly once}.
+
+The chapter covers:
+\begin{itemize}
+    \item why the result of a request can be unknown, the Two Generals' Problem (Section~\ref{sec:ch11-unknown});
+    \item how a number makes it safe to ask again (Section~\ref{sec:ch11-number}), also at the same time (Section~\ref{sec:ch11-sametime});
+    \item what survives a crash of the server (Section~\ref{sec:ch11-crash}) and of the client (Section~\ref{sec:ch11-sender});
+    \item what ``exactly once'' can mean (Section~\ref{sec:ch11-promises});
+    \item one deadline for a whole chain of services (Section~\ref{sec:ch11-deadline});
+    \item how to stop too many tries (Section~\ref{sec:ch11-load});
+    \item how a broken file transfer continues (Section~\ref{sec:ch11-resume});
+    \item how to test all this (Section~\ref{sec:ch11-test}), and what an attacker does with it (Section~\ref{sec:ch11-security}).
+\end{itemize}
+
+The programs are in package \texttt{com.net.ch11} and use only the loopback interface. One of them, \texttt{Fingerprint}, needs \gls{bc} (\texttt{bcprov-jdk18on} 1.87).
+
+\section{The Unknown Result}
+\label{sec:ch11-unknown}
+
+A request can break in three places. Figure~\ref{fig:ch11-places} shows them.
+
+\begin{figure}[H]
+\caption{Three different accidents, and the client sees the same each time}
+\label{fig:ch11-places}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=base,font=\small\bfseries] at (1.50,0.95) {1. the request is lost};
+  \node[dfn,minimum width=1.3cm] at (0.00,0.20) {client};
+  \node[dkey,minimum width=1.3cm] at (3.00,0.20) {desk};
+  \draw[gray] (0.00,-0.20) -- (0.00,-3.00);
+  \draw[gray] (3.00,-0.20) -- (3.00,-3.00);
+  \draw[->,thick] (0.00,-0.90) -- (1.45,-0.90);
+  \draw[very thick,red!70!black] (1.47,-1.03) -- (1.73,-0.77);
+  \draw[very thick,red!70!black] (1.47,-0.77) -- (1.73,-1.03);
+  \node[] at (0.75,-0.70) {pay};
+  \node[anchor=west,text=red!70!black] at (0.10,-2.60) {no answer};
+  \node[] at (2.90,-2.60) {};
+  \node[] at (1.50,-3.35) {the desk took 0 cents};
+  \node[anchor=base,font=\small\bfseries] at (6.25,0.95) {2. the desk crashes};
+  \node[dfn,minimum width=1.3cm] at (4.75,0.20) {client};
+  \node[dkey,minimum width=1.3cm] at (7.75,0.20) {desk};
+  \draw[gray] (4.75,-0.20) -- (4.75,-3.00);
+  \draw[gray] (7.75,-0.20) -- (7.75,-3.00);
+  \draw[->,thick] (4.75,-0.90) -- (7.75,-0.90);
+  \node[] at (6.25,-0.70) {pay};
+  \draw[very thick,red!70!black] (7.62,-1.63) -- (7.88,-1.37);
+  \draw[very thick,red!70!black] (7.62,-1.37) -- (7.88,-1.63);
+  \node[anchor=west,text=red!70!black] at (4.85,-2.60) {no answer};
+  \node[] at (7.65,-2.60) {};
+  \node[] at (6.25,-3.35) {the desk took 0 or 320 cents};
+  \node[anchor=base,font=\small\bfseries] at (11.00,0.95) {3. the answer is lost};
+  \node[dfn,minimum width=1.3cm] at (9.50,0.20) {client};
+  \node[dkey,minimum width=1.3cm] at (12.50,0.20) {desk};
+  \draw[gray] (9.50,-0.20) -- (9.50,-3.00);
+  \draw[gray] (12.50,-0.20) -- (12.50,-3.00);
+  \draw[->,thick] (9.50,-0.90) -- (12.50,-0.90);
+  \node[] at (11.00,-0.70) {pay};
+  \node[] at (12.60,-1.30) {};
+  \draw[->,thick] (12.50,-1.80) -- (11.05,-1.80);
+  \draw[very thick,red!70!black] (10.77,-1.93) -- (11.03,-1.67);
+  \draw[very thick,red!70!black] (10.77,-1.67) -- (11.03,-1.93);
+  \node[] at (11.80,-1.60) {receipt};
+  \node[anchor=west,text=red!70!black] at (9.60,-2.60) {no answer};
+  \node[] at (12.40,-2.60) {};
+  \node[] at (11.00,-3.35) {the desk took 320 cents};
+\end{tikzpicture}
+\end{figure}
+
+In the first case nothing happened. In the last case everything happened, and only the answer is missing. For the client, both look the same: no answer. We can try it. Listing~\ref{lst:ch11-cashdesk} is the cash desk. A request has 12~bytes, a number and an amount, and the answer is the number of a receipt. The number of the request is not used yet.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A cash desk that takes payments}
+\label{lst:ch11-cashdesk}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+
+/** Takes payments. Request: number (8 bytes), cents (4). Answer: receipt (8). */
+class CashDesk implements AutoCloseable {
+
+    static final long REFUSED = -1;
+
+    private final ServerSocket listener =
+            new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+    private final int bankMillis;
+    private long charged;
+    private long receipts;
+
+    /** The bank needs some time for each payment. */
+    CashDesk(int bankMillis) throws IOException {
+        this.bankMillis = bankMillis;
+        Thread.ofVirtual().start(this::accept);
+    }
+
+    /** Handles one request. Better desks override this method. */
+    long pay(long number, int cents) throws IOException {
+        return charge(cents);
+    }
+
+    final long charge(int cents) throws IOException {
+        try {
+            Thread.sleep(bankMillis);
+        } catch (InterruptedException e) {
+            throw new InterruptedIOException();
+        }
+        synchronized (this) {
+            charged += cents;
+            return ++receipts;
+        }
+    }
+
+    final synchronized long charged() {
+        return charged;
+    }
+
+    final int port() {
+        return listener.getLocalPort();
+    }
+
+    private void accept() {
+        try {
+            while (true) {
+                Socket s = listener.accept();
+                Thread.ofVirtual().start(() -> serve(s));
+            }
+        } catch (IOException e) {
+            // closed
+        }
+    }
+
+    private void serve(Socket s) {
+        try (s) {
+            s.setSoTimeout(5_000);
+            DataInputStream in = new DataInputStream(s.getInputStream());
+            long number = in.readLong();
+            int cents = in.readInt();
+            long receipt = cents > 0 ? pay(number, cents) : REFUSED;
+            new DataOutputStream(s.getOutputStream()).writeLong(receipt);
+        } catch (IOException e) {
+            // the client has gone, or it sent only half a request
+        }
+    }
+
+    @Override
+    public void close() throws IOException {
+        listener.close();
+    }
+}
+\end{minted}
+
+The method \texttt{pay} is the interesting one. Better desks will replace it later in this chapter. If the amount is not positive, the desk answers $-1$, a clear ``no''.
+
+Now we need accidents. \texttt{FaultProxy} of Section~\ref{sec:ch9-faults} damages the way back. Listing~\ref{lst:ch11-lossylink} is a smaller relative, which can also lose the request. It is short because it knows how long the messages are.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A link that loses the request or the answer}
+\label{lst:ch11-lossylink}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.function.Supplier;
+
+/** Stands between client and desk, and loses the request or the answer. */
+class LossyLink implements AutoCloseable {
+
+    enum Loss { NONE, REQUEST, ANSWER }
+
+    private final ServerSocket listener =
+            new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+    private final int target;
+    private final Supplier<Loss> next;
+
+    LossyLink(int target, Supplier<Loss> next) throws IOException {
+        this.target = target;
+        this.next = next;
+        Thread.ofVirtual().start(this::accept);
+    }
+
+    int port() {
+        return listener.getLocalPort();
+    }
+
+    private void accept() {
+        try {
+            while (true) {
+                Socket client = listener.accept();
+                Loss loss = next.get();
+                Thread.ofVirtual().start(() -> pass(client, loss));
+            }
+        } catch (IOException e) {
+            // closed
+        }
+    }
+
+    private void pass(Socket client, Loss loss) {
+        try (client) {
+            byte[] request = client.getInputStream().readNBytes(12);
+            if (loss == Loss.REQUEST) {
+                return;                                  // the desk sees nothing
+            }
+            try (Socket desk = new Socket(InetAddress.getLoopbackAddress(), target)) {
+                desk.getOutputStream().write(request);
+                byte[] answer = desk.getInputStream().readNBytes(8);
+                if (loss == Loss.NONE) {
+                    client.getOutputStream().write(answer);
+                }
+            }
+        } catch (IOException e) {
+            // one side has gone
+        }
+    }
+
+    @Override
+    public void close() throws IOException {
+        listener.close();
+    }
+}
+\end{minted}
+
+Listing~\ref{lst:ch11-unknown} sends one payment for each kind of loss, and then looks into the cash box.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{One payment, three times}
+\label{lst:ch11-unknown}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+
+/** Loses the request, and then the answer. What does the client see? */
+public class UnknownResult {
+
+    public static void main(String[] args) throws IOException {
+        for (LossyLink.Loss loss : LossyLink.Loss.values()) {
+            try (CashDesk desk = new CashDesk(0);
+                    LossyLink link = new LossyLink(desk.port(), () -> loss)) {
+                String result;
+                try {
+                    result = "receipt " + pay(link.port(), 1, 320, 1_000);
+                } catch (IOException e) {
+                    result = e.toString();
+                }
+                System.out.printf("lost: %-8s client: %-22s  desk took %d cents%n",
+                        loss, result, desk.charged());
+            }
+        }
+    }
+
+    /** One try: one connection, one request, one answer. */
+    static long pay(int port, long number, int cents, int millis) throws IOException {
+        try (Socket s = new Socket()) {
+            s.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), port),
+                    millis);
+            s.setSoTimeout(millis);
+            s.getOutputStream().write(
+                    ByteBuffer.allocate(12).putLong(number).putInt(cents).array());
+            return new DataInputStream(s.getInputStream()).readLong();
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of UnknownResult (Java 25.0.5.1)}
+\label{lst:ch11-unknown-output}
+\begin{minted}[linenos=false]{text}
+lost: NONE     client: receipt 1               desk took 320 cents
+lost: REQUEST  client: java.io.EOFException    desk took 0 cents
+lost: ANSWER   client: java.io.EOFException    desk took 320 cents
+\end{minted}
+\end{listing}
+
+The last two lines are the problem of this chapter. The exception is the same, but in one case the desk took 320~cents, and in the other it took nothing. \textbf{An error does not mean ``it did not happen''. It means ``I do not know''.} A timeout means the same.
+
+This unknown result is not a weakness of our programs. It is a famous problem of computer science, the \emph{Two Generals' Problem}.
+
+\subsection{The Two Generals' Problem}
+\label{sec:ch11-generals}
+
+Two generals stand on two hills, and the enemy is in the valley between them. They win only if both attack at the same time. The first one sends a messenger: ``We attack at dawn.'' But the messenger must cross the valley, and may be caught. So the first general waits for an answer. The answer must cross the valley too, and now the second general does not know whether it arrived.
+
+Our client and our desk are the two generals, and the network is the valley. Could the desk ask back, ``did you get my answer?'' Figure~\ref{fig:ch11-generals} shows why this never ends.
+
+\begin{figure}[H]
+\caption{The sender of the last message never knows}
+\label{fig:ch11-generals}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn,] at (0.00,0.20) {client};
+  \node[dkey,] at (9.00,0.20) {desk};
+  \draw[gray] (0.00,-0.20) -- (0.00,-3.90);
+  \draw[gray] (9.00,-0.20) -- (9.00,-3.90);
+  \draw[->,thick] (0.00,-0.90) -- (9.00,-0.90);
+  \node[] at (4.50,-0.72) {pay 320 cents};
+  \node[anchor=east,text=red!70!black] at (-0.20,-0.90) {did it arrive?};
+  \draw[->,thick] (9.00,-1.70) -- (0.00,-1.70);
+  \node[] at (4.50,-1.52) {I have it};
+  \node[anchor=west,text=red!70!black] at (9.20,-1.70) {did my answer arrive?};
+  \draw[->,thick] (0.00,-2.50) -- (9.00,-2.50);
+  \node[] at (4.50,-2.32) {I know that you have it};
+  \node[anchor=east,text=red!70!black] at (-0.20,-2.50) {did that arrive?};
+  \draw[->,thick] (9.00,-3.30) -- (0.00,-3.30);
+  \node[] at (4.50,-3.12) {I know that you know \ldots};
+  \node[anchor=west,text=red!70!black] at (9.20,-3.30) {\ldots};
+\end{tikzpicture}
+\end{figure}
+
+Each message can be lost, also the last one. So the one who sends the last message never knows whether it arrived. It is proved that no protocol solves this, however many messages it sends. \gls{tcp} does not solve it either. We cannot remove the doubt. But our case is easier than that of the generals: the two sides do not have to act at the same moment. So we can make the doubt harmless: if asking twice has the same effect as asking once, the client simply asks again.
+
+\section{A Number for Each Request}
+\label{sec:ch11-number}
+
+\subsection{Which Requests May Be Repeated?}
+
+Some requests are harmless by nature. An operation is called \emph{idempotent} if doing it several times has the same effect as doing it once. Table~\ref{tab:ch11-idem} has examples.
+
+\begin{table}[H]
+\caption{Is it safe to send the request again?}
+\label{tab:ch11-idem}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{4.8cm}>{\raggedright\arraybackslash}p{1.9cm}>{\raggedright\arraybackslash}p{6.0cm}}
+\hline
+\textbf{Request} & \textbf{Again?} & \textbf{Why} \\ \hline\hline
+What does Assam cost? & yes & it changes nothing \\ \hline
+Set the price of Assam to 320 & yes & afterwards it is 320, once or five times \\ \hline
+Delete order 1001 & yes & it is gone. But the second answer may be ``not found'', and that is not an error \\ \hline
+Raise the price by 10 & \textbf{no} & each time it rises again \\ \hline
+Take 320 cents & \textbf{no} & each time money is taken \\ \hline
+Append a line to a file & \textbf{no} & the line is there twice \\ \hline
+\end{tabular}
+\end{table}
+
+Often you can choose the harmless form. ``Set the price to 330'' does the same as ``raise it by 10'', and it can be repeated. There is one limit: if somebody else changes the price between your two tries, your second try destroys that change. \gls{http} has the same word for some of its methods (\vthree{http}).
+
+\subsection{The Desk Remembers}
+
+``Take 320~cents'' has no harmless form, so we make one. The client gives each payment a number, and the desk remembers the numbers (Figure~\ref{fig:ch11-remember}).
+
+\begin{figure}[H]
+\caption{The desk recognises the second try by its number}
+\label{fig:ch11-remember}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn] at (0,0) {client};
+  \node[dkey] at (8.00,0) {desk};
+  \draw[gray] (0.00,-0.40) -- (0.00,-4.60);
+  \draw[gray] (8.00,-0.40) -- (8.00,-4.60);
+  \draw[->,thick] (0,-0.95) -- node[above] {number 1001, 320 cents} (8.00,-0.95);
+  \node[anchor=west,align=left] at (8.20,-1.20) {new number: takes 320 cents,\\writes down 1001 $\rightarrow$ receipt 7};
+  \draw[->,thick] (8.00,-1.75) -- (4.10,-1.75);
+  \draw[very thick,red!70!black] (3.82,-1.88) -- (4.08,-1.62);
+  \draw[very thick,red!70!black] (3.82,-1.62) -- (4.08,-1.88);
+  \node[] at (6.00,-1.55) {receipt 7};
+  \node[anchor=east,align=right,text=red!70!black] at (-0.20,-2.30) {no answer:\\ask again};
+  \draw[->,thick] (0,-2.90) -- node[above] {\textbf{the same number} 1001, 320 cents} (8.00,-2.90);
+  \node[anchor=west,align=left,text=green!45!black] at (8.20,-3.15) {knows 1001:\\takes nothing};
+  \draw[<-,thick] (0,-3.90) -- node[above] {receipt 7 again} (8.00,-3.90);
+\end{tikzpicture}
+\end{figure}
+
+Listing~\ref{lst:ch11-remembering} needs one map for it. It has a mistake, and Section~\ref{sec:ch11-sametime} will find it.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A desk with a memory}
+\label{lst:ch11-remembering}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.io.IOException;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+/** Knows the numbers of old requests, and gives the old answer again. */
+class RememberingDesk extends CashDesk {
+
+    private final Map<Long, Long> answers = new ConcurrentHashMap<>();
+
+    RememberingDesk(int bankMillis) throws IOException {
+        super(bankMillis);
+    }
+
+    @Override
+    long pay(long number, int cents) throws IOException {
+        Long old = answers.get(number);
+        if (old != null) {
+            return old;                              // seen before: do not charge
+        }
+        long receipt = charge(cents);
+        answers.put(number, receipt);
+        return receipt;
+    }
+}
+\end{minted}
+
+The desk gives the \emph{old answer} again, and not an error such as ``already paid''. The client did not get the first answer, so it needs this one.
+
+Listing~\ref{lst:ch11-threeways} compares three designs. The link loses a tenth of the requests and a tenth of the answers. The random numbers start from a fixed value, so each run is the same.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Five hundred payments over a bad link}
+\label{lst:ch11-threeways}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.io.IOException;
+import java.util.Random;
+
+/** 500 payments of one cent over a bad link, with three kinds of client and desk. */
+public class ThreeWays {
+
+    static final int PAYMENTS = 500;
+
+    public static void main(String[] args) throws IOException {
+        run("one try", new CashDesk(0), 1);
+        run("up to 10 tries", new CashDesk(0), 10);
+        run("10 tries and memory", new RememberingDesk(0), 10);
+    }
+
+    static void run(String name, CashDesk desk, int tries) throws IOException {
+        Random random = new Random(11);
+        try (desk; LossyLink link = new LossyLink(desk.port(), () -> loss(random))) {
+            int receipts = 0;
+            for (int number = 1; number <= PAYMENTS; number++) {
+                if (payWithRetry(link.port(), number, tries)) {
+                    receipts++;
+                }
+            }
+            System.out.printf("%-20s  customers with a receipt %d, cents taken %d%n",
+                    name, receipts, desk.charged());
+        }
+    }
+
+    /** The number stays the same in each try. That is the whole trick. */
+    static boolean payWithRetry(int port, long number, int tries) {
+        for (int i = 0; i < tries; i++) {
+            try {
+                UnknownResult.pay(port, number, 1, 1_000);
+                return true;
+            } catch (IOException e) {
+                // unknown result: try again (a real client waits first)
+            }
+        }
+        return false;
+    }
+
+    static LossyLink.Loss loss(Random random) {
+        return switch (random.nextInt(10)) {
+            case 0 -> LossyLink.Loss.REQUEST;
+            case 1 -> LossyLink.Loss.ANSWER;
+            default -> LossyLink.Loss.NONE;
+        };
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of ThreeWays (Java 25.0.5.1)}
+\label{lst:ch11-threeways-output}
+\begin{minted}[linenos=false]{text}
+one try               customers with a receipt 409, cents taken 456
+up to 10 tries        customers with a receipt 500, cents taken 557
+10 tries and memory   customers with a receipt 500, cents taken 500
+\end{minted}
+\end{listing}
+
+\begin{figure}[H]
+\caption{500 payments of one cent over a bad link (measured)}
+\label{fig:ch11-ways}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east] at (-0.15,0.00) {one try};
+  \draw[draw,fill=blue!25] (0.00,0.00) rectangle (6.13,0.34);
+  \draw[draw,fill=red!25] (0.00,-0.34) rectangle (6.84,0.00);
+  \node[anchor=east] at (6.05,0.17) {409};
+  \node[anchor=east] at (6.76,-0.17) {456};
+  \node[anchor=east] at (-0.15,-1.15) {up to 10 tries};
+  \draw[draw,fill=blue!25] (0.00,-1.15) rectangle (7.50,-0.81);
+  \draw[draw,fill=red!25] (0.00,-1.49) rectangle (8.36,-1.15);
+  \node[anchor=east] at (7.42,-0.98) {500};
+  \node[anchor=east] at (8.28,-1.32) {557};
+  \node[anchor=east] at (-0.15,-2.30) {10 tries and memory};
+  \draw[draw,fill=blue!25] (0.00,-2.30) rectangle (7.50,-1.96);
+  \draw[draw,fill=green!25] (0.00,-2.64) rectangle (7.50,-2.30);
+  \node[anchor=east] at (7.42,-2.13) {500};
+  \node[anchor=east] at (7.42,-2.47) {500};
+  \draw[dashed,gray] (7.50,0.65) -- (7.50,-2.75);
+  \node[text=gray] at (7.50,0.80) {500 payments wanted};
+  \draw[draw,fill=blue!25] (9.10,0.00) rectangle (9.40,0.25);
+  \node[anchor=west] at (9.45,0.13) {have a receipt};
+  \draw[draw,fill=red!25] (9.10,-0.45) rectangle (9.40,-0.20);
+  \node[anchor=west] at (9.45,-0.33) {cents: wrong};
+  \draw[draw,fill=green!25] (9.10,-0.90) rectangle (9.40,-0.65);
+  \node[anchor=west] at (9.45,-0.78) {cents: right};
+\end{tikzpicture}
+\end{figure}
+
+Figure~\ref{fig:ch11-ways} shows the difference:
+\begin{itemize}
+    \item \textbf{One try.} 91~customers have no receipt. 47 of them paid anyway.
+    \item \textbf{Ten tries, no memory.} Everybody has a receipt, but the desk took 557~cents. That is 57~cents too much: some payments were taken twice, or even more often.
+    \item \textbf{Ten tries and memory.} 500~receipts and 500~cents. The link was just as bad, and nobody noticed.
+\end{itemize}
+
+\subsection{What Is a Good Number?}
+
+The number belongs to the \emph{wish}, and not to the try (Figure~\ref{fig:ch11-intent}). It is created once, when the customer clicks, and before the first try. A program that creates a new number inside the loop has no protection at all, although it looks right. (The request numbers of Section~\ref{sec:ch6-protocol} are something else. They find the right answer on one connection, and they mean nothing on the next one.)
+
+\begin{figure}[H]
+\caption{One number for each wish of the customer, not for each try}
+\label{fig:ch11-intent}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[->,thick] (0.00,0.00) -- (13.20,0.00);
+  \node[anchor=east] at (13.20,-0.25) {time};
+  \draw[->,very thick,blue!70!black] (0.80,0.75) -- (0.80,0.05);
+  \node[text=blue!70!black] at (0.80,0.95) {\textbf{click}};
+  \draw[->,very thick,blue!70!black] (7.80,0.75) -- (7.80,0.05);
+  \node[text=blue!70!black] at (7.80,0.95) {\textbf{click}};
+  \node[ddata,minimum width=1.1cm,minimum height=.5cm] at (1.40,-0.75) {1001};
+  \draw[gray] (1.40,-0.05) -- (1.40,-0.48);
+  \node[ddata,minimum width=1.1cm,minimum height=.5cm] at (3.10,-0.75) {1001};
+  \draw[gray] (3.10,-0.05) -- (3.10,-0.48);
+  \node[ddata,minimum width=1.1cm,minimum height=.5cm] at (4.90,-0.75) {1001};
+  \draw[gray] (4.90,-0.05) -- (4.90,-0.48);
+  \node[dout,minimum width=1.1cm,minimum height=.5cm] at (8.40,-0.75) {1002};
+  \draw[gray] (8.40,-0.05) -- (8.40,-0.48);
+  \node[dout,minimum width=1.1cm,minimum height=.5cm] at (10.30,-0.75) {1002};
+  \draw[gray] (10.30,-0.05) -- (10.30,-0.48);
+  \draw[decorate,decoration={brace,mirror},] (0.85,-1.15) -- node[below=3pt,align=center] {three tries, one tea} (5.45,-1.15);
+  \draw[decorate,decoration={brace,mirror},] (7.85,-1.15) -- node[below=3pt,align=center] {two tries, another tea} (10.85,-1.15);
+\end{tikzpicture}
+\end{figure}
+
+\begin{itemize}
+    \item \textbf{Do not use the content} as the number. A customer who orders the same tea twice wants two cups.
+    \item \textbf{Do not use the time.} Two requests can have the same millisecond.
+    \item \textbf{Use 128 random bits}, for example \texttt{UUID.randomUUID()}. Then no server has to hand out numbers, and nobody can guess them. Our programs use small numbers only because they are easier to read.
+    \item \textbf{Or count}, if each client has one connection and sends one request after the other. Then the desk needs only the last number of each client and its answer.
+\end{itemize}
+
+\subsection{The Same Number, Another Request}
+
+What if a number comes again, but with another amount? This is a mistake in the client, or an attack. The desk must refuse it, and not send the old receipt for a new amount. So it stores what the request was. A short hash of the request, a \emph{fingerprint}, is enough.
+
+There is a trap. Figure~\ref{fig:ch11-finger} shows two requests with the fields customer, cents and text.
+
+\begin{figure}[H]
+\caption{Two different requests: the borders of the fields decide}
+\label{fig:ch11-finger}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east] at (-0.20,0.00) {request 1};
+  \draw[fill=blue!15] (0.00,-0.25) rectangle (0.42,0.25);
+  \node[] at (0.21,0.00) {\texttt{a}};
+  \draw[fill=blue!15] (0.42,-0.25) rectangle (0.84,0.25);
+  \node[] at (0.63,0.00) {\texttt{n}};
+  \draw[fill=blue!15] (0.84,-0.25) rectangle (1.26,0.25);
+  \node[] at (1.05,0.00) {\texttt{n}};
+  \draw[fill=blue!15] (1.26,-0.25) rectangle (1.68,0.25);
+  \node[] at (1.47,0.00) {\texttt{a}};
+  \draw[fill=yellow!30] (1.68,-0.25) rectangle (2.10,0.25);
+  \node[] at (1.89,0.00) {\texttt{3}};
+  \draw[fill=yellow!30] (2.10,-0.25) rectangle (2.52,0.25);
+  \node[] at (2.31,0.00) {\texttt{2}};
+  \draw[fill=yellow!30] (2.52,-0.25) rectangle (2.94,0.25);
+  \node[] at (2.73,0.00) {\texttt{0}};
+  \draw[fill=green!18] (2.94,-0.25) rectangle (3.36,0.25);
+  \node[] at (3.15,0.00) {\texttt{2}};
+  \draw[fill=green!18] (3.36,-0.25) rectangle (3.78,0.25);
+  \node[] at (3.57,0.00) {\texttt{\char32}};
+  \draw[fill=green!18] (3.78,-0.25) rectangle (4.20,0.25);
+  \node[] at (3.99,0.00) {\texttt{t}};
+  \draw[fill=green!18] (4.20,-0.25) rectangle (4.62,0.25);
+  \node[] at (4.41,0.00) {\texttt{e}};
+  \draw[fill=green!18] (4.62,-0.25) rectangle (5.04,0.25);
+  \node[] at (4.83,0.00) {\texttt{a}};
+  \node[anchor=east] at (-0.20,-1.00) {request 2};
+  \draw[fill=blue!15] (0.00,-1.25) rectangle (0.42,-0.75);
+  \node[] at (0.21,-1.00) {\texttt{a}};
+  \draw[fill=blue!15] (0.42,-1.25) rectangle (0.84,-0.75);
+  \node[] at (0.63,-1.00) {\texttt{n}};
+  \draw[fill=blue!15] (0.84,-1.25) rectangle (1.26,-0.75);
+  \node[] at (1.05,-1.00) {\texttt{n}};
+  \draw[fill=blue!15] (1.26,-1.25) rectangle (1.68,-0.75);
+  \node[] at (1.47,-1.00) {\texttt{a}};
+  \draw[fill=yellow!30] (1.68,-1.25) rectangle (2.10,-0.75);
+  \node[] at (1.89,-1.00) {\texttt{3}};
+  \draw[fill=yellow!30] (2.10,-1.25) rectangle (2.52,-0.75);
+  \node[] at (2.31,-1.00) {\texttt{2}};
+  \draw[fill=yellow!30] (2.52,-1.25) rectangle (2.94,-0.75);
+  \node[] at (2.73,-1.00) {\texttt{0}};
+  \draw[fill=yellow!30] (2.94,-1.25) rectangle (3.36,-0.75);
+  \node[] at (3.15,-1.00) {\texttt{2}};
+  \draw[fill=green!18] (3.36,-1.25) rectangle (3.78,-0.75);
+  \node[] at (3.57,-1.00) {\texttt{\char32}};
+  \draw[fill=green!18] (3.78,-1.25) rectangle (4.20,-0.75);
+  \node[] at (3.99,-1.00) {\texttt{t}};
+  \draw[fill=green!18] (4.20,-1.25) rectangle (4.62,-0.75);
+  \node[] at (4.41,-1.00) {\texttt{e}};
+  \draw[fill=green!18] (4.62,-1.25) rectangle (5.04,-0.75);
+  \node[] at (4.83,-1.00) {\texttt{a}};
+  \node[anchor=base,font=\small\bfseries] at (2.52,0.70) {only joined: the same twelve letters};
+  \node[anchor=base,font=\small\bfseries] at (9.60,0.70) {with lengths: different};
+  \draw[fill=gray!35] (6.30,-0.25) rectangle (6.72,0.25);
+  \node[] at (6.51,0.00) {\texttt{4}};
+  \draw[fill=blue!15] (6.72,-0.25) rectangle (7.14,0.25);
+  \node[] at (6.93,0.00) {\texttt{a}};
+  \draw[fill=blue!15] (7.14,-0.25) rectangle (7.56,0.25);
+  \node[] at (7.35,0.00) {\texttt{n}};
+  \draw[fill=blue!15] (7.56,-0.25) rectangle (7.98,0.25);
+  \node[] at (7.77,0.00) {\texttt{n}};
+  \draw[fill=blue!15] (7.98,-0.25) rectangle (8.40,0.25);
+  \node[] at (8.19,0.00) {\texttt{a}};
+  \draw[fill=gray!35] (8.40,-0.25) rectangle (8.82,0.25);
+  \node[] at (8.61,0.00) {\texttt{3}};
+  \draw[fill=yellow!30] (8.82,-0.25) rectangle (9.24,0.25);
+  \node[] at (9.03,0.00) {\texttt{3}};
+  \draw[fill=yellow!30] (9.24,-0.25) rectangle (9.66,0.25);
+  \node[] at (9.45,0.00) {\texttt{2}};
+  \draw[fill=yellow!30] (9.66,-0.25) rectangle (10.08,0.25);
+  \node[] at (9.87,0.00) {\texttt{0}};
+  \draw[fill=gray!35] (10.08,-0.25) rectangle (10.50,0.25);
+  \node[] at (10.29,0.00) {\texttt{5}};
+  \draw[fill=green!18] (10.50,-0.25) rectangle (10.92,0.25);
+  \node[] at (10.71,0.00) {\texttt{2}};
+  \draw[fill=green!18] (10.92,-0.25) rectangle (11.34,0.25);
+  \node[] at (11.13,0.00) {\texttt{\char32}};
+  \draw[fill=green!18] (11.34,-0.25) rectangle (11.76,0.25);
+  \node[] at (11.55,0.00) {\texttt{t}};
+  \draw[fill=green!18] (11.76,-0.25) rectangle (12.18,0.25);
+  \node[] at (11.97,0.00) {\texttt{e}};
+  \draw[fill=green!18] (12.18,-0.25) rectangle (12.60,0.25);
+  \node[] at (12.39,0.00) {\texttt{a}};
+  \draw[fill=gray!35] (6.30,-1.25) rectangle (6.72,-0.75);
+  \node[] at (6.51,-1.00) {\texttt{4}};
+  \draw[fill=blue!15] (6.72,-1.25) rectangle (7.14,-0.75);
+  \node[] at (6.93,-1.00) {\texttt{a}};
+  \draw[fill=blue!15] (7.14,-1.25) rectangle (7.56,-0.75);
+  \node[] at (7.35,-1.00) {\texttt{n}};
+  \draw[fill=blue!15] (7.56,-1.25) rectangle (7.98,-0.75);
+  \node[] at (7.77,-1.00) {\texttt{n}};
+  \draw[fill=blue!15] (7.98,-1.25) rectangle (8.40,-0.75);
+  \node[] at (8.19,-1.00) {\texttt{a}};
+  \draw[fill=gray!35] (8.40,-1.25) rectangle (8.82,-0.75);
+  \node[] at (8.61,-1.00) {\texttt{4}};
+  \draw[fill=yellow!30] (8.82,-1.25) rectangle (9.24,-0.75);
+  \node[] at (9.03,-1.00) {\texttt{3}};
+  \draw[fill=yellow!30] (9.24,-1.25) rectangle (9.66,-0.75);
+  \node[] at (9.45,-1.00) {\texttt{2}};
+  \draw[fill=yellow!30] (9.66,-1.25) rectangle (10.08,-0.75);
+  \node[] at (9.87,-1.00) {\texttt{0}};
+  \draw[fill=yellow!30] (10.08,-1.25) rectangle (10.50,-0.75);
+  \node[] at (10.29,-1.00) {\texttt{2}};
+  \draw[fill=gray!35] (10.50,-1.25) rectangle (10.92,-0.75);
+  \node[] at (10.71,-1.00) {\texttt{4}};
+  \draw[fill=green!18] (10.92,-1.25) rectangle (11.34,-0.75);
+  \node[] at (11.13,-1.00) {\texttt{\char32}};
+  \draw[fill=green!18] (11.34,-1.25) rectangle (11.76,-0.75);
+  \node[] at (11.55,-1.00) {\texttt{t}};
+  \draw[fill=green!18] (11.76,-1.25) rectangle (12.18,-0.75);
+  \node[] at (11.97,-1.00) {\texttt{e}};
+  \draw[fill=green!18] (12.18,-1.25) rectangle (12.60,-0.75);
+  \node[] at (12.39,-1.00) {\texttt{a}};
+\end{tikzpicture}
+\end{figure}
+
+If you only join the fields and hash the result, the borders are lost, and both requests get the same fingerprint. The remedy is a length in front of each field. TupleHash (NIST SP~800-185) is a hash function that does exactly this: it hashes a list of fields. The \gls{jdk} does not have it, but \gls{bc} does. Listing~\ref{lst:ch11-fingerprint} compares it with the wrong way.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Fingerprints of three requests}
+\label{lst:ch11-fingerprint}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
+import java.util.HexFormat;
+import org.bouncycastle.crypto.digests.TupleHash;
+
+/** Is this the same request as before? Compare short fingerprints. */
+public class Fingerprint {
+
+    public static void main(String[] args) throws NoSuchAlgorithmException {
+        String[][] requests = {
+            {"anna", "320", "2 tea"},                // the first request
+            {"anna", "320", "2 tea"},                // the same again
+            {"anna", "3202", " tea"},                // ten times as expensive
+        };
+        for (String[] fields : requests) {
+            System.out.println(Arrays.toString(fields));
+            System.out.println("  SHA-256    " + hex(joined(fields)));
+            System.out.println("  TupleHash  " + hex(tuple(fields)));
+        }
+    }
+
+    /** Wrong: the borders between the fields are lost. */
+    static byte[] joined(String... fields) throws NoSuchAlgorithmException {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        for (String f : fields) {
+            digest.update(f.getBytes(StandardCharsets.UTF_8));
+        }
+        return digest.digest();
+    }
+
+    /** Right: TupleHash puts the length in front of each field. */
+    static byte[] tuple(String... fields) {
+        byte[] purpose = "tea shop payment".getBytes(StandardCharsets.UTF_8);
+        TupleHash hash = new TupleHash(128, purpose, 256);
+        for (String f : fields) {
+            byte[] bytes = f.getBytes(StandardCharsets.UTF_8);
+            hash.update(bytes, 0, bytes.length);     // one call for each field
+        }
+        byte[] result = new byte[hash.getDigestSize()];
+        hash.doFinal(result, 0);
+        return result;
+    }
+
+    static String hex(byte[] bytes) {
+        return HexFormat.of().formatHex(bytes, 0, 12) + "...";
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of Fingerprint (Java 25.0.5.1, BC 1.87)}
+\label{lst:ch11-fingerprint-output}
+\begin{minted}[linenos=false]{text}
+[anna, 320, 2 tea]
+  SHA-256    911e089cf8e4a48c27a47d97...
+  TupleHash  952bd8291dd8952fb7909e24...
+[anna, 320, 2 tea]
+  SHA-256    911e089cf8e4a48c27a47d97...
+  TupleHash  952bd8291dd8952fb7909e24...
+[anna, 3202,  tea]
+  SHA-256    911e089cf8e4a48c27a47d97...
+  TupleHash  9e18c231d2f451445cafd669...
+\end{minted}
+\end{listing}
+
+SHA-256 gives the same value for a payment of 320 and of 3202~cents. This is not the fault of SHA-256: it got the same bytes. TupleHash sees the difference. The text for the purpose makes sure that a fingerprint of a payment never equals a fingerprint for something else. Without \gls{bc}, write the lengths yourself, as in Section~\ref{sec:ch10-versions}, and use SHA-256.
+
+\subsection{How Long to Remember}
+
+The memory cannot grow forever. But if the desk forgets a number too early, a late try is a new request (Figure~\ref{fig:ch11-window}).
+
+\begin{figure}[H]
+\caption{The memory must live longer than the last try}
+\label{fig:ch11-window}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[->,thick] (0.00,0.00) -- (13.20,0.00);
+  \node[anchor=east] at (13.20,-0.28) {time};
+  \draw[->,thick,blue!70!black] (0.60,0.60) -- (0.60,0.05);
+  \draw[->,thick,blue!70!black] (1.60,0.60) -- (1.60,0.05);
+  \draw[->,thick,blue!70!black] (3.40,0.60) -- (3.40,0.05);
+  \draw[->,thick,blue!70!black] (6.60,0.60) -- (6.60,0.05);
+  \node[text=blue!70!black] at (3.40,0.85) {the tries of the client};
+  \node[text=blue!70!black] at (6.60,0.85) {the last one};
+  \draw[draw,fill=green!25] (0.70,-0.99) rectangle (9.40,-0.51);
+  \node[] at (5.05,-0.75) {the desk remembers the number: safe};
+  \draw[draw,fill=red!25] (0.70,-1.79) rectangle (4.60,-1.31);
+  \node[] at (2.65,-1.55) {forgets too early};
+  \draw[dashed,gray] (6.60,-0.05) -- (6.60,-1.85);
+  \node[anchor=west,text=red!70!black] at (6.80,-1.55) {the last try is a new request: paid twice};
+\end{tikzpicture}
+\end{figure}
+
+So both sides need an agreement: ``a client tries for at most one hour, and the server remembers for one day''. Write it into the specification. Leave a lot of space between the two times, because messages can wait in queues, and a client can be switched off for a while.
+
+\section{Two Tries at the Same Time}
+\label{sec:ch11-sametime}
+
+\texttt{RememberingDesk} looks into the map, takes the money, and writes into the map. Between the first and the last step there is a gap. Usually it is short. But if the bank is slow, the client loses patience and asks again \emph{while the first try is still working}. The second try finds nothing in the map. Listing~\ref{lst:ch11-sametime} builds this case.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{An impatient client and a slow bank}
+\label{lst:ch11-sametime}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.io.IOException;
+
+/** The bank needs 350 ms, but the client asks again after 100 ms. */
+public class SameTime {
+
+    static final int BANK = 350;
+
+    public static void main(String[] args) throws Exception {
+        try (CashDesk looksFirst = new RememberingDesk(BANK);
+                CashDesk once = new OnceDesk(BANK)) {
+            run(looksFirst);
+            run(once);
+        }
+    }
+
+    static void run(CashDesk desk) throws Exception {
+        System.out.println(desk.getClass().getSimpleName());
+        for (int i = 1; i <= 10; i++) {
+            try {
+                long receipt = UnknownResult.pay(desk.port(), 1, 320, 100);
+                System.out.printf("  try %d: receipt %d%n", i, receipt);
+                break;
+            } catch (IOException e) {
+                System.out.printf("  try %d: %s%n", i, e.getMessage());
+            }
+        }
+        Thread.sleep(BANK);                          // let the other tries end
+        System.out.println("  cents taken: " + desk.charged());
+    }
+}
+\end{minted}
+
+The desk that repairs it is Listing~\ref{lst:ch11-oncedesk}. It writes the number down \emph{before} it works. The map does not hold the answer, but a promise of an answer, a \texttt{CompletableFuture}.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The first one works and the others wait}
+\label{lst:ch11-oncedesk}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.io.IOException;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+
+/** The first request with a number works. All others wait for its answer. */
+class OnceDesk extends CashDesk {
+
+    private final Map<Long, CompletableFuture<Long>> answers =
+            new ConcurrentHashMap<>();
+
+    OnceDesk(int bankMillis) throws IOException {
+        super(bankMillis);
+    }
+
+    @Override
+    long pay(long number, int cents) throws IOException {
+        CompletableFuture<Long> mine = new CompletableFuture<>();
+        CompletableFuture<Long> first = answers.putIfAbsent(number, mine);
+        if (first == null) {
+            try {
+                mine.complete(charge(cents));
+            } catch (IOException e) {
+                answers.remove(number);              // not charged: a later try may
+                mine.completeExceptionally(e);       // work
+            }
+            first = mine;
+        }
+        try {
+            return first.join();
+        } catch (CompletionException e) {
+            throw new IOException("payment failed", e);
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of SameTime (Java 25.0.5.1)}
+\label{lst:ch11-sametime-output}
+\begin{minted}[linenos=false]{text}
+RememberingDesk
+  try 1: Read timed out
+  try 2: Read timed out
+  try 3: Read timed out
+  try 4: Read timed out
+  try 5: receipt 1
+  cents taken: 1280
+OnceDesk
+  try 1: Read timed out
+  try 2: Read timed out
+  try 3: Read timed out
+  try 4: receipt 1
+  cents taken: 320
+\end{minted}
+\end{listing}
+
+\begin{figure}[H]
+\caption{The client asks again every 100 ms, and the bank needs 350 ms}
+\label{fig:ch11-sametime}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east,font=\small\bfseries] at (-0.20,0.75) {RememberingDesk};
+  \node[anchor=east] at (-0.20,0.10) {try 1};
+  \draw[draw,fill=red!25] (0.00,-0.10) rectangle (4.72,0.30);
+  \node[] at (2.36,0.10) {bank: takes 320};
+  \node[anchor=east] at (-0.20,-0.42) {try 2};
+  \draw[draw,fill=red!25] (1.35,-0.62) rectangle (6.08,-0.22);
+  \node[] at (3.71,-0.42) {bank: takes 320};
+  \node[anchor=east] at (-0.20,-0.94) {try 3};
+  \draw[draw,fill=red!25] (2.70,-1.14) rectangle (7.42,-0.74);
+  \node[] at (5.06,-0.94) {bank: takes 320};
+  \node[anchor=east] at (-0.20,-1.46) {try 4};
+  \draw[draw,fill=red!25] (4.05,-1.66) rectangle (8.78,-1.26);
+  \node[] at (6.41,-1.46) {bank: takes 320};
+  \node[anchor=east] at (-0.20,-1.98) {try 5};
+  \draw[draw,fill=green!30] (5.40,-2.18) rectangle (5.80,-1.78);
+  \node[] at (5.60,-1.98) {};
+  \node[anchor=west] at (5.94,-1.98) {finds receipt 1};
+  \node[text=red!70!black] at (10.00,-0.70) {\textbf{1280 cents}};
+  \node[anchor=east,font=\small\bfseries] at (-0.20,-3.00) {OnceDesk};
+  \node[anchor=east] at (-0.20,-3.65) {try 1};
+  \draw[draw,fill=green!30] (0.00,-3.85) rectangle (4.72,-3.45);
+  \node[] at (2.36,-3.65) {bank: takes 320};
+  \node[anchor=east] at (-0.20,-4.17) {try 2};
+  \draw[draw,fill=gray!20] (1.35,-4.37) rectangle (4.72,-3.97);
+  \node[] at (3.04,-4.17) {waits};
+  \node[anchor=east] at (-0.20,-4.69) {try 3};
+  \draw[draw,fill=gray!20] (2.70,-4.89) rectangle (4.72,-4.49);
+  \node[] at (3.71,-4.69) {waits};
+  \node[anchor=east] at (-0.20,-5.21) {try 4};
+  \draw[draw,fill=gray!20] (4.05,-5.41) rectangle (4.72,-5.01);
+  \node[] at (4.39,-5.21) {};
+  \node[anchor=west] at (4.86,-5.21) {gets receipt 1};
+  \node[text=green!45!black] at (10.00,-4.40) {\textbf{320 cents}};
+  \draw[->,thick] (0.00,-5.80) -- (9.00,-5.80);
+  \draw[] (0.00,-5.80) -- (0.00,-5.90);
+  \node[] at (0.00,-6.10) {0};
+  \draw[] (1.35,-5.80) -- (1.35,-5.90);
+  \node[] at (1.35,-6.10) {100};
+  \draw[] (2.70,-5.80) -- (2.70,-5.90);
+  \node[] at (2.70,-6.10) {200};
+  \draw[] (4.05,-5.80) -- (4.05,-5.90);
+  \node[] at (4.05,-6.10) {300};
+  \draw[] (5.40,-5.80) -- (5.40,-5.90);
+  \node[] at (5.40,-6.10) {400};
+  \draw[] (6.75,-5.80) -- (6.75,-5.90);
+  \node[] at (6.75,-6.10) {500};
+  \draw[] (8.10,-5.80) -- (8.10,-5.90);
+  \node[] at (8.10,-6.10) {600};
+  \node[anchor=west] at (9.10,-5.80) {ms};
+\end{tikzpicture}
+\end{figure}
+
+Figure~\ref{fig:ch11-sametime} shows both runs. The first desk took the money four times. In the second one, this happens:
+\begin{enumerate}
+    \item \texttt{putIfAbsent} does two things in one step: it looks, and it writes if nothing is there. Exactly one thread gets \texttt{null}. This thread works.
+    \item All other threads get the future of the first one. They wait in \texttt{join}, and get the same receipt.
+    \item If the bank cannot be reached, the number is removed. Nothing was charged, so a later try may work.
+\end{enumerate}
+
+Figure~\ref{fig:ch11-states} shows the life of a number. Be careful with the red arrow. It is right only if you are \emph{sure} that nothing happened. If the bank did not answer, the desk has the same doubt as our client in Section~\ref{sec:ch11-unknown}. Then it must ask the bank again with the same number, and not forget it.
+
+\begin{figure}[H]
+\caption{The three states of a request number in the OnceDesk}
+\label{fig:ch11-states}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dgray] (n) at (0,0) {unknown};
+  \node[dkey] (w) at (5.2,0) {in work};
+  \node[ddata] (d) at (10.4,0) {done,\\with the answer};
+  \draw[->,thick] (n) -- node[above] {first request} (w);
+  \draw[->,thick] (w) -- node[above] {receipt} (d);
+  \draw[->,thick,red!70!black] (w.south) .. controls (5.2,-1.35) and (0,-1.35) .. node[below] {the bank was not reached: forget it} (n.south);
+  \node[text=blue!70!black] at (5.20,0.95) {another try waits};
+  \node[text=blue!70!black] at (10.40,0.95) {another try gets the same answer};
+\end{tikzpicture}
+\end{figure}
+
+A database can do the same as \texttt{putIfAbsent}: put the request number into a table with a unique key. The second insert fails. This also works if the desk runs on several computers, and a map in memory does not.
+
+\section{When the Server Crashes}
+\label{sec:ch11-crash}
+
+The memory of \texttt{OnceDesk} is in the \gls{jvm}. After a crash it is empty, and the next try pays again. So the desk must write to the disk, and the order of the steps is important:
+\begin{enumerate}
+    \item Write the payment \emph{and} its number to the disk, in one record.
+    \item Wait until the disk has it.
+    \item Only then send the receipt.
+\end{enumerate}
+
+Payment and number must be together. If they were in two files, a crash between them would leave a payment without a number, or a number without a payment. In a database, put both into one transaction.
+
+Listing~\ref{lst:ch11-journal} is a file to which we only append. Such a file is called a \emph{journal}, or a log. Each record ends with a checksum.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A journal of payments}
+\label{lst:ch11-journal}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.zip.CRC32;
+
+/** A file with one record for each payment: number (8), cents (4), CRC (4). */
+class Journal implements AutoCloseable {
+
+    static final int RECORD = 16;
+
+    private final FileChannel file;
+
+    Journal(Path path) throws IOException {
+        file = FileChannel.open(path, StandardOpenOption.CREATE,
+                StandardOpenOption.READ, StandardOpenOption.WRITE);
+    }
+
+    /** Reads the good records, and cuts off a record that is not complete. */
+    Map<Long, Integer> readAll() throws IOException {
+        Map<Long, Integer> payments = new LinkedHashMap<>();
+        ByteBuffer b = ByteBuffer.allocate(RECORD);
+        long good = 0;
+        file.position(0);
+        while (file.read(b.clear()) == RECORD
+                && b.getInt(12) == crc(b)) {
+            payments.put(b.getLong(0), b.getInt(8));
+            good += RECORD;
+        }
+        file.truncate(good);
+        file.position(good);
+        return payments;
+    }
+
+    /** When this method returns, the record is on the disk. */
+    void append(long number, int cents) throws IOException {
+        ByteBuffer b = record(number, cents);
+        while (b.hasRemaining()) {
+            file.write(b);
+        }
+        file.force(false);
+    }
+
+    static ByteBuffer record(long number, int cents) {
+        ByteBuffer b = ByteBuffer.allocate(RECORD).putLong(number).putInt(cents);
+        return b.putInt(crc(b)).flip();
+    }
+
+    private static int crc(ByteBuffer b) {
+        CRC32 crc = new CRC32();
+        crc.update(b.array(), 0, 12);
+        return (int) crc.getValue();
+    }
+
+    @Override
+    public void close() throws IOException {
+        file.close();
+    }
+}
+\end{minted}
+
+\begin{itemize}
+    \item \textbf{\texttt{force}} waits for the disk. Without it, the operating system keeps the bytes in its memory for some time. They survive a crash of the program, but not a power failure.
+    \item \textbf{\texttt{readAll}} runs once, at the start. The power can fail in the middle of a record. The checksum finds this, and the half record is cut off (Figure~\ref{fig:ch11-journal}). That is allowed: nobody has a receipt for it.
+    \item \textbf{If \texttt{append} throws an exception,} for example because the disk is full, the desk must stop. Otherwise it would write the next record behind a broken one, and \texttt{readAll} would never find it.
+\end{itemize}
+
+\begin{figure}[H]
+\caption{The journal after a crash: the last record is not complete}
+\label{fig:ch11-journal}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[draw,fill=blue!15] (0.00,-0.30) rectangle (2.00,0.30);
+  \node[] at (1.00,0.00) {\texttt{1001}};
+  \draw[draw,fill=yellow!30] (2.00,-0.30) rectangle (3.00,0.30);
+  \node[] at (2.50,0.00) {\texttt{320}};
+  \draw[draw,fill=green!20] (3.00,-0.30) rectangle (4.00,0.30);
+  \node[] at (3.50,0.00) {CRC};
+  \draw[decorate,decoration={brace,mirror},] (0.05,-0.40) -- node[below=3pt,align=center] {16 bytes, correct} (3.95,-0.40);
+  \draw[draw,fill=blue!15] (4.30,-0.30) rectangle (6.30,0.30);
+  \node[] at (5.30,0.00) {\texttt{1002}};
+  \draw[draw,fill=yellow!30] (6.30,-0.30) rectangle (7.30,0.30);
+  \node[] at (6.80,0.00) {\texttt{450}};
+  \draw[draw,fill=green!20] (7.30,-0.30) rectangle (8.30,0.30);
+  \node[] at (7.80,0.00) {CRC};
+  \draw[decorate,decoration={brace,mirror},] (4.35,-0.40) -- node[below=3pt,align=center] {16 bytes, correct} (8.25,-0.40);
+  \draw[draw,fill=blue!15] (8.60,-0.30) rectangle (10.60,0.30);
+  \node[] at (9.60,0.00) {\texttt{1003}};
+  \draw[draw,fill=yellow!30] (10.60,-0.30) rectangle (10.85,0.30);
+  \node[] at (10.72,0.00) {};
+  \draw[dashed,very thick,red!70!black] (10.85,-0.50) -- (10.85,0.50);
+  \node[anchor=west,text=red!70!black] at (11.00,0.00) {the power fails here};
+  \draw[decorate,decoration={brace,mirror},] (8.65,-0.40) -- node[below=3pt,align=center] {9 bytes: cut off} (10.80,-0.40);
+  \node[] at (1.00,0.50) {number};
+  \node[] at (2.50,0.50) {cents};
+\end{tikzpicture}
+\end{figure}
+
+The desk in Listing~\ref{lst:ch11-journaldesk} uses the journal, and it can crash in three places.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A desk that can crash and remember}
+\label{lst:ch11-journaldesk}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Arrays;
+import java.util.Map;
+
+/** A desk that finds its memory again after a crash. It can crash on purpose. */
+class JournalDesk extends CashDesk {
+
+    private final Path path;
+    private final String crash;
+    private final Journal journal;
+    private final Map<Long, Integer> payments;
+
+    JournalDesk(Path path, String crash) throws IOException {
+        super(0);
+        this.path = path;
+        this.crash = crash;
+        journal = new Journal(path);
+        payments = journal.readAll();
+    }
+
+    @Override
+    synchronized long pay(long number, int cents) throws IOException {
+        crashIf("before");
+        if (!payments.containsKey(number)) {
+            if (crash.equals("half")) {              // the power fails while writing
+                byte[] record = Journal.record(number, cents).array();
+                Files.write(path, Arrays.copyOf(record, 9),
+                        StandardOpenOption.APPEND);
+            }
+            crashIf("half");
+            journal.append(number, cents);           // this is the payment
+            payments.put(number, cents);
+        }
+        crashIf("after");
+        return number;                               // the receipt
+    }
+
+    private void crashIf(String place) {
+        if (crash.equals(place)) {
+            Runtime.getRuntime().halt(1);            // no cleaning up, no goodbye
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        JournalDesk desk = new JournalDesk(Path.of(args[0]), args[1]);
+        System.out.println(desk.port() + " " + desk.payments);
+        Thread.sleep(10_000);                        // then it ends by itself
+        desk.close();
+    }
+}
+\end{minted}
+
+Listing~\ref{lst:ch11-crashtest} starts the desk as a program of its own and lets it crash: \texttt{halt} ends its \gls{jvm} at once. Then the test starts a new desk, and pays with the same number.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Real crashes in three places}
+\label{lst:ch11-crashtest}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+/** Lets the desk crash in three places. The client asks again after each crash. */
+public class CrashTest {
+
+    public static void main(String[] args) throws Exception {
+        for (String crash : new String[] {"before", "half", "after"}) {
+            Path file = Files.createTempFile("desk", ".journal");
+            System.out.println("crash: " + crash);
+            tryToPay(file, crash);                   // this desk crashes
+            tryToPay(file, "never");                 // the next one does not
+            System.out.println("  in the file: " + new Journal(file).readAll());
+            Files.delete(file);
+        }
+    }
+
+    static void tryToPay(Path file, String crash) throws Exception {
+        Process desk = new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("java.class.path"),
+                JournalDesk.class.getName(), file.toString(), crash)
+                .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        try (BufferedReader out = desk.inputReader()) {
+            String[] line = out.readLine().split(" ", 2);
+            System.out.println("  desk starts, and remembers " + line[1]);
+            int port = Integer.parseInt(line[0]);
+            long receipt = UnknownResult.pay(port, 1001, 320, 2_000);
+            System.out.println("  client: receipt " + receipt);
+        } catch (IOException e) {
+            System.out.println("  client: " + e);
+        } finally {
+            desk.destroyForcibly().waitFor();
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of CrashTest (Java 25.0.5.1)}
+\label{lst:ch11-crashtest-output}
+\begin{minted}[linenos=false]{text}
+crash: before
+  desk starts, and remembers {}
+  client: java.io.EOFException
+  desk starts, and remembers {}
+  client: receipt 1001
+  in the file: {1001=320}
+crash: half
+  desk starts, and remembers {}
+  client: java.io.EOFException
+  desk starts, and remembers {}
+  client: receipt 1001
+  in the file: {1001=320}
+crash: after
+  desk starts, and remembers {}
+  client: java.io.EOFException
+  desk starts, and remembers {1001=320}
+  client: receipt 1001
+  in the file: {1001=320}
+\end{minted}
+\end{listing}
+
+\begin{figure}[H]
+\caption{Three moments for a crash, and what the next desk finds}
+\label{fig:ch11-crash}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[->,thick] (0.00,0.00) -- (13.40,0.00);
+  \draw[thick] (0.60,-0.12) -- (0.60,0.12);
+  \node[align=center] at (0.60,0.50) {request\\arrives};
+  \draw[thick] (4.60,-0.12) -- (4.60,0.12);
+  \node[align=center] at (4.60,0.50) {record is\\written};
+  \draw[thick] (8.60,-0.12) -- (8.60,0.12);
+  \node[align=center] at (8.60,0.50) {record is\\on the disk};
+  \draw[thick] (12.40,-0.12) -- (12.40,0.12);
+  \node[align=center] at (12.40,0.50) {answer\\is sent};
+  \draw[very thick,red!70!black] (2.27,-0.13) -- (2.53,0.13);
+  \draw[very thick,red!70!black] (2.27,0.13) -- (2.53,-0.13);
+  \node[text=red!70!black] at (2.40,-0.45) {\textbf{crash: before}};
+  \node[align=center] at (2.40,-1.05) {nothing in the file:\\the next try pays};
+  \draw[very thick,red!70!black] (6.47,-0.13) -- (6.73,0.13);
+  \draw[very thick,red!70!black] (6.47,0.13) -- (6.73,-0.13);
+  \node[text=red!70!black] at (6.60,-0.45) {\textbf{crash: half}};
+  \node[align=center] at (6.60,-1.05) {half a record, cut off:\\the next try pays};
+  \draw[very thick,red!70!black] (10.37,-0.13) -- (10.63,0.13);
+  \draw[very thick,red!70!black] (10.37,0.13) -- (10.63,-0.13);
+  \node[text=red!70!black] at (10.50,-0.45) {\textbf{crash: after}};
+  \node[align=center] at (10.50,-1.05) {the record is there:\\the next try gets the receipt};
+\end{tikzpicture}
+\end{figure}
+
+Compare the output with Figure~\ref{fig:ch11-crash}. The last case is the dangerous one: the payment is stored, and the client does not know it. The new desk reads \texttt{\{1001=320\}} from the file, so it takes nothing and sends the receipt. In all three cases, the file holds the payment exactly once.
+
+\subsection{The Price of Waiting for the Disk}
+
+Listing~\ref{lst:ch11-forcecost} measures how long this takes.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Writing with and without waiting}
+\label{lst:ch11-forcecost}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+
+/** What does it cost to wait for the disk? */
+public class ForceCost {
+
+    static final int RECORDS = 1_000;
+
+    public static void main(String[] args) throws IOException {
+        for (int round = 0; round < 2; round++) {    // the first one warms up
+            for (int group : new int[] {1, 10, 100, 0}) {
+                double micros = measure(group) / 1_000.0 / RECORDS;
+                if (round == 1) {
+                    System.out.printf("%-26s %8.1f microseconds per payment%n",
+                            group == 0 ? "never forced"
+                                    : "forced after each " + group, micros);
+                }
+            }
+        }
+    }
+
+    static long measure(int group) throws IOException {
+        Path path = Files.createTempFile("force", ".journal");
+        try (FileChannel file = FileChannel.open(path, StandardOpenOption.WRITE)) {
+            long start = System.nanoTime();
+            for (int i = 1; i <= RECORDS; i++) {
+                ByteBuffer record = Journal.record(i, 320);
+                file.write(record);
+                if (group > 0 && i % group == 0) {
+                    file.force(false);
+                }
+            }
+            return System.nanoTime() - start;
+        } finally {
+            Files.delete(path);
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of ForceCost (Java 25.0.5.1, macOS, internal SSD)}
+\label{lst:ch11-forcecost-output}
+\begin{minted}[linenos=false]{text}
+forced after each 1          4843.6 microseconds per payment
+forced after each 10          467.9 microseconds per payment
+forced after each 100          49.9 microseconds per payment
+never forced                    2.4 microseconds per payment
+\end{minted}
+\end{listing}
+
+\begin{figure}[H]
+\caption{The price of one payment in the journal (measured)}
+\label{fig:ch11-force}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east] at (-0.15,0.00) {forced after each 1};
+  \draw[draw,fill=orange!35] (0.00,-0.20) rectangle (9.00,0.20);
+  \node[anchor=west] at (9.10,0.00) {4\,844 microseconds};
+  \node[anchor=east] at (-0.15,-0.62) {forced after each 10};
+  \draw[draw,fill=orange!35] (0.00,-0.82) rectangle (0.87,-0.42);
+  \node[anchor=west] at (0.97,-0.62) {468 microseconds};
+  \node[anchor=east] at (-0.15,-1.24) {forced after each 100};
+  \draw[draw,fill=orange!35] (0.00,-1.44) rectangle (0.09,-1.04);
+  \node[anchor=west] at (0.19,-1.24) {50 microseconds};
+  \node[anchor=east] at (-0.15,-1.86) {never forced};
+  \draw[draw,fill=red!25] (0.00,-2.06) rectangle (0.02,-1.66);
+  \node[anchor=west] at (0.10,-1.86) {2.4 microseconds};
+  \node[anchor=west,text=red!70!black] at (3.40,-1.86) {fast, but a power failure loses payments};
+\end{tikzpicture}
+\end{figure}
+
+One wait costs almost 5~milliseconds on this computer (Figure~\ref{fig:ch11-force}). So a desk that waits after each payment takes about 200~payments per second, no matter how many threads it has. But the wait costs the same for one record and for a hundred. Figure~\ref{fig:ch11-group} shows the trick that databases use: collect the payments that arrive during one wait, write them together, and wait once for all of them. It is called \emph{group commit}.
+
+\begin{figure}[H]
+\caption{Four payments can share one wait}
+\label{fig:ch11-group}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east] at (-0.20,0.00) {one by one};
+  \node[anchor=east] at (-0.20,-1.30) {together};
+  \draw[draw,fill=blue!30] (0.00,-0.25) rectangle (0.30,0.25);
+  \node[] at (0.15,0.00) {};
+  \draw[draw,fill=orange!30] (0.30,-0.25) rectangle (2.60,0.25);
+  \node[] at (1.45,0.00) {wait for the disk};
+  \draw[draw,fill=blue!30] (2.90,-0.25) rectangle (3.20,0.25);
+  \node[] at (3.05,0.00) {};
+  \draw[draw,fill=orange!30] (3.20,-0.25) rectangle (5.50,0.25);
+  \node[] at (4.35,0.00) {wait for the disk};
+  \draw[draw,fill=blue!30] (5.80,-0.25) rectangle (6.10,0.25);
+  \node[] at (5.95,0.00) {};
+  \draw[draw,fill=orange!30] (6.10,-0.25) rectangle (8.40,0.25);
+  \node[] at (7.25,0.00) {wait for the disk};
+  \draw[draw,fill=blue!30] (8.70,-0.25) rectangle (9.00,0.25);
+  \node[] at (8.85,0.00) {};
+  \draw[draw,fill=orange!30] (9.00,-0.25) rectangle (11.30,0.25);
+  \node[] at (10.15,0.00) {wait for the disk};
+  \draw[draw,fill=blue!30] (0.00,-1.55) rectangle (0.30,-1.05);
+  \node[] at (0.15,-1.30) {};
+  \draw[draw,fill=blue!30] (0.30,-1.55) rectangle (0.60,-1.05);
+  \node[] at (0.45,-1.30) {};
+  \draw[draw,fill=blue!30] (0.60,-1.55) rectangle (0.90,-1.05);
+  \node[] at (0.75,-1.30) {};
+  \draw[draw,fill=blue!30] (0.90,-1.55) rectangle (1.20,-1.05);
+  \node[] at (1.05,-1.30) {};
+  \draw[draw,fill=orange!30] (1.20,-1.55) rectangle (3.50,-1.05);
+  \node[] at (2.35,-1.30) {wait for the disk};
+  \node[anchor=west,text=green!45!black] at (3.70,-1.30) {then answer all four clients};
+\end{tikzpicture}
+\end{figure}
+
+\section{When the Client Crashes}
+\label{sec:ch11-sender}
+
+The client has the same problem. If it crashes after sending, it forgets that there was a payment. And if it creates a new number after the restart, the memory of the desk does not help. So the client must store the payment, with its number, \emph{before} the first try. Figure~\ref{fig:ch11-outbox} shows this pattern, the \emph{outbox}.
+
+\begin{figure}[H]
+\caption{The payment stays in the outbox until its receipt is there}
+\label{fig:ch11-outbox}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn] (p) at (0,0) {program};
+  \node[ddata] (f) at (4.4,0) {outbox\\\texttt{1001.pay}};
+  \node[dfn] (s) at (8.8,0) {sender};
+  \node[dkey] (d) at (13.0,0) {desk};
+  \draw[->,thick] (p) -- node[above] {1. store} (f);
+  \draw[->,thick] (f) -- node[above] {2. read} (s);
+  \draw[->,thick] ([yshift=4pt]s.east) -- node[above] {3. send} ([yshift=4pt]d.west);
+  \draw[<-,thick] ([yshift=-4pt]s.east) -- node[below] {4. receipt} ([yshift=-4pt]d.west);
+  \draw[->,thick] (s.south) .. controls (8.6,-1.35) and (4.6,-1.35) .. node[below] {5. only now: delete the file} (f.south);
+\end{tikzpicture}
+\end{figure}
+
+In Listing~\ref{lst:ch11-outbox}, the outbox is a folder. Each payment is a file, and the name of the file is the number.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A folder of payments that wait}
+\label{lst:ch11-outbox}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.List;
+import java.util.stream.Stream;
+
+/** A folder with the payments that have no receipt yet, one file for each. */
+class Outbox {
+
+    private final Path folder;
+
+    Outbox(Path folder) {
+        this.folder = folder;
+    }
+
+    /** First store the payment, and only then send it. */
+    void add(long number, int cents) throws IOException {
+        Path half = folder.resolve(number + ".tmp");
+        Files.write(half, ByteBuffer.allocate(4).putInt(cents).array());
+        Files.move(half, folder.resolve(number + ".pay"),
+                StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    /** Sends everything that waits. Can be called again and again. */
+    void sendAll(int port, boolean crash) throws IOException {
+        for (Path file : waiting()) {
+            String name = file.getFileName().toString();
+            long number = Long.parseLong(name.replace(".pay", ""));
+            int cents = ByteBuffer.wrap(Files.readAllBytes(file)).getInt();
+            try {
+                long receipt = UnknownResult.pay(port, number, cents, 1_000);
+                System.out.println("  " + number + ": receipt " + receipt);
+                if (crash) {
+                    Runtime.getRuntime().halt(1);        // the file is still there
+                }
+                if (receipt == CashDesk.REFUSED) {       // do not ask again
+                    Files.move(file, folder.resolve(number + ".failed"));
+                } else {
+                    Files.delete(file);
+                }
+            } catch (IOException e) {
+                System.out.println("  " + number + ": unknown, stays in the box");
+            }
+        }
+    }
+
+    List<Path> waiting() throws IOException {
+        try (Stream<Path> files = Files.list(folder)) {
+            return files.filter(f -> f.toString().endsWith(".pay")).sorted().toList();
+        }
+    }
+
+    public static void main(String[] args) throws IOException {
+        Outbox box = new Outbox(Path.of(args[0]));
+        box.sendAll(Integer.parseInt(args[1]), args[2].equals("crash"));
+    }
+}
+\end{minted}
+
+\begin{enumerate}
+    \item \texttt{add} writes to a \texttt{.tmp} file first and then renames it. So the sender never sees a file that is only half written.
+    \item \texttt{sendAll} has three cases. A receipt: delete the file. A refusal: put the file aside. No answer: leave it there, and the next call tries again with the same number.
+    \item To survive a power failure too, \texttt{add} would have to call \texttt{force}, as the journal does.
+\end{enumerate}
+
+Listing~\ref{lst:ch11-outboxtest} lets the sender crash at the worst moment: it has the receipt, but the file is still there. The second payment has a negative amount, which no desk accepts.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The sender crashes too}
+\label{lst:ch11-outboxtest}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.stream.Stream;
+
+/** The sender crashes between the receipt and the next step. */
+public class OutboxTest {
+
+    public static void main(String[] args) throws Exception {
+        Path java = Path.of(System.getProperty("java.home"), "bin", "java");
+        Path folder = Files.createTempDirectory("outbox");
+        Outbox box = new Outbox(folder);
+        box.add(1001, 320);
+        box.add(1002, -5);                               // no desk accepts this
+        box.add(1003, 450);
+        try (CashDesk desk = new OnceDesk(0)) {
+            for (String mode : new String[] {"crash", "normal"}) {
+                System.out.println("sender starts (" + mode + ")");
+                new ProcessBuilder(java.toString(),
+                        "-cp", System.getProperty("java.class.path"),
+                        Outbox.class.getName(), folder.toString(),
+                        "" + desk.port(), mode).inheritIO().start().waitFor();
+                System.out.println("  still waiting: " + box.waiting().size()
+                        + ", cents taken: " + desk.charged());
+            }
+        }
+        try (Stream<Path> files = Files.list(folder)) {
+            for (Path file : files.toList()) {
+                System.out.println("left in the folder: " + file.getFileName());
+                Files.delete(file);
+            }
+        }
+        Files.delete(folder);
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of OutboxTest (Java 25.0.5.1)}
+\label{lst:ch11-outboxtest-output}
+\begin{minted}[linenos=false]{text}
+sender starts (crash)
+  1001: receipt 1
+  still waiting: 3, cents taken: 320
+sender starts (normal)
+  1001: receipt 1
+  1002: receipt -1
+  1003: receipt 2
+  still waiting: 0, cents taken: 770
+left in the folder: 1002.failed
+\end{minted}
+\end{listing}
+
+After the crash, the sender sends 1001 again and gets the same receipt. The desk took $320+450=770$~cents, and nothing twice.
+
+Number 1002 shows a different danger. A message that can never succeed is called a \emph{poison message}. If the sender put it back each time, it would try forever, and in a strict queue it would also block everything behind it. So \textbf{separate ``no'' from ``no answer''}. After a ``no'', do not ask again: put the message aside and tell a person. Also set a limit for the age. Mail servers do this: \gls{rfc}~5321 says that a sender should try for at least four to five days, and then the message goes back.
+
+\section{What ``Exactly Once'' Means}
+\label{sec:ch11-promises}
+
+There are three promises that a system can make. You will see their names in the documentation of many products (Figure~\ref{fig:ch11-promises}).
+
+\begin{figure}[H]
+\caption{How often does each payment take effect?}
+\label{fig:ch11-promises}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east,align=right] at (-0.20,0.00) {\textbf{at most once}\\one try};
+  \draw[draw=gray,fill=green!12] (-0.05,-0.38) rectangle (1.85,0.38);
+  \fill[blue!70!black] (0.90,0.00) circle (.14);
+  \draw[draw=gray,fill=green!12] (2.25,-0.38) rectangle (4.15,0.38);
+  \fill[blue!70!black] (3.20,0.00) circle (.14);
+  \draw[draw=gray,fill=red!12] (4.55,-0.38) rectangle (6.45,0.38);
+  \draw[very thick,red!70!black] (5.37,-0.13) -- (5.63,0.13);
+  \draw[very thick,red!70!black] (5.37,0.13) -- (5.63,-0.13);
+  \draw[draw=gray,fill=green!12] (6.85,-0.38) rectangle (8.75,0.38);
+  \fill[blue!70!black] (7.80,0.00) circle (.14);
+  \node[anchor=east,align=right] at (-0.20,-1.15) {\textbf{at least once}\\try until the receipt};
+  \draw[draw=gray,fill=green!12] (-0.05,-1.53) rectangle (1.85,-0.77);
+  \fill[blue!70!black] (0.90,-1.15) circle (.14);
+  \draw[draw=gray,fill=red!12] (2.25,-1.53) rectangle (4.15,-0.77);
+  \fill[blue!70!black] (3.00,-1.15) circle (.14);
+  \fill[blue!70!black] (3.40,-1.15) circle (.14);
+  \draw[draw=gray,fill=green!12] (4.55,-1.53) rectangle (6.45,-0.77);
+  \fill[blue!70!black] (5.50,-1.15) circle (.14);
+  \draw[draw=gray,fill=red!12] (6.85,-1.53) rectangle (8.75,-0.77);
+  \fill[blue!70!black] (7.40,-1.15) circle (.14);
+  \fill[blue!70!black] (7.80,-1.15) circle (.14);
+  \fill[blue!70!black] (8.20,-1.15) circle (.14);
+  \node[anchor=east,align=right] at (-0.20,-2.30) {\textbf{once in effect}\\numbers and memory};
+  \draw[draw=gray,fill=green!12] (-0.05,-2.68) rectangle (1.85,-1.92);
+  \fill[blue!70!black] (0.90,-2.30) circle (.14);
+  \draw[draw=gray,fill=green!12] (2.25,-2.68) rectangle (4.15,-1.92);
+  \fill[blue!70!black] (3.20,-2.30) circle (.14);
+  \draw[draw=gray,fill=green!12] (4.55,-2.68) rectangle (6.45,-1.92);
+  \fill[blue!70!black] (5.50,-2.30) circle (.14);
+  \draw[draw=gray,fill=green!12] (6.85,-2.68) rectangle (8.75,-1.92);
+  \fill[blue!70!black] (7.80,-2.30) circle (.14);
+  \node[] at (0.90,0.65) {payment 1};
+  \node[] at (3.20,0.65) {payment 2};
+  \node[] at (5.50,0.65) {payment 3};
+  \node[] at (7.80,0.65) {payment 4};
+  \node[anchor=west,text=red!70!black] at (9.00,0.00) {one is missing};
+  \node[anchor=west,text=red!70!black] at (9.00,-1.15) {two are repeated};
+  \node[anchor=west,text=green!45!black] at (9.00,-2.30) {right};
+\end{tikzpicture}
+\end{figure}
+
+\begin{itemize}
+    \item \textbf{At most once:} send it one time. Good for things that lose their value quickly, such as a temperature each second.
+    \item \textbf{At least once:} repeat until there is an answer. Good for everything that is idempotent.
+    \item \textbf{Exactly once:} no network can promise that a message \emph{arrives} exactly once. That is the lesson of the two generals (Section~\ref{sec:ch11-generals}). What you can have is that it \emph{takes effect} once. It is ``at least once'' plus a memory at the receiver.
+\end{itemize}
+
+If a product promises ``exactly once'', ask where its memory is, and how far the promise reaches. Usually it ends at the border of the product. Our desk is exact for its own cash box. But if it also calls a bank and a store, these calls can break too. Then the number must go with them (Figure~\ref{fig:ch11-travel}).
+
+\begin{figure}[H]
+\caption{The number goes with the work, to each system behind the desk}
+\label{fig:ch11-travel}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn,] at (0.00,0.00) {customer};
+  \node[dkey,] at (4.20,0.00) {cash desk};
+  \node[dkey,] at (9.00,0.75) {bank};
+  \node[dkey,] at (9.00,-0.75) {store};
+  \draw[->,thick] (1.00,0.00) -- (3.20,0.00);
+  \node[] at (2.10,0.20) {1001};
+  \draw[->,thick] (5.20,0.10) -- (8.00,0.70);
+  \draw[->,thick] (5.20,-0.10) -- (8.00,-0.70);
+  \node[] at (6.40,0.75) {1001/bank};
+  \node[] at (6.40,-0.75) {1001/store};
+  \node[anchor=west,text=green!45!black] at (10.20,0.75) {remembers 1001/bank};
+  \node[anchor=west,text=green!45!black] at (10.20,-0.75) {remembers 1001/store};
+\end{tikzpicture}
+\end{figure}
+
+The desk makes the numbers for the next systems \emph{from the first number}. After a crash it makes the same numbers again, and the bank recognises them. A system that cannot remember numbers, such as a printer or an old mail server, can always do something twice. Put such a step at the end, and accept it.
+
+The protocols of Volume~3 meet the same question, as Table~\ref{tab:ch11-protocols} shows.
+
+\begin{table}[H]
+\caption{The same problem in the protocols of Volume 3}
+\label{tab:ch11-protocols}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{1.7cm}>{\raggedright\arraybackslash}p{8.9cm}>{\raggedright\arraybackslash}p{2.3cm}}
+\hline
+\textbf{Protocol} & \textbf{The doubt, and the usual answer} & \textbf{Where} \\ \hline\hline
+SMTP & The connection breaks after the final dot. The sender must send again, and the mail arrives twice (RFC~1047, from 1988) & Vol.~3, ch.~\vthreenum{smtp} \\ \hline
+AS2 & The receipt gets lost. The receiver should find duplicates by the Message-ID or by a number in the document (RFC~4130) & Vol.~3, ch.~\vthreenum{as2} \\ \hline
+SFTP & A file is half transferred. Reading and writing name a position in the file, so the client can continue & Vol.~3, ch.~\vthreenum{sftp} \\ \hline
+S3 & An upload breaks. Large files go in numbered parts, and each part can be sent again & Vol.~3, ch.~\vthreenum{s3} \\ \hline
+\end{tabular}
+\end{table}
+
+\section{One Deadline for the Whole Chain}
+\label{sec:ch11-deadline}
+
+A shop asks the kitchen, and the kitchen asks the store. Each of them works for 300~ms. The customer waits for only 500~ms and then goes away. Who tells the others? Listing~\ref{lst:ch11-chain} tries it twice. The first time, the request says nothing about time. The second time, it says how many milliseconds are left.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Three services and an impatient customer}
+\label{lst:ch11-chain}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+
+/** Shop, kitchen and store work 300 ms each. The customer waits only 500 ms. */
+public class Chain {
+
+    static final int WORK = 300, PATIENCE = 500, NO_LIMIT = Integer.MAX_VALUE;
+    static long start;
+
+    public static void main(String[] args) throws Exception {
+        int store = service("store", 0);
+        int kitchen = service("kitchen", store);
+        int shop = service("shop", kitchen);
+        order("no deadline in the request", shop, NO_LIMIT);
+        order("with a deadline", shop, PATIENCE);
+    }
+
+    static void order(String title, int port, int left) throws Exception {
+        System.out.println(title);
+        start = System.nanoTime();
+        log("customer", call(port, left, PATIENCE) ? "has the tea" : "gives up");
+        Thread.sleep(1_000);                         // watch who is still working
+    }
+
+    /** The request is one number: how many milliseconds are left. */
+    static boolean call(int port, int left, int timeout) {
+        try (Socket s = new Socket(InetAddress.getLoopbackAddress(), port)) {
+            s.setSoTimeout(timeout);
+            new DataOutputStream(s.getOutputStream()).writeInt(left);
+            return s.getInputStream().read() == 1;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    static int service(String name, int next) throws IOException {
+        ServerSocket listener =
+                new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        Thread.ofVirtual().start(() -> {
+            while (true) {
+                try (Socket s = listener.accept()) {
+                    int left = new DataInputStream(s.getInputStream()).readInt();
+                    s.getOutputStream().write(work(name, left, next) ? 1 : 0);
+                } catch (IOException | InterruptedException e) {
+                    log(name, "nobody wants my answer");
+                }
+            }
+        });
+        return listener.getLocalPort();
+    }
+
+    static boolean work(String name, int left, int next) throws InterruptedException {
+        if (left < WORK) {
+            log(name, "refuses, only " + left + " ms left");
+            return false;
+        }
+        long begin = System.nanoTime();
+        Thread.sleep(WORK);
+        log(name, "has worked " + WORK + " ms");
+        int used = (int) ((System.nanoTime() - begin) / 1_000_000);
+        int rest = left == NO_LIMIT ? NO_LIMIT : left - used;
+        return next == 0 || call(next, rest, 5_000);
+    }
+
+    static void log(String who, String what) {
+        System.out.printf("  %4d ms  %-8s %s%n",
+                (System.nanoTime() - start) / 1_000_000, who, what);
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of Chain (Java 25.0.5.1)}
+\label{lst:ch11-chain-output}
+\begin{minted}[linenos=false]{text}
+no deadline in the request
+   333 ms  shop     has worked 300 ms
+   517 ms  customer gives up
+   648 ms  kitchen  has worked 300 ms
+   950 ms  store    has worked 300 ms
+with a deadline
+   305 ms  shop     has worked 300 ms
+   312 ms  kitchen  refuses, only 194 ms left
+   313 ms  customer gives up
+\end{minted}
+\end{listing}
+
+\begin{figure}[H]
+\caption{Three services work 300 ms each, one after the other (measured)}
+\label{fig:ch11-chain}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=base west,font=\small\bfseries] at (0.00,0.75) {no deadline in the request};
+  \node[anchor=east] at (-0.20,0.20) {customer};
+  \draw[draw,fill=blue!15] (0.00,0.00) rectangle (5.43,0.40);
+  \node[] at (2.71,0.20) {waits};
+  \node[anchor=west,text=red!70!black] at (5.53,0.20) {gives up after 517 ms};
+  \node[anchor=east] at (-0.20,-0.40) {shop};
+  \draw[draw,fill=green!25] (0.35,-0.60) rectangle (3.50,-0.20);
+  \node[] at (1.92,-0.40) {works};
+  \node[anchor=east] at (-0.20,-1.00) {kitchen};
+  \draw[draw,fill=red!25] (3.65,-1.20) rectangle (6.80,-0.80);
+  \node[] at (5.23,-1.00) {works};
+  \node[anchor=west,text=red!70!black] at (6.90,-1.00) {for nobody};
+  \node[anchor=east] at (-0.20,-1.60) {store};
+  \draw[draw,fill=red!25] (6.83,-1.80) rectangle (9.98,-1.40);
+  \node[] at (8.40,-1.60) {works};
+  \node[anchor=west,text=red!70!black] at (10.08,-1.60) {for nobody};
+  \node[anchor=base west,font=\small\bfseries] at (0.00,-3.15) {with a deadline};
+  \node[anchor=east] at (-0.20,-3.70) {customer};
+  \draw[draw,fill=blue!15] (0.00,-3.90) rectangle (3.29,-3.50);
+  \node[] at (1.64,-3.70) {waits};
+  \node[anchor=west,text=red!70!black] at (3.39,-3.70) {gives up after 313 ms};
+  \node[anchor=east] at (-0.20,-4.30) {shop};
+  \draw[draw,fill=green!25] (0.05,-4.50) rectangle (3.20,-4.10);
+  \node[] at (1.63,-4.30) {works};
+  \node[anchor=east] at (-0.20,-4.90) {kitchen};
+  \draw[very thick,red!70!black] (3.28,-5.10) -- (3.28,-4.70);
+  \node[anchor=west] at (3.38,-4.90) {refuses, only 194 ms left};
+  \node[anchor=east] at (-0.20,-5.50) {store};
+  \node[anchor=west,text=gray] at (0.00,-5.50) {never asked};
+  \draw[->,thick] (0.00,-6.00) -- (11.20,-6.00);
+  \draw[] (0.00,-6.00) -- (0.00,-6.10);
+  \node[] at (0.00,-6.30) {0};
+  \draw[] (1.05,-6.00) -- (1.05,-6.10);
+  \node[] at (1.05,-6.30) {100};
+  \draw[] (2.10,-6.00) -- (2.10,-6.10);
+  \node[] at (2.10,-6.30) {200};
+  \draw[] (3.15,-6.00) -- (3.15,-6.10);
+  \node[] at (3.15,-6.30) {300};
+  \draw[] (4.20,-6.00) -- (4.20,-6.10);
+  \node[] at (4.20,-6.30) {400};
+  \draw[] (5.25,-6.00) -- (5.25,-6.10);
+  \node[] at (5.25,-6.30) {500};
+  \draw[] (6.30,-6.00) -- (6.30,-6.10);
+  \node[] at (6.30,-6.30) {600};
+  \draw[] (7.35,-6.00) -- (7.35,-6.10);
+  \node[] at (7.35,-6.30) {700};
+  \draw[] (8.40,-6.00) -- (8.40,-6.10);
+  \node[] at (8.40,-6.30) {800};
+  \draw[] (9.45,-6.00) -- (9.45,-6.10);
+  \node[] at (9.45,-6.30) {900};
+  \draw[] (10.50,-6.00) -- (10.50,-6.10);
+  \node[] at (10.50,-6.30) {1000};
+  \node[anchor=west] at (11.30,-6.00) {ms};
+\end{tikzpicture}
+\end{figure}
+
+Without a deadline, the kitchen and the store finish their work for a customer who has gone (Figure~\ref{fig:ch11-chain}). On a busy day this is dangerous: the slower the servers are, the more customers leave, and the more work is done for nobody. With a deadline, the kitchen sees that 194~ms are not enough. It refuses at once. No more work is wasted, and the customer knows it after 313~ms instead of 517.
+
+The rules are short:
+\begin{enumerate}
+    \item \textbf{The first program sets the deadline.} It knows how long a person will wait.
+    \item \textbf{Each service subtracts} the time that it has used, and sends the rest on.
+    \item \textbf{Look before expensive work.} If the rest is too short, refuse.
+    \item \textbf{Send the rest, and not a time of day.} The clocks of two computers are never quite equal. The time on the wire is not counted then, but this error is small.
+    \item \textbf{All tries together have one deadline.} Three tries with one second each are three seconds for the customer.
+\end{enumerate}
+
+\section{Not Too Many Tries}
+\label{sec:ch11-load}
+
+Asking again is now safe for the \emph{result}. It is not yet safe for the \emph{server}. A server that is overloaded gets even more requests, because everybody asks again. Section~\ref{sec:ch7-retry} spread the tries over time, with growing random pauses. This section limits their number.
+
+\subsection{Only One Layer Tries Again}
+
+If the store, the kitchen and the shop all try three times, the numbers multiply. Listing~\ref{lst:ch11-layers} counts what a broken database gets.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Tries multiply}
+\label{lst:ch11-layers}
+\begin{minted}{java}
+package com.net.ch11;
+
+/** Shop, kitchen and store: each tries three times. The database is broken. */
+public class Layers {
+
+    static int requests;
+
+    public static void main(String[] args) {
+        for (int layers = 1; layers <= 4; layers++) {
+            requests = 0;
+            ask(layers, 3);
+            int everywhere = requests;
+            requests = 0;
+            ask(layers, 1);                          // only the first layer repeats
+            ask(layers, 1);
+            ask(layers, 1);
+            System.out.printf("%d layers: %2d requests, or %d if only one layer"
+                    + " tries again%n", layers, everywhere, requests);
+        }
+    }
+
+    static boolean ask(int layers, int tries) {
+        if (layers == 0) {
+            requests++;                              // this reaches the database
+            return false;
+        }
+        for (int i = 0; i < tries; i++) {
+            if (ask(layers - 1, tries)) {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of Layers (Java 25.0.5.1)}
+\label{lst:ch11-layers-output}
+\begin{minted}[linenos=false]{text}
+1 layers:  3 requests, or 3 if only one layer tries again
+2 layers:  9 requests, or 3 if only one layer tries again
+3 layers: 27 requests, or 3 if only one layer tries again
+4 layers: 81 requests, or 3 if only one layer tries again
+\end{minted}
+\end{listing}
+
+\begin{figure}[H]
+\caption{Three layers, and each tries three times}
+\label{fig:ch11-layers}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn,] at (6.40,0.00) {shop};
+  \draw[->] (6.40,-0.38) -- (2.10,-0.85);
+  \node[dkey,minimum height=.6cm] at (2.10,-1.20) {kitchen};
+  \draw[->] (2.10,-1.50) -- (0.68,-2.00);
+  \node[ddata,minimum width=1.1cm,minimum height=.5cm] at (0.68,-2.30) {store};
+  \draw[->,red!70!black] (0.68,-2.55) -- (0.26,-3.05);
+  \draw[->,red!70!black] (0.68,-2.55) -- (0.68,-3.05);
+  \draw[->,red!70!black] (0.68,-2.55) -- (1.10,-3.05);
+  \draw[->] (2.10,-1.50) -- (2.10,-2.00);
+  \node[ddata,minimum width=1.1cm,minimum height=.5cm] at (2.10,-2.30) {store};
+  \draw[->,red!70!black] (2.10,-2.55) -- (1.68,-3.05);
+  \draw[->,red!70!black] (2.10,-2.55) -- (2.10,-3.05);
+  \draw[->,red!70!black] (2.10,-2.55) -- (2.52,-3.05);
+  \draw[->] (2.10,-1.50) -- (3.52,-2.00);
+  \node[ddata,minimum width=1.1cm,minimum height=.5cm] at (3.52,-2.30) {store};
+  \draw[->,red!70!black] (3.52,-2.55) -- (3.10,-3.05);
+  \draw[->,red!70!black] (3.52,-2.55) -- (3.52,-3.05);
+  \draw[->,red!70!black] (3.52,-2.55) -- (3.94,-3.05);
+  \draw[->] (6.40,-0.38) -- (6.40,-0.85);
+  \node[dkey,minimum height=.6cm] at (6.40,-1.20) {kitchen};
+  \draw[->] (6.40,-1.50) -- (4.98,-2.00);
+  \node[ddata,minimum width=1.1cm,minimum height=.5cm] at (4.98,-2.30) {store};
+  \draw[->,red!70!black] (4.98,-2.55) -- (4.56,-3.05);
+  \draw[->,red!70!black] (4.98,-2.55) -- (4.98,-3.05);
+  \draw[->,red!70!black] (4.98,-2.55) -- (5.40,-3.05);
+  \draw[->] (6.40,-1.50) -- (6.40,-2.00);
+  \node[ddata,minimum width=1.1cm,minimum height=.5cm] at (6.40,-2.30) {store};
+  \draw[->,red!70!black] (6.40,-2.55) -- (5.98,-3.05);
+  \draw[->,red!70!black] (6.40,-2.55) -- (6.40,-3.05);
+  \draw[->,red!70!black] (6.40,-2.55) -- (6.82,-3.05);
+  \draw[->] (6.40,-1.50) -- (7.82,-2.00);
+  \node[ddata,minimum width=1.1cm,minimum height=.5cm] at (7.82,-2.30) {store};
+  \draw[->,red!70!black] (7.82,-2.55) -- (7.40,-3.05);
+  \draw[->,red!70!black] (7.82,-2.55) -- (7.82,-3.05);
+  \draw[->,red!70!black] (7.82,-2.55) -- (8.24,-3.05);
+  \draw[->] (6.40,-0.38) -- (10.70,-0.85);
+  \node[dkey,minimum height=.6cm] at (10.70,-1.20) {kitchen};
+  \draw[->] (10.70,-1.50) -- (9.28,-2.00);
+  \node[ddata,minimum width=1.1cm,minimum height=.5cm] at (9.28,-2.30) {store};
+  \draw[->,red!70!black] (9.28,-2.55) -- (8.86,-3.05);
+  \draw[->,red!70!black] (9.28,-2.55) -- (9.28,-3.05);
+  \draw[->,red!70!black] (9.28,-2.55) -- (9.70,-3.05);
+  \draw[->] (10.70,-1.50) -- (10.70,-2.00);
+  \node[ddata,minimum width=1.1cm,minimum height=.5cm] at (10.70,-2.30) {store};
+  \draw[->,red!70!black] (10.70,-2.55) -- (10.28,-3.05);
+  \draw[->,red!70!black] (10.70,-2.55) -- (10.70,-3.05);
+  \draw[->,red!70!black] (10.70,-2.55) -- (11.12,-3.05);
+  \draw[->] (10.70,-1.50) -- (12.12,-2.00);
+  \node[ddata,minimum width=1.1cm,minimum height=.5cm] at (12.12,-2.30) {store};
+  \draw[->,red!70!black] (12.12,-2.55) -- (11.70,-3.05);
+  \draw[->,red!70!black] (12.12,-2.55) -- (12.12,-3.05);
+  \draw[->,red!70!black] (12.12,-2.55) -- (12.54,-3.05);
+  \draw[draw,fill=red!15] (0.00,-3.60) rectangle (12.80,-3.10);
+  \node[] at (6.40,-3.35) {the broken database gets 27 requests for one order};
+\end{tikzpicture}
+\end{figure}
+
+With three layers it is 27~requests for one order (Figure~\ref{fig:ch11-layers}), and with four it is 81. So choose \emph{one} layer that tries again, and let the others only pass on the error. Often the best place is directly above the part that fails, because it knows the reason.
+
+\subsection{A Budget for Tries}
+
+Even with one layer, three tries mean three times the load, exactly when the server is weak. The idea of a budget: a retry costs a coin, and only normal requests earn coins. Listing~\ref{lst:ch11-budget} gives a tenth of a coin for each request. So over time, at most every tenth request can be a retry. It is the token bucket of Section~\ref{sec:ch8-rate} again, but at the client.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Coins for retries}
+\label{lst:ch11-budget}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.util.Random;
+
+/** Each request saves a tenth of a coin. Each retry costs one coin. */
+public class RetryBudget {
+
+    static final int REQUESTS = 100_000, TRIES = 3;
+
+    private double coins = 10;
+
+    void request() {
+        coins = Math.min(10, coins + 0.1);
+    }
+
+    boolean mayRetry() {
+        if (coins < 1) {
+            return false;
+        }
+        coins--;
+        return true;
+    }
+
+    public static void main(String[] args) {
+        System.out.println("failures   three tries: load, success"
+                + "     with a budget: load, success");
+        for (double failure : new double[] {0.01, 0.05, 0.5, 1.0}) {
+            System.out.printf("%7.0f%%  %s  %s%n", failure * 100,
+                    run(failure, false), run(failure, true));
+        }
+    }
+
+    static String run(double failure, boolean useBudget) {
+        Random random = new Random(1);
+        RetryBudget budget = new RetryBudget();
+        int sent = 0;
+        int good = 0;
+        for (int i = 0; i < REQUESTS; i++) {
+            budget.request();
+            for (int t = 1; t <= TRIES; t++) {
+                sent++;
+                if (random.nextDouble() >= failure) {
+                    good++;
+                    break;
+                }
+                if (useBudget && !budget.mayRetry()) {
+                    break;
+                }
+            }
+        }
+        return "%18.2f, %6.2f%%".formatted((double) sent / REQUESTS,
+                100.0 * good / REQUESTS);
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of RetryBudget (Java 25.0.5.1)}
+\label{lst:ch11-budget-output}
+\begin{minted}[linenos=false]{text}
+failures   three tries: load, success     with a budget: load, success
+      1%                1.01, 100.00%                1.01, 100.00%
+      5%                1.05,  99.99%                1.05,  99.99%
+     50%                1.75,  87.59%                1.10,  54.91%
+    100%                3.00,   0.00%                1.10,   0.00%
+\end{minted}
+\end{listing}
+
+\begin{figure}[H]
+\caption{Requests that reach the server for each order (simulated)}
+\label{fig:ch11-budget}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east] at (-0.15,0.00) {1\,\% fail};
+  \draw[draw,fill=red!25] (0.00,0.00) rectangle (2.63,0.30);
+  \draw[draw,fill=green!25] (0.00,-0.30) rectangle (2.63,0.00);
+  \node[anchor=west] at (2.73,0.15) {1.01};
+  \node[anchor=west] at (2.73,-0.15) {1.01};
+  \node[anchor=east] at (-0.15,-1.00) {5\,\% fail};
+  \draw[draw,fill=red!25] (0.00,-1.00) rectangle (2.73,-0.70);
+  \draw[draw,fill=green!25] (0.00,-1.30) rectangle (2.73,-1.00);
+  \node[anchor=west] at (2.83,-0.85) {1.05};
+  \node[anchor=west] at (2.83,-1.15) {1.05};
+  \node[anchor=east] at (-0.15,-2.00) {50\,\% fail};
+  \draw[draw,fill=red!25] (0.00,-2.00) rectangle (4.55,-1.70);
+  \draw[draw,fill=green!25] (0.00,-2.30) rectangle (2.86,-2.00);
+  \node[anchor=west] at (4.65,-1.85) {1.75};
+  \node[anchor=west] at (2.96,-2.15) {1.10};
+  \node[anchor=east] at (-0.15,-3.00) {100\,\% fail};
+  \draw[draw,fill=red!25] (0.00,-3.00) rectangle (7.80,-2.70);
+  \draw[draw,fill=green!25] (0.00,-3.30) rectangle (2.86,-3.00);
+  \node[anchor=west] at (7.90,-2.85) {3.00};
+  \node[anchor=west] at (2.96,-3.15) {1.10};
+  \draw[dashed,gray] (2.60,0.50) -- (2.60,-3.50);
+  \node[text=gray] at (2.60,0.68) {1 request for each order};
+  \draw[draw,fill=red!25] (8.60,0.00) rectangle (8.95,0.25);
+  \node[anchor=west] at (9.05,0.13) {always three tries};
+  \draw[draw,fill=green!25] (8.60,-0.45) rectangle (8.95,-0.20);
+  \node[anchor=west] at (9.05,-0.33) {with a budget};
+\end{tikzpicture}
+\end{figure}
+
+If few requests fail, the budget changes nothing, and nearly everybody succeeds. If all fail, the server gets 1.10 instead of 3.00 requests for each order (Figure~\ref{fig:ch11-budget}). Google's book on running large systems describes the same rule, with the same two numbers.
+
+The line with 50\,\% shows the price. With the budget, only 55\,\% of the orders succeed, and without it 88\,\%. But this simulation is too kind to the second column: it assumes that the server fails equally often under three times the load. A real server that is overloaded gets worse.
+
+\subsection{A Circuit Breaker}
+\label{sec:ch11-breaker}
+
+If a server has been silent for the last three requests, the fourth one will probably fail too. Why should a customer wait for the timeout? A \emph{circuit breaker} works like the fuse in your house: after some failures it opens, and nothing gets through. Figure~\ref{fig:ch11-breaker} shows its states, and Listing~\ref{lst:ch11-breakerclass} the code.
+
+\begin{figure}[H]
+\caption{The three states of a circuit breaker}
+\label{fig:ch11-breaker}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[ddata] (c) at (0,0) {CLOSED\\requests pass};
+  \node[dout] (o) at (5.6,0) {OPEN\\all are refused};
+  \node[dkey] (h) at (11.2,0) {HALF\_OPEN\\one test};
+  \draw[->,thick] (c) -- node[above] {3 failures} (o);
+  \draw[->,thick] ([yshift=5pt]o.east) -- node[above] {after 2 s} ([yshift=5pt]h.west);
+  \draw[<-,thick,red!70!black] ([yshift=-5pt]o.east) -- node[below] {test fails} ([yshift=-5pt]h.west);
+  \draw[->,thick,green!45!black] (h.south) .. controls (11,-1.5) and (.2,-1.5) .. node[below] {test succeeds} (c.south);
+\end{tikzpicture}
+\end{figure}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A circuit breaker}
+\label{lst:ch11-breakerclass}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.util.function.LongSupplier;
+
+/** Stops the requests to a server that is down, and tries it from time to time. */
+class Breaker {
+
+    enum State { CLOSED, OPEN, HALF_OPEN }
+
+    private final int limit;
+    private final long pause;
+    private final LongSupplier clock;                // in milliseconds
+    private State state = State.CLOSED;
+    private int failures;
+    private long openedAt;
+
+    Breaker(int limit, long pause, LongSupplier clock) {
+        this.limit = limit;
+        this.pause = pause;
+        this.clock = clock;
+    }
+
+    /** Ask before each request. After a yes, report success or failure. */
+    synchronized boolean allows() {
+        if (state == State.OPEN && clock.getAsLong() - openedAt >= pause) {
+            state = State.HALF_OPEN;
+            return true;                             // one request, as a test
+        }
+        return state == State.CLOSED;
+    }
+
+    synchronized void success() {
+        failures = 0;
+        state = State.CLOSED;
+    }
+
+    synchronized void failure() {
+        failures++;
+        if (state == State.HALF_OPEN || failures >= limit) {
+            state = State.OPEN;
+            openedAt = clock.getAsLong();
+        }
+    }
+
+    synchronized State state() {
+        return state;
+    }
+}
+\end{minted}
+
+The clock comes from outside, as a \texttt{LongSupplier}. A real program takes the time from \texttt{System.nanoTime()}. The demonstration in Listing~\ref{lst:ch11-breakerdemo} passes a variable. So ten seconds take no time, and each run has the same result. Use this trick for everything that waits.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A server that is down for five seconds}
+\label{lst:ch11-breakerdemo}
+\begin{minted}{java}
+package com.net.ch11;
+
+/** The server is down from second 2 to second 7. The clock is only a variable. */
+public class BreakerDemo {
+
+    static long now;
+
+    public static void main(String[] args) {
+        Breaker breaker = new Breaker(3, 2_000, () -> now);
+        Breaker.State before = breaker.state();
+        int sent = 0;
+        int useless = 0;
+        int refused = 0;
+        for (now = 0; now < 10_000; now += 100) {    // ten requests per second
+            boolean up = now < 2_000 || now >= 7_000;
+            if (!breaker.allows()) {
+                refused++;                           // no waiting, no load
+                continue;
+            }
+            if (breaker.state() == Breaker.State.HALF_OPEN) {
+                System.out.printf("%5d ms  HALF_OPEN, one test%n", now);
+            }
+            sent++;
+            if (up) {
+                breaker.success();
+            } else {
+                useless++;
+                breaker.failure();
+            }
+            if (breaker.state() != before) {
+                before = breaker.state();
+                System.out.printf("%5d ms  %s%n", now, before);
+            } else if (before == Breaker.State.OPEN) {
+                System.out.printf("%5d ms  OPEN again%n", now);
+            }
+        }
+        System.out.printf("sent %d, to a dead server %d, refused at once %d%n",
+                sent, useless, refused);
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of BreakerDemo (Java 25.0.5.1)}
+\label{lst:ch11-breakerdemo-output}
+\begin{minted}[linenos=false]{text}
+ 2200 ms  OPEN
+ 4200 ms  HALF_OPEN, one test
+ 4200 ms  OPEN again
+ 6200 ms  HALF_OPEN, one test
+ 6200 ms  OPEN again
+ 8200 ms  HALF_OPEN, one test
+ 8200 ms  CLOSED
+sent 43, to a dead server 5, refused at once 57
+\end{minted}
+\end{listing}
+
+\begin{figure}[H]
+\caption{The breaker while the server is down for five seconds (simulated clock)}
+\label{fig:ch11-breakertime}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east] at (-0.20,0.70) {server};
+  \draw[draw,fill=green!25] (0.00,0.46) rectangle (2.50,0.94);
+  \node[] at (1.25,0.70) {up};
+  \draw[draw,fill=red!25] (2.50,0.46) rectangle (8.75,0.94);
+  \node[] at (5.62,0.70) {down};
+  \draw[draw,fill=green!25] (8.75,0.46) rectangle (12.50,0.94);
+  \node[] at (10.62,0.70) {up};
+  \node[anchor=east] at (-0.20,-0.10) {breaker};
+  \draw[draw,fill=green!12] (0.00,-0.34) rectangle (2.75,0.14);
+  \node[] at (1.38,-0.10) {closed};
+  \draw[draw,fill=orange!25] (2.75,-0.34) rectangle (10.25,0.14);
+  \node[] at (6.50,-0.10) {open: refuses at once};
+  \draw[draw,fill=green!12] (10.25,-0.34) rectangle (12.50,0.14);
+  \node[] at (11.38,-0.10) {closed};
+  \draw[->,thick,red!70!black] (5.25,-1.00) -- (5.25,-0.36);
+  \node[text=red!70!black] at (5.25,-1.20) {test: fails};
+  \draw[->,thick,red!70!black] (7.75,-1.00) -- (7.75,-0.36);
+  \node[text=red!70!black] at (7.75,-1.20) {test: fails};
+  \draw[->,thick,green!45!black] (10.25,-1.00) -- (10.25,-0.36);
+  \node[text=green!45!black] at (10.25,-1.20) {test: works};
+  \draw[->,thick] (0.00,-1.70) -- (12.90,-1.70);
+  \draw[] (0.00,-1.70) -- (0.00,-1.80);
+  \node[] at (0.00,-2.00) {0};
+  \draw[] (1.25,-1.70) -- (1.25,-1.80);
+  \node[] at (1.25,-2.00) {1};
+  \draw[] (2.50,-1.70) -- (2.50,-1.80);
+  \node[] at (2.50,-2.00) {2};
+  \draw[] (3.75,-1.70) -- (3.75,-1.80);
+  \node[] at (3.75,-2.00) {3};
+  \draw[] (5.00,-1.70) -- (5.00,-1.80);
+  \node[] at (5.00,-2.00) {4};
+  \draw[] (6.25,-1.70) -- (6.25,-1.80);
+  \node[] at (6.25,-2.00) {5};
+  \draw[] (7.50,-1.70) -- (7.50,-1.80);
+  \node[] at (7.50,-2.00) {6};
+  \draw[] (8.75,-1.70) -- (8.75,-1.80);
+  \node[] at (8.75,-2.00) {7};
+  \draw[] (10.00,-1.70) -- (10.00,-1.80);
+  \node[] at (10.00,-2.00) {8};
+  \draw[] (11.25,-1.70) -- (11.25,-1.80);
+  \node[] at (11.25,-2.00) {9};
+  \draw[] (12.50,-1.70) -- (12.50,-1.80);
+  \node[] at (12.50,-2.00) {10};
+  \node[anchor=west] at (13.00,-1.70) {s};
+\end{tikzpicture}
+\end{figure}
+
+Without the breaker, 50~requests would have waited for a dead server. With it there were five (Figure~\ref{fig:ch11-breakertime}). The price is at the end: the server is back at second~7, but the breaker notices it only at 8.2.
+
+Four points for real programs:
+\begin{itemize}
+    \item \textbf{One breaker for each server,} not one for all. Otherwise one dead server blocks the healthy ones.
+    \item \textbf{Count only real failures:} timeouts and broken connections. An answer such as ``we have no Assam'' is a healthy server.
+    \item \textbf{Always report the result,} also after an exception. If the test request never reports, this breaker stays in \texttt{HALF\_OPEN} and refuses everything.
+    \item \textbf{Know what to do instead.} Show an old price, put the order into the outbox, or say honestly that it does not work now.
+\end{itemize}
+
+\section{Continuing a Broken Transfer}
+\label{sec:ch11-resume}
+
+For a small request, ``ask again'' is enough. For a large file it can mean that you never finish. If a connection lives for one minute on average, a transfer of one hour will never succeed from the start.
+
+The remedy: the client says how much it already has. But there is a danger. The file on the server may have changed since the first try. Then the client would glue the beginning of the old file to the end of the new one. So the client also says \emph{which} file it has begun, by its hash (Figure~\ref{fig:ch11-filelayout}).
+
+\begin{figure}[H]
+\caption{The request and the answer of the file desk}
+\label{fig:ch11-filelayout}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east] at (-0.20,0.00) {request};
+  \draw[draw,fill=blue!15] (0.00,-0.30) rectangle (4.20,0.30);
+  \node[] at (2.10,0.00) {hash of the file I began (32)};
+  \draw[draw,fill=yellow!30] (4.20,-0.30) rectangle (6.60,0.30);
+  \node[] at (5.40,0.00) {I have so much (8)};
+  \node[anchor=east] at (-0.20,-1.10) {answer};
+  \draw[draw,fill=blue!15] (0.00,-1.40) rectangle (4.20,-0.80);
+  \node[] at (2.10,-1.10) {hash of the file that I send (32)};
+  \draw[draw,fill=gray!20] (4.20,-1.40) rectangle (5.90,-0.80);
+  \node[] at (5.05,-1.10) {size (8)};
+  \draw[draw,fill=yellow!30] (5.90,-1.40) rectangle (8.60,-0.80);
+  \node[] at (7.25,-1.10) {I send from here (8)};
+  \draw[draw,fill=green!18] (8.60,-1.40) rectangle (12.80,-0.80);
+  \node[] at (10.70,-1.10) {the bytes \ldots};
+\end{tikzpicture}
+\end{figure}
+
+Listing~\ref{lst:ch11-filedesk} is the server. Each connection breaks after a random number of bytes, at most 600\,000, and the file has one million.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A server that sends a file from any position}
+\label{lst:ch11-filedesk}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.util.Arrays;
+import java.util.function.IntSupplier;
+
+/** Sends a file from any position. Each connection breaks after some bytes. */
+class FileDesk implements AutoCloseable {
+
+    static final int HASH = 32;
+
+    final ServerSocket listener =
+            new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+    private final IntSupplier life;                  // bytes until it breaks
+    volatile byte[] file;
+    volatile long sent;                              // only one client at a time
+
+    FileDesk(byte[] file, IntSupplier life) throws IOException {
+        this.file = file;
+        this.life = life;
+        Thread.ofVirtual().start(this::serve);
+    }
+
+    /** Request: hash, offset (8). Answer: hash, size (8), offset (8), the bytes. */
+    private void serve() {
+        while (!listener.isClosed()) {
+            try (Socket s = listener.accept()) {
+                DataInputStream in = new DataInputStream(s.getInputStream());
+                byte[] wanted = in.readNBytes(HASH);
+                long offset = in.readLong();
+                byte[] now = file;
+                byte[] hash = sha256(now);
+                if (!Arrays.equals(wanted, hash)
+                        || offset < 0 || offset > now.length) {
+                    offset = 0;                      // another file: from the start
+                }
+                DataOutputStream out = new DataOutputStream(s.getOutputStream());
+                out.write(hash);
+                out.writeLong(now.length);
+                out.writeLong(offset);
+                int count = Math.min(now.length - (int) offset, life.getAsInt());
+                out.write(now, (int) offset, count);
+                sent += count;
+            } catch (IOException e) {
+                // the client has gone, or the desk is closed
+            }
+        }
+    }
+
+    static byte[] sha256(byte[] data) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(data);
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    @Override
+    public void close() throws IOException {
+        listener.close();
+    }
+}
+\end{minted}
+
+Listing~\ref{lst:ch11-download} is the client. It runs three times: always from the start, then with continuing, and then with a file that changes after the second try.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A download that continues}
+\label{lst:ch11-download}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.net.InetAddress;
+import java.net.Socket;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.Random;
+
+/** Fetches one megabyte over connections that break. */
+public class Download {
+
+    static final int SIZE = 1_000_000;
+
+    public static void main(String[] args) throws IOException {
+        run("from the start", false, false);
+        run("continue", true, false);
+        run("continue, file changes", true, true);
+    }
+
+    static void run(String name, boolean resume, boolean change) throws IOException {
+        Random random = new Random(3);
+        byte[] first = new byte[SIZE];
+        random.nextBytes(first);
+        Path part = Files.createTempFile("download", ".part");
+        try (FileDesk desk = new FileDesk(first, () -> random.nextInt(600_000))) {
+            byte[] hash = new byte[FileDesk.HASH];
+            int tries = 0;
+            boolean done = false;
+            while (!done && tries < 20) {
+                if (!resume) {
+                    Files.write(part, new byte[0]);
+                }
+                done = fetch(desk.listener.getLocalPort(), part, hash);
+                if (++tries == 2 && change) {
+                    desk.file = Arrays.copyOf(first, SIZE - 1);  // new
+                }
+            }
+            boolean right = Arrays.equals(Files.readAllBytes(part), desk.file);
+            System.out.printf("%-23s %2d tries, %9d bytes sent, file is right: %b%n",
+                    name, tries, desk.sent, right);
+        } finally {
+            Files.delete(part);
+        }
+    }
+
+    /** One try. Keeps what has arrived, and says whether the file is complete. */
+    static boolean fetch(int port, Path part, byte[] hash) throws IOException {
+        try (Socket s = new Socket(InetAddress.getLoopbackAddress(), port);
+                RandomAccessFile file = new RandomAccessFile(part.toFile(), "rw")) {
+            s.setSoTimeout(5_000);
+            DataOutputStream out = new DataOutputStream(s.getOutputStream());
+            out.write(hash);
+            out.writeLong(file.length());
+            DataInputStream in = new DataInputStream(s.getInputStream());
+            in.readFully(hash);                      // which file is it now?
+            long size = in.readLong();
+            long offset = in.readLong();
+            file.setLength(offset);                  // 0 if it is another file
+            file.seek(offset);
+            byte[] buffer = new byte[8_192];
+            for (int n; (n = in.read(buffer)) > 0; ) {
+                file.write(buffer, 0, n);
+            }
+            if (file.length() < size) {
+                return false;                        // broken: come again
+            }
+        }
+        if (!Arrays.equals(FileDesk.sha256(Files.readAllBytes(part)), hash)) {
+            Files.write(part, new byte[0]);          // damaged: start again
+            return false;
+        }
+        return true;
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of Download (Java 25.0.5.1)}
+\label{lst:ch11-download-output}
+\begin{minted}[linenos=false]{text}
+from the start          20 tries,   6429275 bytes sent, file is right: false
+continue                 3 tries,   1000000 bytes sent, file is right: true
+continue, file changes   5 tries,   1688176 bytes sent, file is right: true
+\end{minted}
+\end{listing}
+
+\begin{figure}[H]
+\caption{The first tries of the download, with the real break points}
+\label{fig:ch11-resume}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=base west,font=\small\bfseries] at (0.00,0.75) {from the start each time};
+  \node[anchor=east] at (-0.20,0.20) {try 1};
+  \draw[draw,fill=red!25] (0.00,0.03) rectangle (4.22,0.37);
+  \node[] at (2.11,0.20) {};
+  \draw[very thick,red!70!black] (4.12,0.10) -- (4.32,0.30);
+  \draw[very thick,red!70!black] (4.12,0.30) -- (4.32,0.10);
+  \node[anchor=east] at (-0.20,-0.30) {try 2};
+  \draw[draw,fill=red!25] (0.00,-0.47) rectangle (1.70,-0.13);
+  \node[] at (0.85,-0.30) {};
+  \draw[very thick,red!70!black] (1.60,-0.40) -- (1.80,-0.20);
+  \draw[very thick,red!70!black] (1.60,-0.20) -- (1.80,-0.40);
+  \node[anchor=east] at (-0.20,-0.80) {try 3};
+  \draw[draw,fill=red!25] (0.00,-0.97) rectangle (4.49,-0.63);
+  \node[] at (2.24,-0.80) {};
+  \draw[very thick,red!70!black] (4.39,-0.90) -- (4.59,-0.70);
+  \draw[very thick,red!70!black] (4.39,-0.70) -- (4.59,-0.90);
+  \node[anchor=west,text=red!70!black] at (0.20,-1.25) {\ldots{} 20 tries, never complete};
+  \node[anchor=base west,font=\small\bfseries] at (0.00,-1.95) {continue};
+  \node[anchor=east] at (-0.20,-2.50) {try 1};
+  \draw[draw,fill=green!25] (0.00,-2.67) rectangle (4.22,-2.33);
+  \node[] at (2.11,-2.50) {};
+  \draw[very thick,red!70!black] (4.12,-2.60) -- (4.32,-2.40);
+  \draw[very thick,red!70!black] (4.12,-2.40) -- (4.32,-2.60);
+  \node[anchor=east] at (-0.20,-3.00) {try 2};
+  \draw[draw,fill=green!25] (4.22,-3.17) rectangle (5.92,-2.83);
+  \node[] at (5.07,-3.00) {};
+  \draw[very thick,red!70!black] (5.82,-3.10) -- (6.02,-2.90);
+  \draw[very thick,red!70!black] (5.82,-2.90) -- (6.02,-3.10);
+  \node[anchor=east] at (-0.20,-3.50) {try 3};
+  \draw[draw,fill=green!25] (5.92,-3.67) rectangle (8.60,-3.33);
+  \node[] at (7.26,-3.50) {};
+  \node[anchor=west,text=green!45!black] at (8.75,-3.50) {complete};
+  \draw[dashed,gray] (8.60,0.60) -- (8.60,-3.80);
+  \node[text=gray] at (8.60,0.80) {1\,000\,000 bytes};
+\end{tikzpicture}
+\end{figure}
+
+\begin{itemize}
+    \item \textbf{From the start,} the program gave up after 20~tries and 6.4~million bytes. No connection lived long enough (Figure~\ref{fig:ch11-resume}).
+    \item \textbf{Continuing} needed three tries, and each byte was sent once.
+    \item \textbf{The file changed.} The hash in the request did not match any more, so the server answered with position~0. The 688\,177~bytes of the old version were thrown away, and the new file is right.
+\end{itemize}
+
+At the end, the client computes the hash of the whole file and compares. Never skip this step: it finds each mistake in the arithmetic with positions. It does \emph{not} stop an attacker, who can send a wrong file with its matching hash. For this, the hash must come from a place that you trust, or be signed (Chapter~\ref{sec:ch12-sec}).
+
+For an \emph{upload}, the question goes the other way: the client first asks the server how many bytes it has, and continues there. The server is the only one who knows it.
+
+\section{Testing the Accidents}
+\label{sec:ch11-test}
+
+All programs of this chapter exist for cases that almost never happen on your own computer. So nobody notices when they are wrong. \texttt{RememberingDesk} passed the test of \texttt{ThreeWays} with 500~payments, and it still had a mistake.
+
+A better test makes accidents on purpose, many of them, at random, and at the same time. It does not check single steps. It checks the \emph{rule}: at the end, each payment was taken exactly once (Figure~\ref{fig:ch11-storm}).
+
+\begin{figure}[H]
+\caption{The test does not look at the steps, only at the rule at the end}
+\label{fig:ch11-storm}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn] (c) at (0,0) {20 impatient\\clients};
+  \node[dout] (l) at (4.4,0) {LossyLink\\loses 20\,\%};
+  \node[dkey] (d) at (8.6,0) {the desk\\under test};
+  \node[ddata] (k) at (12.4,0) {20 cents?};
+  \draw[<->,thick] (c) -- (l);
+  \draw[<->,thick] (l) -- (d);
+  \draw[->,thick] (d) -- (k);
+  \node[text=blue!70!black] at (4.40,-1.00) {its losses come from the seed};
+  \node[text=green!45!black] at (12.40,-1.00) {the rule};
+\end{tikzpicture}
+\end{figure}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Many clients, many accidents, one rule}
+\label{lst:ch11-storm}
+\begin{minted}{java}
+package com.net.ch11;
+
+import java.io.IOException;
+import java.util.Random;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.Supplier;
+
+/** Pays over a bad link with impatient clients, and then checks the cash box. */
+public class Storm {
+
+    static final int PAYMENTS = 20, SEEDS = 20, BANK = 20;
+
+    public static void main(String[] args) throws Exception {
+        int wrongFirst = 0;
+        int wrongSecond = 0;
+        for (int seed = 1; seed <= SEEDS; seed++) {
+            wrongFirst += check(seed, new RememberingDesk(BANK));
+            wrongSecond += check(seed, new OnceDesk(BANK));
+        }
+        System.out.printf("wrong runs, of %d: RememberingDesk %d, OnceDesk %d%n",
+                SEEDS, wrongFirst, wrongSecond);
+    }
+
+    /** The rule: at the end, each payment was taken exactly once. */
+    static int check(int seed, CashDesk desk) throws Exception {
+        try (desk; LossyLink link = new LossyLink(desk.port(), lossFrom(seed))) {
+            try (ExecutorService clients =
+                         Executors.newVirtualThreadPerTaskExecutor()) {
+                for (int number = 1; number <= PAYMENTS; number++) {
+                    Random random = new Random(1_000L * seed + number);
+                    long n = number;
+                    clients.submit(() -> payUntilReceipt(link.port(), n, random));
+                }
+            }                                        // waits for all clients
+            Thread.sleep(2 * BANK);                  // and for the last tries
+            if (desk.charged() == PAYMENTS) {
+                return 0;
+            }
+            if (seed <= 3) {
+                System.out.printf("seed %d, %s: %d payments, %d cents taken%n", seed,
+                        desk.getClass().getSimpleName(), PAYMENTS, desk.charged());
+            }
+            return 1;
+        }
+    }
+
+    static void payUntilReceipt(int port, long number, Random random) {
+        while (true) {
+            try {
+                UnknownResult.pay(port, number, 1, 10 + random.nextInt(40));
+                return;
+            } catch (IOException e) {
+                // unknown result: try again
+            }
+        }
+    }
+
+    static Supplier<LossyLink.Loss> lossFrom(int seed) {
+        Random random = new Random(seed);
+        return () -> ThreeWays.loss(random);
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of Storm (Java 25.0.5.1)}
+\label{lst:ch11-storm-output}
+\begin{minted}[linenos=false]{text}
+seed 1, RememberingDesk: 20 payments, 24 cents taken
+seed 2, RememberingDesk: 20 payments, 27 cents taken
+seed 3, RememberingDesk: 20 payments, 28 cents taken
+wrong runs, of 20: RememberingDesk 20, OnceDesk 0
+\end{minted}
+\end{listing}
+
+In Listing~\ref{lst:ch11-storm}, the bank needs 20~ms, and the clients wait between 10 and 49~ms. So tries often overlap. The first desk was wrong in all 20~runs, and \texttt{OnceDesk} in none.
+
+Three pieces of advice:
+\begin{itemize}
+    \item \textbf{Print the seed} of the random numbers when a test fails. With it, the link makes the same decisions again. The threads can still run in another order, so repeat a seed several times.
+    \item \textbf{First let the test fail.} A test that has never found a mistake may be blind. Here we know that it sees something, because it catches \texttt{RememberingDesk}.
+    \item \textbf{``None in 20~runs'' is not a proof.} It is a good sign. Run such a test every night with new seeds.
+\end{itemize}
+
+\section{Security: Numbers in the Wrong Hands}
+\label{sec:ch11-security}
+
+A memory for requests helps honest clients. Table~\ref{tab:ch11-attacks} shows what others can do with it.
+
+The first line is the most common mistake. The key of the map must be the pair of \emph{customer and number}, and the customer must come from the login, not from the message. Our desk has no login, so it could not do this. The login of Section~\ref{sec:ch6-login} shows one way.
+
+The fourth line looks like our own retry, and that is the point. For the desk, an honest second try and a recorded message are the same bytes. The memory of this chapter protects against \emph{accidents}. Against an attacker, the connection itself must notice repeated messages, and must prove who is speaking. This is a part of the secure channel in Chapter~\ref{sec:ch12-sec}.
+
+\begin{table}[H]
+\caption{Attacks on reliable requests}
+\label{tab:ch11-attacks}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{4.9cm}>{\raggedright\arraybackslash}p{4.8cm}}
+\hline
+\textbf{Attack} & \textbf{What happens} & \textbf{Defence} \\ \hline\hline
+Guess a number & The desk sends the stored answer of another customer & Store the number together with the customer who logged in; use random numbers \\ \hline
+Use a number first & The real payment gets a wrong old answer & The same, and compare the fingerprint \\ \hline
+Send millions of new numbers & The memory is full & A limit for each customer (Section~\ref{sec:ch8-rate}), and an end for old numbers \\ \hline
+Repeat a recorded request & With a memory, nothing. After the desk has forgotten the number, a second payment & A time in the request that is protected too, and a refusal if it is older than the memory \\ \hline
+Send a message that crashes the server & It comes back after each restart & Count the tries, then put it aside \\ \hline
+Break connections on purpose & Clients multiply the load by asking again & A budget, pauses, and a breaker \\ \hline
+\end{tabular}
+\end{table}
+
+\section{Choosing}
+
+Figure~\ref{fig:ch11-choose} starts with the most important question, and Table~\ref{tab:ch11-choosing} has the details.
+
+\begin{figure}[H]
+\caption{May the client send it again?}
+\label{fig:ch11-choose}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn] (q) at (0,0) {What happens if the request is done twice?};
+  \node[ddata,minimum width=3.9cm,minimum height=1cm] (a) at (-4.80,-1.6) {nothing: reading,\\or setting a value};
+  \draw[->,thick] (q) -- (a.north);
+  \node[draw,align=center,minimum width=3.9cm,minimum height=1cm] (a2) at (-4.80,-3.1) {\textbf{repeat it},\\with pauses};
+  \draw[->,thick] (a) -- (a2);
+  \node[dkey,minimum width=3.9cm,minimum height=1cm] (b) at (0.00,-1.6) {harm, and the server\\is yours};
+  \draw[->,thick] (q) -- (b.north);
+  \node[draw,align=center,minimum width=3.9cm,minimum height=1cm] (b2) at (0.00,-3.1) {\textbf{number and memory},\\stored with the result};
+  \draw[->,thick] (b) -- (b2);
+  \node[dout,minimum width=3.9cm,minimum height=1cm] (c) at (4.80,-1.6) {harm, and the server\\cannot be changed};
+  \draw[->,thick] (q) -- (c.north);
+  \node[draw,align=center,minimum width=3.9cm,minimum height=1cm] (c2) at (4.80,-3.1) {\textbf{ask first}: is 1001 there?\\Or let a person decide};
+  \draw[->,thick] (c) -- (c2);
+\end{tikzpicture}
+\end{figure}
+
+\begin{table}[H]
+\caption{Good defaults for reliable requests}
+\label{tab:ch11-choosing}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{9.1cm}}
+\hline
+\textbf{Question} & \textbf{Good default} \\ \hline\hline
+Number of a request & 128 random bits, created once for each wish and stored before the first try \\ \hline
+Memory of the server & customer, number, fingerprint and answer, in the same transaction as the work \\ \hline
+How long & much longer than the client tries; a day, if the client tries for an hour \\ \hline
+Two tries at once & a unique key, or \texttt{putIfAbsent}; the second one waits \\ \hline
+Number of tries & three, with growing random pauses, in one layer only, and with a budget of 10\,\% \\ \hline
+Deadline & one for the whole request, sent on as the time that is left \\ \hline
+A dead server & a circuit breaker for each server, and a plan for what to do instead \\ \hline
+A clear ``no'' & never try again; put it aside and tell a person \\ \hline
+Large files & continue from the position, name the version, check the hash at the end \\ \hline
+\end{tabular}
+\end{table}
+
+\section{Summary}
+
+\begin{itemize}
+    \item After an error or a timeout, the result is unknown. The server may have done everything.
+    \item This is the Two Generals' Problem: no protocol removes the doubt. Make it harmless: asking twice must have the same effect as asking once.
+    \item Give each wish a number. The server remembers the numbers, and gives the old answer again.
+    \item Write the number down before the work, in one step. Otherwise two tries at the same time both succeed.
+    \item Store the payment and its number together, wait for the disk, and only then answer.
+    \item The client must store its request before it sends it, with the number.
+    \item ``Exactly once'' is ``at least once'' plus a memory, and it ends where the memory ends.
+    \item Send the remaining time with the request, so that nobody works for a customer who has gone.
+    \item Limit the tries: one layer, a budget, and a breaker for a dead server.
+    \item Test with random accidents, and check the rule at the end.
+\end{itemize}
+
+\section{Further Reading}
+
+\begingroup\raggedright
+\begin{itemize}
+    \item Craig Partridge, \href{https://www.rfc-editor.org/rfc/rfc1047}{\gls{rfc}~1047}, Duplicate Messages and SMTP, 1988: three pages about exactly this problem. \href{https://www.rfc-editor.org/rfc/rfc5321}{\gls{rfc}~5321}, Section~4.5.4.1: how long a mail server tries.
+    \item \href{https://www.rfc-editor.org/rfc/rfc9110}{\gls{rfc}~9110}, HTTP Semantics, Section~9.2.2: the definition of idempotent methods. \href{https://www.rfc-editor.org/rfc/rfc4130}{\gls{rfc}~4130}, AS2: duplicates and receipts.
+    \item J.~H. Saltzer, D.~P. Reed and D.~D. Clark, \href{https://web.mit.edu/Saltzer/www/publications/endtoend/endtoend.pdf}{End-to-End Arguments in System Design}, 1984: why only the two ends can be sure that a transfer is complete.
+    \item Pat Helland, \href{https://queue.acm.org/detail.cfm?id=2187821}{Idempotence Is Not a Medical Condition}, ACM Queue, 2012.
+    \item Amazon Builders' Library, \href{https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/}{Making retries safe with idempotent APIs}; Stripe, \href{https://stripe.com/blog/idempotency}{Designing robust and predictable APIs with idempotency}: how two large companies use request numbers.
+    \item Google, \emph{Site Reliability Engineering}: \href{https://sre.google/sre-book/handling-overload/}{Handling Overload}, with the retry budget, and \href{https://sre.google/sre-book/addressing-cascading-failures/}{Addressing Cascading Failures}, with deadlines.
+    \item \href{https://grpc.io/docs/guides/deadlines/}{Deadlines} in gRPC; Martin Fowler, \href{https://martinfowler.com/bliki/CircuitBreaker.html}{Circuit Breaker}.
+    \item \href{https://csrc.nist.gov/pubs/sp/800/185/final}{NIST SP~800-185}: TupleHash, and KMAC from Chapter~\ref{sec:ch8-fair}. Java~25 documentation of \href{https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/channels/FileChannel.html}{\texttt{FileChannel}}: what \texttt{force} promises.
+\end{itemize}
+\endgroup
+
+\subsection{Books}
+
+\begin{itemize}
+    \item Michael T. Nygard, \href{https://pragprog.com/titles/mnee2/release-it-second-edition/}{\emph{Release It!}}, 2nd edition, Pragmatic Bookshelf, 2018: circuit breakers, timeouts, and many stories of systems that failed.
+    \item Martin Kleppmann, \emph{Designing Data-Intensive Applications}, O'Reilly, 2017. Its eighth chapter, \emph{The Trouble with Distributed Systems}, is about networks and clocks that you cannot trust.
+\end{itemize}
+
+\subsection{Videos}
+
+\begin{itemize}
+    \item Martin Kleppmann, \href{https://www.youtube.com/watch?v=MDuWnzVnfpI}{Distributed Systems 2.1: The two generals problem}, a short lecture of the University of Cambridge. The \href{https://www.cl.cam.ac.uk/teaching/2122/ConcDisSys/dist-sys-notes.pdf}{lecture notes} are free too.
+\end{itemize}
+
+\subsection{Online Courses}
+
+\begin{itemize}
+    \item MIT 6.5840, \href{https://pdos.csail.mit.edu/6.824/}{Distributed Systems}: free lectures and programming exercises, in Go.
+\end{itemize}
+
+\subsection{Practice}
+
+\begin{itemize}
+    \item In \texttt{ThreeWays}, create a new number for each try. How many cents does the desk with a memory take now?
+    \item Give \texttt{OnceDesk} a fingerprint of the amount, and refuse a number that comes again with another amount.
+    \item Remove \texttt{file.force} from \texttt{Journal}. Does \texttt{CrashTest} notice it? Why not?
+    \item Let \texttt{Journal} write several payments with one \texttt{force}. How many payments per second are possible?
+    \item Write a test like \texttt{Storm} for \texttt{JournalDesk}, in which the desk crashes at a random moment.
+    \item Put the \texttt{Breaker} in front of \texttt{Outbox}, so that a dead desk does not cost one timeout for each file.
+\end{itemize}
+
+All links were checked when this chapter was written. The page of ACM Queue refuses programs, so it was only found through a search. The video and the course were found and listed, but not watched or done.

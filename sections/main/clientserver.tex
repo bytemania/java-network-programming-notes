@@ -306,7 +306,7 @@ final class Login {
 
 The \gls{jdk} has Ed25519 as well, since Java~15, through \texttt{Signature.getInstance("Ed25519")}. The classes of \gls{bc} are used because they take the public key as the raw 32 bytes that travel in the frame; with the \gls{jdk} these must first be turned into a curve point and an \texttt{EdECPublicKeySpec}. The \emph{context} (Ed25519ctx, \gls{rfc}~8032) ties the signature to this protocol, so that it is worth nothing in another one that uses the same key.
 
-This login proves who opened the connection, and nothing more. The frames after it are neither encrypted nor authenticated, and an attacker in the middle can pass challenge and answer along and then take over the connection. Chapter~\ref{sec:ch11-sec} binds a login to a protected channel.
+This login proves who opened the connection, and nothing more. The frames after it are neither encrypted nor authenticated, and an attacker in the middle can pass challenge and answer along and then take over the connection. Chapter~\ref{sec:ch12-sec} binds a login to a protected channel.
 
 \section{Server Designs}
 \label{sec:ch6-designs}

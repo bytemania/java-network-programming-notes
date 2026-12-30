@@ -2802,7 +2802,7 @@ The table in Listing~\ref{lst:ch10-versionhello-output} is easy. The last three 
 \end{tikzpicture}
 \end{figure}
 
-The attacker sits between the two and changes ``1 to~3'' into ``only~1''. Now two modern programs use the oldest version, perhaps one with a known weakness, and both think that this is normal. This is a \emph{downgrade attack}. The defence is to repeat the first messages later, when the connection is protected, and to compare. The secure channel of Chapter~\ref{sec:ch11-sec} does this, and so does \gls{tls} (\vthree{tls}). An even simpler defence is to remove old versions. A version that nobody speaks cannot be chosen.
+The attacker sits between the two and changes ``1 to~3'' into ``only~1''. Now two modern programs use the oldest version, perhaps one with a known weakness, and both think that this is normal. This is a \emph{downgrade attack}. The defence is to repeat the first messages later, when the connection is protected, and to compare. The secure channel of Chapter~\ref{sec:ch12-sec} does this, and so does \gls{tls} (\vthree{tls}). An even simpler defence is to remove old versions. A version that nobody speaks cannot be chosen.
 
 \section{Java Serialization}
 \label{sec:ch10-serial}

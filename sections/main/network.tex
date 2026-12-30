@@ -646,13 +646,13 @@ The echo server sends its bytes in the clear and believes whoever connects. On a
 \begin{tabular}{>{\raggedright\arraybackslash}p{2.8cm}>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}p{3.0cm}}
 \hline
 \textbf{Attacker} & \textbf{Can} & \textbf{Property lost} & \textbf{Chapters} \\ \hline\hline
-Passive eavesdropper & Read every byte on the path, record it for later & Confidentiality & \ref{sec:ch11-sec}; Vol.~3, ch.~\vthreenum{smime}--\vthreenum{mtls} \\ \hline
-Active attacker (\gls{mitm}) & Change, insert, replay or drop bytes; pretend to be the server or the client & Integrity, authenticity & \ref{sec:ch11-sec}; Vol.~3, ch.~\vthreenum{smime}--\vthreenum{mtls} \\ \hline
-\gls{dos} attacker & Open many connections, send slowly or send too much & Availability & \ref{sec:ch1-net}, \ref{sec:ch6-cs}--\ref{sec:ch8-fair}, \ref{sec:ch11-sec} \\ \hline
+Passive eavesdropper & Read every byte on the path, record it for later & Confidentiality & \ref{sec:ch12-sec}; Vol.~3, ch.~\vthreenum{smime}--\vthreenum{mtls} \\ \hline
+Active attacker (\gls{mitm}) & Change, insert, replay or drop bytes; pretend to be the server or the client & Integrity, authenticity & \ref{sec:ch12-sec}; Vol.~3, ch.~\vthreenum{smime}--\vthreenum{mtls} \\ \hline
+\gls{dos} attacker & Open many connections, send slowly or send too much & Availability & \ref{sec:ch1-net}, \ref{sec:ch6-cs}--\ref{sec:ch8-fair}, \ref{sec:ch12-sec} \\ \hline
 \end{tabular}
 \end{table}
 
-Confidentiality and integrity need cryptography, and Chapter~\ref{sec:ch11-sec} builds a protected channel by hand, and \vthreepart{transport} uses the standard one, \gls{tls}. Availability needs limits, and some of them belong in the first program.
+Confidentiality and integrity need cryptography, and Chapter~\ref{sec:ch12-sec} builds a protected channel by hand, and \vthreepart{transport} uses the standard one, \gls{tls}. Availability needs limits, and some of them belong in the first program.
 
 \subsection{First Defensive Habits}
 
@@ -749,7 +749,7 @@ Dropped idle /127.0.0.1:49235
 \end{minted}
 \end{listing}
 
-These limits do not make the server secure: anyone who can reach it can still read and change its traffic. They make it harder to exhaust, which is the part of security that no cryptography provides. Chapter~\ref{sec:ch11-sec} adds limits on connections and frames and the protection of the bytes.
+These limits do not make the server secure: anyone who can reach it can still read and change its traffic. They make it harder to exhaust, which is the part of security that no cryptography provides. Chapter~\ref{sec:ch12-sec} adds limits on connections and frames and the protection of the bytes.
 
 \subsection{Bouncy Castle in This Volume}
 
@@ -762,7 +762,7 @@ The cryptography of this volume comes from the \gls{jdk} and from \gls{bc}. The 
 \begin{tabular}{>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{7.2cm}>{\raggedright\arraybackslash}p{2.8cm}}
 \hline
 \textbf{Artifact} & \textbf{Contents} & \textbf{Chapters} \\ \hline\hline
-\texttt{bcprov-jdk18on} & The \texttt{BC} provider and the lightweight cryptography \gls{api} & \ref{sec:ch11-sec}; Vol.~3 \\ \hline
+\texttt{bcprov-jdk18on} & The \texttt{BC} provider and the lightweight cryptography \gls{api} & \ref{sec:ch12-sec}; Vol.~3 \\ \hline
 \texttt{bcutil-jdk18on} & \gls{asn1} utilities shared by the other modules & With the others \\ \hline
 \texttt{bcpkix-jdk18on} & Certificates, certification requests, \gls{cms}, time-stamps & Vol.~3, ch.~\vthreenum{smime}, \vthreenum{mtls}, \vthreenum{as2} \\ \hline
 \texttt{bcjmail-jdk18on} & \gls{smime} with Jakarta Mail (\texttt{bcmail} is the variant for the older \texttt{javax.mail}) & Vol.~3, ch.~\vthreenum{smime}, \vthreenum{smtp}, \vthreenum{as2} \\ \hline

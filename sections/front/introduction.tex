@@ -12,18 +12,18 @@ This volume is that foundation. It is a course in network programming with Java,
 The notes are three volumes, each built on the ones before it:
 \begin{enumerate}
     \item \emph{Java Security}: the cryptographic primitives with the \gls{jca}, the \gls{jce} and \gls{bc}.
-    \item \emph{Java Network Programming} (this volume): sockets, \gls{tcp}, \gls{nio}, servers and pools, scalability, fairness, debugging, interoperability, and a hand-built secure channel.
+    \item \emph{Java Network Programming} (this volume): sockets, \gls{tcp}, \gls{nio}, servers and pools, scalability, fairness, debugging, interoperability, reliable requests, and a hand-built secure channel.
     \item \emph{Java Network Protocols}: \gls{cms} and \gls{smime}, OpenPGP, \gls{tls}~1.3 and mutual \gls{tls}, \gls{http}, \gls{smtp} and AS2, FTP, FTPS and SFTP, and cloud storage.
 \end{enumerate}
 This volume covers only what the protocols of Volume~3 need. All of them run over \gls{tcp}, so \gls{udp}, multicast and peer-to-peer networking are left out, and everything that belongs to a protocol, such as \gls{http} keep-alive or the \gls{tls} handshake, is left to Volume~3 and only named here. The one exception is an appendix that builds a small \gls{http} server, as an exercise with sockets and with \gls{nio}.
 
 \section*{What Is Planned}
-This document is a draft. Chapters 1 to 10 are written; the last one is empty. The order follows the dependencies:
+This document is a draft. Chapters 1 to 11 are written; the last one is empty. The order follows the dependencies:
 \begin{itemize}
     \item \textbf{The basics}: getting started, network addressing, and \gls{tcp} sockets in depth.
     \item \textbf{Moving data}: buffers, streams and framing, and \gls{nio}.
     \item \textbf{Servers}: client/server design and pools, network scalability, and fairness between clients.
-    \item \textbf{Practice}: debugging and observing network programs, and interoperability with other languages and tools.
+    \item \textbf{Practice}: debugging and observing network programs, interoperability with other languages and tools, and requests that stay correct when the network or a program fails.
     \item \textbf{Security}: network security with \gls{bc}, from traffic analysis to a hand-built secure channel and secure file transfer.
 \end{itemize}
 

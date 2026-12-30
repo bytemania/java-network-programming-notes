@@ -2352,7 +2352,7 @@ Your budget & Produce traffic until the autoscaler has started hundreds of copie
 
 Two remarks. First, a limit \emph{for each client} is as important as the total limit. Without it, one attacker takes all the places, and the honest clients get \texttt{BUSY}. With \gls{ip} version~6, count by the \texttt{/64} network and not by the address, because one customer usually has a whole network of them (Chapter~\ref{sec:ch2-addr}). Second, not every flood is an attack. The clients of Section~\ref{sec:ch7-retry} that come back all at once look the same to the server. The same limits protect against both. Chapter~\ref{sec:ch8-fair} shows how to share a server fairly.
 
-A flood that fills the line to your server cannot be stopped \emph{in} the server, because the line is already full. That is the job of the network provider. Chapter~\ref{sec:ch11-sec} builds the limits for connections and slow clients.
+A flood that fills the line to your server cannot be stopped \emph{in} the server, because the line is already full. That is the job of the network provider. Chapter~\ref{sec:ch12-sec} builds the limits for connections and slow clients.
 
 \section{Choosing}
 \label{sec:ch7-choosing}
