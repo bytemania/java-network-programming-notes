@@ -172,6 +172,8 @@ class CashDesk implements AutoCloseable {
 
 The method \texttt{pay} is the interesting one. Better desks will replace it later in this chapter. If the amount is not positive, the desk answers $-1$, a clear ``no''.
 
+The desk is kept short, and it has one limit. When its process has no file descriptor left (Section~\ref{sec:ch3-fd}), \texttt{accept} throws an exception, and the desk takes no new clients any more. This is true for all small servers of this chapter. Listing~\ref{lst:ch12-guarded} shows a server that keeps its door open.
+
 Now we need accidents. \texttt{FaultProxy} of Section~\ref{sec:ch9-faults} damages the way back. Listing~\ref{lst:ch11-lossylink} is a smaller relative, which can also lose the request. It is short because it knows how long the messages are.
 
 \Needspace{12\baselineskip}
@@ -909,6 +911,13 @@ OnceDesk
 \end{minted}
 \end{listing}
 
+Figure~\ref{fig:ch11-sametime} shows both runs of Listing~\ref{lst:ch11-sametime-output}. The first desk took the money four times. In the second one, this happens:
+\begin{enumerate}
+    \item \texttt{putIfAbsent} does two things in one step: it looks, and it writes if nothing is there. Exactly one thread gets \texttt{null}. This thread works.
+    \item All other threads get the future of the first one. They wait in \texttt{join}, and get the same receipt.
+    \item If the bank cannot be reached, the number is removed. Nothing was charged, so a later try may work.
+\end{enumerate}
+
 \begin{figure}[H]
 \caption{The client asks again every 100 ms, and the bank needs 350 ms}
 \label{fig:ch11-sametime}
@@ -965,13 +974,6 @@ OnceDesk
   \node[anchor=west] at (9.10,-5.80) {ms};
 \end{tikzpicture}
 \end{figure}
-
-Figure~\ref{fig:ch11-sametime} shows both runs of Listing~\ref{lst:ch11-sametime-output}. The first desk took the money four times. In the second one, this happens:
-\begin{enumerate}
-    \item \texttt{putIfAbsent} does two things in one step: it looks, and it writes if nothing is there. Exactly one thread gets \texttt{null}. This thread works.
-    \item All other threads get the future of the first one. They wait in \texttt{join}, and get the same receipt.
-    \item If the bank cannot be reached, the number is removed. Nothing was charged, so a later try may work.
-\end{enumerate}
 
 Figure~\ref{fig:ch11-states} shows the life of a number. Be careful with the red arrow. It is right only if you are \emph{sure} that nothing happened. If the bank did not answer, the desk has the same doubt as our client in Section~\ref{sec:ch11-unknown}. Then it must ask the bank again with the same number, and not forget it.
 
@@ -1033,20 +1035,21 @@ class Journal implements AutoCloseable {
     Journal(Path path) throws IOException {
         file = FileChannel.open(path, StandardOpenOption.CREATE,
                 StandardOpenOption.READ, StandardOpenOption.WRITE);
+        if (file.tryLock() == null) {
+            file.close();
+            throw new IOException("another program uses " + path);
+        }
     }
 
-    /** Reads the good records, and cuts off a record that is not complete at the end. */
+    /** Reads the records, and cuts off a last one that is not complete. */
     Map<Long, Integer> readAll() throws IOException {
         Map<Long, Integer> payments = new LinkedHashMap<>();
         ByteBuffer b = ByteBuffer.allocate(RECORD);
         long good = 0;
         file.position(0);
         while (fill(file, b.clear())) {
-            if (!intact(b)) {
-                if (intactRecordFollows(b)) {    // not the end: cut nothing
-                    throw new IOException("damaged record at byte " + good);
-                }
-                break;
+            if (b.getInt(12) != crc(b)) {        // cut nothing: ask a person
+                throw new IOException("damaged record at byte " + good);
             }
             payments.put(b.getLong(0), b.getInt(8));
             good += RECORD;
@@ -1056,18 +1059,6 @@ class Journal implements AutoCloseable {
         return payments;
     }
 
-    private boolean intactRecordFollows(ByteBuffer b) throws IOException {
-        while (fill(file, b.clear())) {
-            if (intact(b)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean intact(ByteBuffer b) {
-        return b.getInt(12) == crc(b);
-    }
 
     /** A read may give fewer bytes than asked: false only if the file ends first. */
     static boolean fill(ReadableByteChannel in, ByteBuffer b) throws IOException {
@@ -1108,8 +1099,10 @@ class Journal implements AutoCloseable {
 
 \begin{itemize}
     \item \textbf{\texttt{force}} waits for the disk. Without it, the operating system keeps the bytes in its memory for some time. They survive a crash of the program, but not a power failure.
-    \item \textbf{\texttt{readAll}} runs once, at the start. The power can fail in the middle of a record. The checksum finds this, and the half record is cut off (Figure~\ref{fig:ch11-journal}). That is allowed: nobody has a receipt for it. A damaged record with a good one behind it is something else. The records behind it have receipts, so \texttt{readAll} cuts nothing and refuses the journal. A \texttt{read} may give fewer bytes than asked, and therefore \texttt{fill} asks until the record is full.
-    \item \textbf{If \texttt{append} throws an exception,} for example because the disk is full, the desk must stop. Otherwise it would write the next record behind a broken one, and \texttt{readAll} would never find it.
+    \item \textbf{\texttt{readAll}} runs once, at the start. The power can fail in the middle of a record. Then the last record is too short, and it is cut off (Figure~\ref{fig:ch11-journal}). That is allowed: nobody has a receipt for it. A \texttt{read} may give fewer bytes than asked, and therefore \texttt{fill} asks until the record is full.
+    \item \textbf{The checksum} finds a record that is long enough, but wrong. Perhaps the power failed, and nobody has a receipt. Perhaps the disk damaged an old record, and somebody has one. The program cannot know it. So \texttt{readAll} cuts nothing and refuses the journal, and a person must look.
+    \item \textbf{\texttt{tryLock}} keeps a second program out. Two desks with one journal would write over each other's records.
+    \item \textbf{If \texttt{append} throws an exception,} for example because the disk is full, the desk must stop. Otherwise it would write the next record behind a broken one, and at the next start \texttt{readAll} would refuse the whole journal.
 \end{itemize}
 
 \begin{figure}[H]
@@ -1168,16 +1161,12 @@ class JournalDesk extends CashDesk {
     private boolean stopped;                         // a record could not be written
 
     JournalDesk(Path path, String crash) throws IOException {
-        super(0);
+        Journal file = new Journal(path);
         this.path = path;
         this.crash = crash;
-        try {
-            journal = new Journal(path);
-            payments = journal.readAll();
-        } catch (IOException e) {
-            close();                                 // no desk without its memory
-            throw e;
-        }
+        journal = file;
+        payments = file.readAll();                   // first the memory
+        super(0);                                    // and only then the clients
     }
 
     @Override
@@ -1196,7 +1185,7 @@ class JournalDesk extends CashDesk {
             try {
                 journal.append(number, cents);       // this is the payment
             } catch (IOException e) {
-                stopped = true;                      // never write behind a broken one
+                stopped = true;                      // write nothing behind it
                 close();
                 throw e;
             }
@@ -1221,6 +1210,8 @@ class JournalDesk extends CashDesk {
 }
 \end{minted}
 
+The order in the constructor matters. The desk reads its journal first, and then \texttt{super(0)} opens the door. The other way round, an early client would meet a desk without a memory. Since Java~25, a constructor may do such work before it calls \texttt{super}.
+
 Listing~\ref{lst:ch11-crashtest} starts the desk as a program of its own and lets it crash: \texttt{halt} ends its \gls{jvm} at once. Then the test starts a new desk, and pays with the same number.
 
 \Needspace{12\baselineskip}
@@ -1243,7 +1234,9 @@ public class CrashTest {
             System.out.println("crash: " + crash);
             tryToPay(file, crash);                   // this desk crashes
             tryToPay(file, "never");                 // the next one does not
-            System.out.println("  in the file: " + new Journal(file).readAll());
+            try (Journal journal = new Journal(file)) {
+                System.out.println("  in the file: " + journal.readAll());
+            }
             Files.delete(file);
         }
     }
@@ -1481,6 +1474,7 @@ In Listing~\ref{lst:ch11-outbox}, the outbox is a folder. Each payment is a file
 package com.net.ch11;
 
 import java.io.IOException;
+import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1508,24 +1502,32 @@ class Outbox {
     /** Sends everything that waits. Can be called again and again. */
     void sendAll(int port, boolean crash) throws IOException {
         for (Path file : waiting()) {
-            String name = file.getFileName().toString();
-            long number = Long.parseLong(name.replace(".pay", ""));
-            int cents = ByteBuffer.wrap(Files.readAllBytes(file)).getInt();
+            String name = file.getFileName().toString().replace(".pay", "");
             try {
+                long number = Long.parseLong(name);
+                int cents = ByteBuffer.wrap(Files.readAllBytes(file)).getInt();
                 long receipt = UnknownResult.pay(port, number, cents, 1_000);
                 System.out.println("  " + number + ": receipt " + receipt);
                 if (crash) {
                     Runtime.getRuntime().halt(1);        // the file is still there
                 }
                 if (receipt == CashDesk.REFUSED) {       // do not ask again
-                    Files.move(file, folder.resolve(number + ".failed"));
+                    putAside(file, name);
                 } else {
                     Files.delete(file);
                 }
+            } catch (NumberFormatException | BufferUnderflowException e) {
+                System.out.println("  " + name + ": not a payment");
+                putAside(file, name);
             } catch (IOException e) {
-                System.out.println("  " + number + ": unknown, stays in the box");
+                System.out.println("  " + name + ": unknown, stays in the box");
             }
         }
+    }
+
+    private void putAside(Path file, String name) throws IOException {
+        Files.move(file, folder.resolve(name + ".failed"),
+                StandardCopyOption.REPLACE_EXISTING);
     }
 
     List<Path> waiting() throws IOException {
@@ -1543,11 +1545,11 @@ class Outbox {
 
 \begin{enumerate}
     \item \texttt{add} writes to a \texttt{.tmp} file first and then renames it. So the sender never sees a file that is only half written.
-    \item \texttt{sendAll} has three cases. A receipt: delete the file. A refusal: put the file aside. No answer: leave it there, and the next call tries again with the same number.
-    \item To survive a power failure too, \texttt{add} would have to call \texttt{force}, as the journal does.
+    \item \texttt{sendAll} has four cases. A receipt: delete the file. A refusal: put the file aside. No answer: leave it there, and the next call tries again with the same number. A file that is no payment: put it aside too, and go on. Otherwise one bad file would stop all payments behind it.
+    \item To survive a power failure too, \texttt{add} would have to call \texttt{force}, as the journal does. Without it, a file can be empty after the failure.
 \end{enumerate}
 
-Listing~\ref{lst:ch11-outboxtest} lets the sender crash at the worst moment: it has the receipt, but the file is still there. The second payment has a negative amount, which no desk accepts.
+Listing~\ref{lst:ch11-outboxtest} lets the sender crash at the worst moment: it has the receipt, but the file is still there. The payment 1002 has a negative amount, which no desk accepts. The file for number 1000 is empty, as after a power failure.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{The sender crashes too}
@@ -1566,6 +1568,7 @@ public class OutboxTest {
         Path java = Path.of(System.getProperty("java.home"), "bin", "java");
         Path folder = Files.createTempDirectory("outbox");
         Outbox box = new Outbox(folder);
+        Files.createFile(folder.resolve("1000.pay"));    // empty: no payment
         box.add(1001, 320);
         box.add(1002, -5);                               // no desk accepts this
         box.add(1003, 450);
@@ -1581,7 +1584,7 @@ public class OutboxTest {
             }
         }
         try (Stream<Path> files = Files.list(folder)) {
-            for (Path file : files.toList()) {
+            for (Path file : files.sorted().toList()) {
                 System.out.println("left in the folder: " + file.getFileName());
                 Files.delete(file);
             }
@@ -1596,6 +1599,7 @@ public class OutboxTest {
 \label{lst:ch11-outboxtest-output}
 \begin{minted}[linenos=false]{text}
 sender starts (crash)
+  1000: not a payment
   1001: receipt 1
   still waiting: 3, cents taken: 320
 sender starts (normal)
@@ -1603,6 +1607,7 @@ sender starts (normal)
   1002: receipt -1
   1003: receipt 2
   still waiting: 0, cents taken: 770
+left in the folder: 1000.failed
 left in the folder: 1002.failed
 \end{minted}
 \end{listing}
@@ -2183,6 +2188,9 @@ class Breaker {
     }
 
     synchronized void failure() {
+        if (state == State.OPEN) {
+            return;                                  // an old request reports late
+        }
         failures++;
         if (state == State.HALF_OPEN || failures >= limit) {
             state = State.OPEN;
@@ -2313,11 +2321,12 @@ sent 43, to a dead server 5, refused at once 57
 
 Without the breaker, 50~requests would have waited for a dead server. With it there were five (Listing~\ref{lst:ch11-breakerdemo-output} and Figure~\ref{fig:ch11-breakertime}). The price is at the end: the server is back at second~7, but the breaker notices it only at 8.2.
 
-Four points for real programs:
+Five points for real programs:
 \begin{itemize}
     \item \textbf{One breaker for each server,} not one for all. Otherwise one dead server blocks the healthy ones.
     \item \textbf{Count only real failures:} timeouts and broken connections. An answer such as ``we have no Assam'' is a healthy server.
     \item \textbf{Always report the result,} also after an exception. If the test request never reports, this breaker stays in \texttt{HALF\_OPEN} and refuses everything.
+    \item \textbf{Requests can report late.} Some were sent before the breaker opened. Their failures do not make the pause longer, because \texttt{failure} ignores them while the state is \texttt{OPEN}. But a late success closes this small breaker, and a late failure can end its test. A library gives each request a number and counts only the right ones.
     \item \textbf{Know what to do instead.} Show an old price, put the order into the outbox, or say honestly that it does not work now.
 \end{itemize}
 
@@ -2366,51 +2375,70 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntSupplier;
 
 /** Sends a file from any position. Each connection breaks after some bytes. */
 class FileDesk implements AutoCloseable {
 
     static final int HASH = 32;
-    static final int TIMEOUT = 5_000;                // for one read, in ms
+    static final Duration DEADLINE = Duration.ofSeconds(10);
 
     final ServerSocket listener =
             new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
     private final IntSupplier life;                  // bytes until it breaks
     volatile byte[] file;
-    volatile long sent;                              // only one client at a time
+    final AtomicLong sent = new AtomicLong();        // to all clients together
 
     FileDesk(byte[] file, IntSupplier life) throws IOException {
         this.file = file;
         this.life = life;
-        Thread.ofVirtual().start(this::serve);
+        Thread.ofVirtual().start(this::accept);
+    }
+
+    private void accept() {
+        try {
+            while (true) {
+                Socket s = listener.accept();
+                Thread worker = Thread.ofVirtual().start(() -> serve(s));
+                Thread.ofVirtual().start(() -> watch(worker, s));
+            }
+        } catch (IOException e) {
+            // closed
+        }
+    }
+
+    /** Waits for the worker until the deadline. Then it closes the connection. */
+    private static void watch(Thread worker, Socket s) {
+        try (s) {
+            worker.join(DEADLINE);
+        } catch (InterruptedException | IOException e) {
+            // it is over either way
+        }
     }
 
     /** Request: hash, offset (8). Answer: hash, size (8), offset (8), the bytes. */
-    private void serve() {
-        while (!listener.isClosed()) {
-            try (Socket s = listener.accept()) {
-                s.setSoTimeout(TIMEOUT);             // a silent client blocks all others
-                DataInputStream in = new DataInputStream(s.getInputStream());
-                byte[] wanted = in.readNBytes(HASH);
-                long offset = in.readLong();
-                byte[] now = file;
-                byte[] hash = sha256(now);
-                if (!Arrays.equals(wanted, hash)
-                        || offset < 0 || offset > now.length) {
-                    offset = 0;                      // another file: from the start
-                }
-                DataOutputStream out = new DataOutputStream(s.getOutputStream());
-                out.write(hash);
-                out.writeLong(now.length);
-                out.writeLong(offset);
-                int count = Math.min(now.length - (int) offset, life.getAsInt());
-                out.write(now, (int) offset, count);
-                sent += count;
-            } catch (IOException e) {
-                // the client has gone, or the desk is closed
+    private void serve(Socket s) {
+        try (s) {
+            DataInputStream in = new DataInputStream(s.getInputStream());
+            byte[] wanted = in.readNBytes(HASH);
+            long offset = in.readLong();
+            byte[] now = file;
+            byte[] hash = sha256(now);
+            if (!Arrays.equals(wanted, hash) || offset < 0 || offset > now.length) {
+                offset = 0;                          // another file: from the start
             }
+            DataOutputStream out = new DataOutputStream(s.getOutputStream());
+            out.write(hash);
+            out.writeLong(now.length);
+            out.writeLong(offset);
+            int count = Math.min(now.length - (int) offset, life.getAsInt());
+            out.write(now, (int) offset, count);
+            sent.addAndGet(count);
+        } catch (IOException e) {
+            // the client has gone, or its time is over
         }
     }
 
@@ -2429,7 +2457,7 @@ class FileDesk implements AutoCloseable {
 }
 \end{minted}
 
-The desk serves one client after the other. Therefore it waits at most five seconds for each read: a client that sends nothing would block all the others.
+Each client has a virtual thread of its own, so a slow one does not stop the others. A second thread, \texttt{watch}, waits until the first one has finished, but at most ten seconds. Then it closes the connection. This also ends a client that asks for the file and never reads it, for which a read timeout would do nothing (Section~\ref{sec:ch4-backpressure}). An honest client on a slow line loses nothing: it comes again and continues.
 
 Listing~\ref{lst:ch11-download} is the client. It runs three times: always from the start, then with continuing, and then with a file that changes after the second try. Listing~\ref{lst:ch11-download-output} shows the three runs.
 
@@ -2444,6 +2472,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.net.InetAddress;
+import java.net.ProtocolException;
 import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -2454,6 +2483,7 @@ import java.util.Random;
 public class Download {
 
     static final int SIZE = 1_000_000;
+    static final int LIMIT = 10_000_000;             // no larger file, please
 
     public static void main(String[] args) throws IOException {
         run("from the start", false, false);
@@ -2474,14 +2504,18 @@ public class Download {
                 if (!resume) {
                     Files.write(part, new byte[0]);
                 }
-                done = fetch(desk.listener.getLocalPort(), part, hash);
+                try {
+                    done = fetch(desk.listener.getLocalPort(), part, hash);
+                } catch (IOException e) {
+                    // for example a reset: keep what we have, and come again
+                }
                 if (++tries == 2 && change) {
                     desk.file = Arrays.copyOf(first, SIZE - 1);  // new
                 }
             }
             boolean right = Arrays.equals(Files.readAllBytes(part), desk.file);
             System.out.printf("%-23s %2d tries, %9d bytes sent, file is right: %b%n",
-                    name, tries, desk.sent, right);
+                    name, tries, desk.sent.get(), right);
         } finally {
             Files.delete(part);
         }
@@ -2496,17 +2530,26 @@ public class Download {
             out.write(hash);
             out.writeLong(file.length());
             DataInputStream in = new DataInputStream(s.getInputStream());
-            in.readFully(hash);                      // which file is it now?
+            byte[] now = new byte[FileDesk.HASH];
+            in.readFully(now);                       // which file is it now?
             long size = in.readLong();
             long offset = in.readLong();
+            long mine = Arrays.equals(now, hash) ? file.length() : 0;
+            if (offset < 0 || offset > mine || offset > size || size > LIMIT) {
+                throw new ProtocolException(size + " bytes, from " + offset);
+            }
             file.setLength(offset);                  // 0 if it is another file
             file.seek(offset);
+            System.arraycopy(now, 0, hash, 0, hash.length);
             byte[] buffer = new byte[8_192];
-            for (int n; (n = in.read(buffer)) > 0; ) {
+            long left = size - offset;
+            while (left > 0) {
+                int n = in.read(buffer, 0, (int) Math.min(buffer.length, left));
+                if (n < 0) {
+                    return false;                    // broken: come again
+                }
                 file.write(buffer, 0, n);
-            }
-            if (file.length() < size) {
-                return false;                        // broken: come again
+                left -= n;
             }
         }
         if (!Arrays.equals(FileDesk.sha256(Files.readAllBytes(part)), hash)) {
@@ -2575,6 +2618,10 @@ continue, file changes   5 tries,   1688176 bytes sent, file is right: true
     \item \textbf{Continuing} needed three tries, and each byte was sent once.
     \item \textbf{The file changed.} The hash in the request did not match any more, so the server answered with position~0. The 688\,177~bytes of the old version were thrown away, and the new file is right.
 \end{itemize}
+
+The connections of this test end politely. In real life, many end with a reset, and then \texttt{read} throws an exception. The bytes that have arrived are already in the file, so \texttt{run} catches the exception and comes again.
+
+The client also checks what the server says. It accepts no position behind its own bytes and no file over its limit, and it stops reading at the announced size. Otherwise a false server could fill the disk.
 
 At the end, the client computes the hash of the whole file and compares. Never skip this step: it finds each mistake in the arithmetic with positions. It does \emph{not} stop an attacker, who can send a wrong file with its matching hash. For this, the hash must come from a place that you trust, or be signed (Chapter~\ref{sec:ch12-sec}).
 
@@ -2647,7 +2694,7 @@ public class Storm {
             if (desk.charged() == PAYMENTS) {
                 return 0;
             }
-            if (seed <= 3) {
+            if (seed <= 3 || desk instanceof OnceDesk) {     // else too many
                 System.out.printf("seed %d, %s: %d payments, %d cents taken%n", seed,
                         desk.getClass().getSimpleName(), PAYMENTS, desk.charged());
             }
@@ -2678,13 +2725,13 @@ public class Storm {
 \label{lst:ch11-storm-output}
 \begin{minted}[linenos=false]{text}
 seed 1, RememberingDesk: 20 payments, 24 cents taken
-seed 2, RememberingDesk: 20 payments, 27 cents taken
+seed 2, RememberingDesk: 20 payments, 26 cents taken
 seed 3, RememberingDesk: 20 payments, 28 cents taken
-wrong runs, of 20: RememberingDesk 20, OnceDesk 0
+wrong runs, of 20: RememberingDesk 19, OnceDesk 0
 \end{minted}
 \end{listing}
 
-In Listing~\ref{lst:ch11-storm}, the bank needs 20~ms, and the clients wait between 10 and 49~ms. So tries often overlap. The first desk was wrong in all 20~runs, and \texttt{OnceDesk} in none (Listing~\ref{lst:ch11-storm-output}).
+In Listing~\ref{lst:ch11-storm}, the bank needs 20~ms, and the clients wait between 10 and 49~ms. So tries often overlap. The first desk was wrong in 19 of 20~runs, and \texttt{OnceDesk} in none (Listing~\ref{lst:ch11-storm-output}). When you repeat the test, the 19 can change a little, but the zero must stay. The program shows only the first three mistakes of \texttt{RememberingDesk}, but it would show each one of \texttt{OnceDesk}.
 
 Three pieces of advice:
 \begin{itemize}
@@ -2753,7 +2800,7 @@ Figure~\ref{fig:ch11-choose} starts with the most important question, and Table~
 Number of a request & 128 random bits, created once for each wish and stored before the first try \\ \hline
 Memory of the server & customer, number, fingerprint and answer, in the same transaction as the work \\ \hline
 How long & much longer than the client tries; a day, if the client tries for an hour \\ \hline
-Two tries at once & a unique key, or \texttt{putIfAbsent}; the second one waits \\ \hline
+Two tries at the same time & a unique key, or \texttt{putIfAbsent}; the second one waits \\ \hline
 Number of tries & three, with growing random pauses, in one layer only, and with a budget of 10\,\% \\ \hline
 Deadline & one for the whole request, sent on as the time that is left \\ \hline
 A dead server & a circuit breaker for each server, and a plan for what to do instead \\ \hline
@@ -2796,7 +2843,7 @@ Large files & continue from the position, name the version, check the hash at th
 
 \begin{itemize}
     \item Michael T. Nygard, \href{https://pragprog.com/titles/mnee2/release-it-second-edition/}{\emph{Release It!}}, 2nd edition, Pragmatic Bookshelf, 2018: circuit breakers, timeouts, and many stories of systems that failed.
-    \item Martin Kleppmann, \emph{Designing Data-Intensive Applications}, O'Reilly, 2017. Its eighth chapter, \emph{The Trouble with Distributed Systems}, is about networks and clocks that you cannot trust.
+    \item Martin Kleppmann, \emph{Designing Data-Intensive Applications}, 1st edition, O'Reilly, 2017. Its eighth chapter, \emph{The Trouble with Distributed Systems}, is about networks and clocks that you cannot trust. In the second edition (with Chris Riccomini, 2026) the chapters have other numbers.
 \end{itemize}
 
 \subsection{Videos}

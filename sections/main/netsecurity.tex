@@ -216,7 +216,7 @@ In the first part of Listing~\ref{lst:ch12-lengthleak-output}, each length belon
 
 \subsection{The Time}
 
-The time until the answer can speak too. A login says ``no'' when the user does not exist, and ``no'' when the password is wrong. Both answers have the same bytes. Listing~\ref{lst:ch12-timingleak} measures them. Passwords are stored with Argon2id from \gls{bc}, as in Chapter~\ref{sec:ch5-nio}.
+The time until the answer can speak too. A login says ``no'' when the user does not exist, and ``no'' when the password is wrong. Both answers have the same bytes. Listing~\ref{lst:ch12-timingleak} measures them. Passwords are stored with Argon2id from \gls{bc}, as in Chapter~\ref{sec:ch5-nio}. To keep the program short, all users share one salt. In a real program, each user gets a random salt, which is stored next to the hash.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{Two answers with the same bytes}
@@ -408,6 +408,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 
 /** Has a limited number of places, and an alarm clock for each connection. */
 final class GuardedServer implements AutoCloseable {
@@ -428,17 +429,17 @@ final class GuardedServer implements AutoCloseable {
     }
 
     private void accept() {
-        try {
-            while (true) {
+        while (!listener.isClosed()) {
+            try {
                 Socket s = listener.accept();
                 if (places.tryAcquire()) {
                     Thread.ofVirtual().start(() -> serve(s));
                 } else {
                     s.close();                           // full: say so at once
                 }
+            } catch (IOException e) {                    // no descriptor is free
+                LockSupport.parkNanos(100_000_000);      // wait 0.1 s, then go on
             }
-        } catch (IOException e) {
-            // closed
         }
     }
 
@@ -499,7 +500,8 @@ Figure~\ref{fig:ch12-guard} shows the way of a connection through this server.
 \end{figure}
 
 \begin{enumerate}
-    \item \texttt{accept} asks for a place with \texttt{tryAcquire}. If all places are taken, it closes the new connection at once. It never waits.
+    \item \texttt{accept} asks for a place with \texttt{tryAcquire}. If all places are taken, it closes the new connection at once.
+    \item If \texttt{accept} itself fails, usually no file descriptor is free (Section~\ref{sec:ch3-fd}). The server waits a moment and goes on. A server that leaves the loop here never serves anybody again.
     \item \texttt{serve} sets the alarm before it reads the first byte. When the time is over, \texttt{close} runs in the thread of the clock, and the waiting \texttt{read} ends with an exception.
     \item When the request is complete, the alarm is cancelled. The \texttt{finally} block gives the place back in every case.
 \end{enumerate}
@@ -2710,6 +2712,8 @@ This is not only theory. In 2023, the \emph{Terrapin} attack (CVE-2023-48795) re
 
 ``An old session'' fails because the shop also gives a fresh key to each conversation. If only the client did that, a recorded session could be played again.
 
+Heartbeats (Section~\ref{sec:ch3-heartbeat}) need nothing new. Send them through the channel as normal messages, and nobody can answer for a dead server any more.
+
 Table~\ref{tab:ch12-attacks} collects the seven attacks, and why each of them fails.
 
 \begin{table}[H]
@@ -2728,8 +2732,6 @@ a false shop & answers with a key of her own & the signature does not fit the pi
 an old session & sends all recorded frames again & the shop made a new key pair, so the keys are new \\ \hline
 \end{tabular}
 \end{table}
-
-Heartbeats (Section~\ref{sec:ch3-heartbeat}) need nothing new. Send them through the channel as normal messages, and nobody can answer for a dead server any more.
 
 \section{A File Through the Channel}
 \label{sec:ch12-file}
@@ -2827,7 +2829,11 @@ final class FileReceiver {
 
     static void receive(Channel channel, Path file, long limit)
             throws IOException, GeneralSecurityException {
-        long size = ByteBuffer.wrap(next(channel)).getLong();
+        byte[] head = next(channel);
+        if (head.length != Long.BYTES) {
+            throw new ProtocolException("this is not a size");
+        }
+        long size = ByteBuffer.wrap(head).getLong();
         if (size < 0 || size > limit) {
             throw new ProtocolException("a file of " + size + " bytes");
         }
@@ -2837,10 +2843,11 @@ final class FileReceiver {
             long left = size;
             while (left > 0) {
                 byte[] piece = next(channel);
-                left -= piece.length;
-                if (left < 0) {
-                    throw new ProtocolException("more than the announced size");
+                if (piece.length == 0 || piece.length > left) {
+                    throw new ProtocolException("a piece of " + piece.length
+                            + " bytes, but " + left + " are missing");
                 }
+                left -= piece.length;
                 sha.update(piece, 0, piece.length);
                 out.write(piece);
             }
@@ -2865,9 +2872,10 @@ final class FileReceiver {
 }
 \end{minted}
 
-Three details of the receiver:
+Four details of the receiver:
 \begin{enumerate}
     \item It has a limit for the size. Even a friend with the right key can send too much.
+    \item It refuses an empty piece. Empty pieces never reach the announced size, so a friend could send them for ever.
     \item It writes to a file with the ending \texttt{.part}. Only when size, hash and end are right, the file gets its real name, in one step. So other programs never see half a file.
     \item It chooses the name itself. If you take the name from the sender, somebody will send \texttt{../../.ssh/authorized\_keys}.
 \end{enumerate}
@@ -3308,7 +3316,7 @@ record HybridExchange(KeyExchange kem, KeyExchange curve) implements KeyExchange
 }
 \end{minted}
 
-The code only cuts and joins. The order and the sizes are the same as in \texttt{X25519MLKEM768}, the hybrid exchange of \gls{tls}~1.3 (\gls{rfc}~10024): first \gls{mlkem}, then X25519, with 1216~bytes for the offer and 1120 for the reply. Joining two secrets is safe only because the transcript, with all public keys and the box, goes into the keys too. For a \gls{kem} without a protocol around it, \gls{bc} has X-Wing, which mixes these values by itself.
+The code only cuts and joins. First comes \gls{mlkem}, then X25519. The offer has 1216~bytes and the reply 1120. Order and sizes are the same as in \texttt{X25519MLKEM768}, the hybrid exchange of \gls{tls}~1.3 (\gls{rfc}~10024). Joining two secrets is safe only because the transcript, with all public keys and the box, goes into the keys too. For a \gls{kem} without a protocol around it, \gls{bc} has X-Wing, which mixes these values by itself.
 
 The \texttt{hybrid} was in our channel from the beginning. All attacks of Section~\ref{sec:ch12-wire} ran against it.
 
@@ -3762,6 +3770,8 @@ Our channel has the same skeleton as \gls{tls}~1.3: hellos, a transcript, signat
 
 The last line of the table is the most important one. We found the mistakes that we looked for. In cryptography, the dangerous mistakes are those that nobody looked for. Terrapin was in SSH for many years, and SSH is read by experts.
 
+So build a channel to learn, and use a standard one to work. If you know why each part is there, you also know which part you switch off when somebody suggests to ``trust all certificates'': the signature. Then you have Figure~\ref{fig:ch12-mitm} again.
+
 \begin{table}[H]
 \caption{Our channel and TLS 1.3 (RFC 9846)}
 \label{tab:ch12-tls}
@@ -3780,8 +3790,6 @@ Other languages & none & everywhere \\ \hline
 Review & the author, and the tests of this chapter & years of public analysis, mathematical proofs, and attacks by many experts \\ \hline
 \end{tabular}
 \end{table}
-
-So build a channel to learn, and use a standard one to work. If you know why each part is there, you also know which part you switch off when somebody suggests to ``trust all certificates'': the signature. Then you have Figure~\ref{fig:ch12-mitm} again.
 
 \section{Choosing}
 

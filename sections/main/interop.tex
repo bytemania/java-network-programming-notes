@@ -176,7 +176,7 @@ largest signed int 2038-01-19T03:14:07Z
 \begin{itemize}
     \item \textbf{With or without a sign.} Java has no unsigned \texttt{int}. C, Go and Rust have one, and most protocols use it. As Figure~\ref{fig:ch10-readings} shows, a large order number then becomes negative. Read it with \texttt{Integer.toUnsignedLong}, or a byte with \texttt{\& 0xff}. Small numbers hide this mistake for years.
     \item \textbf{How large?} JavaScript stores a normal number as a \texttt{double}. This is exact only up to $2^{53}-1$. So an order number of 9\,007\,199\,254\,740\,993 loses its last digit (Listing~\ref{lst:ch10-bigid}).
-    \item \textbf{Money} is no \texttt{double} (0.1 plus 0.2 is not 0.3). Send whole cents, and send the currency too.
+    \item \textbf{Money} is no \texttt{double} (0.1 plus 0.2 is not 0.3). Send a whole number of the smallest unit, for example cents, and send the currency too.
     \item \textbf{Which unit?} Java often counts milliseconds since 1970, and Unix programs count seconds. The same number is a day in January 2027 or one in January 1970. Put the unit into the name: \texttt{timeout\_ms}, \texttt{price\_cents}.
     \item \textbf{How long will it last?} Seconds in a signed 32-bit number end on 19~January~2038. Use 64~bits.
 \end{itemize}
@@ -418,6 +418,8 @@ public class TextBytes {
 }
 \end{minted}
 
+Look at two things in Listing~\ref{lst:ch10-textbytes-output}. The byte \texttt{3f} at the end is a question mark: Latin-1 has no Chinese signs, and \texttt{getBytes} replaces them without any warning. And the tea cup has a \texttt{length()} of~2, because Java counts \texttt{char} values of 16~bits, and this sign needs two of them.
+
 \begin{listing}[H]
 \caption{Output of TextBytes (Java 25.0.5.1)}
 \label{lst:ch10-textbytes-output}
@@ -441,7 +443,7 @@ tea cup: length() 2, code points 1
 \end{minted}
 \end{listing}
 
-Look at two things in Listing~\ref{lst:ch10-textbytes-output}. The byte \texttt{3f} at the end is a question mark: Latin-1 has no Chinese signs, and \texttt{getBytes} replaces them without any warning. And the tea cup has a \texttt{length()} of~2, because Java counts \texttt{char} values of 16~bits, and this sign needs two of them. Figure~\ref{fig:ch10-lengths} compares four ways to count.
+Figure~\ref{fig:ch10-lengths} compares four ways to count.
 
 \begin{figure}[H]
 \caption{How long is a text? Orange: not the number of signs that you see}
@@ -948,10 +950,12 @@ The easiest protocol for other programs is one with lines of text. No library is
 \begin{tabular}{>{\raggedright\arraybackslash}p{3.1cm}>{\raggedright\arraybackslash}p{9.7cm}}
 \hline
 \textbf{Point} & \textbf{Rule} \\ \hline\hline
-Line & UTF-8, at most 200~bytes. It ends with LF. A CR before the LF is allowed and has no meaning. The server ends its lines with CR~LF. \\ \hline
+Line & UTF-8. It ends with LF. A CR before the LF is allowed and has no meaning. The server ends its lines with CR~LF. \\ \hline
+Length & At most 200~bytes before the LF, and a CR counts. After a longer line, the server closes the connection without an answer. \\ \hline
 Request & \texttt{PRICE} \emph{tea}, or \texttt{ORDER} \emph{number tea}. Capital letters, one space between the parts. The name comes last, so it may contain spaces. \\ \hline
 Number & 1 to 9999, only the digits 0 to 9, no zero in front \\ \hline
 Answer & \texttt{OK} \emph{cents}, or \texttt{ERR} \emph{text for people} \\ \hline
+Example & \texttt{ORDER 2 tea} LF is answered with \texttt{OK 640} CR~LF \\ \hline
 \end{tabular}
 \end{table}
 
@@ -1061,6 +1065,8 @@ public class LineShop {
     \item The number must match a pattern before \texttt{parseInt} sees it. Section~\ref{sec:ch10-numbertext} shows why.
 \end{enumerate}
 
+Like \texttt{BinaryShop} later in this chapter, the shop has no protection against too many clients. When no file descriptor is free, \texttt{accept} throws an exception and the program ends. Listing~\ref{lst:ch12-guarded} shows a server without this weakness.
+
 Now somebody who has never seen Java can use the shop (Listing~\ref{lst:ch10-ncsession}). \texttt{printf} makes the bytes, and \texttt{nc} sends them.
 
 \begin{listing}[H]
@@ -1103,7 +1109,7 @@ closed: line longer than 200 bytes
 \end{tikzpicture}
 \end{figure}
 
-The first command is the session of Figure~\ref{fig:ch10-lines}. The second one sends the \'e twice: as UTF-8, with two bytes, and as Latin-1, with one. The server understands the first and refuses the second. The third shows with \texttt{xxd} that the answer ends with \texttt{0d 0a}. The last one sends 300~zeros and no line end. The server closes the connection, and its message says why.
+The first command is the session of Figure~\ref{fig:ch10-lines}. The second one sends the \'e twice: as UTF-8, with two bytes, and as Latin-1, with one. The server understands the first and refuses the second. The third shows with \texttt{xxd} that the answer ends with \texttt{0d 0a}. The last one sends 300~zeros and no line end. The server closes the connection. The last line of the listing is its own message on the screen. \texttt{nc} gets nothing.
 
 In a terminal, \texttt{nc} ends a line with LF only. Telnet, and many protocols of Volume~3, use CR~LF. This is why the shop accepts both. Such a kindness is dangerous when several programs read the same bytes (Section~\ref{sec:ch4-framing}). It is safe here for one reason only: the specification says so, and nobody has to guess.
 
@@ -1142,6 +1148,8 @@ public class NumberText {
 
 We asked Python's \texttt{int} and JavaScript's \texttt{Number} too. Table~\ref{tab:ch10-numbertext} has all the answers.
 
+Only its first three rows are the same everywhere. And in JavaScript, an empty text is the number~0! So do not write ``a number'' in a specification. Write which signs are allowed and how many, and check this before you convert.
+
 \begin{table}[H]
 \caption{Is it a number? Three languages and one strict pattern (all answers from a run)}
 \label{tab:ch10-numbertext}
@@ -1161,8 +1169,6 @@ Arabic digit five, U+0665 & 5 & 5 & \textbf{NaN} & rejected \\ \hline
 \texttt{"4294967296"} & \textbf{error} & 4294967296 & 4294967296 & rejected \\ \hline
 \end{tabular}
 \end{table}
-
-Only the first three rows are the same everywhere. And in JavaScript, an empty text is the number~0! So do not write ``a number'' in a specification. Write which signs are allowed and how many, and check this before you convert.
 
 \section{A Binary Protocol and Python}
 \label{sec:ch10-binary}
@@ -1325,7 +1331,7 @@ record Order(long id, long cents, int quantity, String tea) {
     \item There are two lengths, and they must agree. A reader that ignores a contradiction invites the attack of Section~\ref{sec:ch10-security}.
 \end{itemize}
 
-The Python side in Listing~\ref{lst:ch10-orderpy} was written from the table. The text \texttt{>BIIHB} is almost the table itself: big-endian, one byte, two numbers of four bytes, one of two bytes, and one byte. Capital letters mean unsigned.
+The Python side in Listing~\ref{lst:ch10-orderpy} was written from the table. Save it as \texttt{order.py}, because the other Python programs load it by this name. The text \texttt{>BIIHB} is almost the table itself: big-endian, one byte, two numbers of four bytes, one of two bytes, and one byte. Capital letters mean unsigned.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{The same order in Python}
@@ -1515,7 +1521,7 @@ while prefix := inp.read(2):
     out.flush()
 \end{minted}
 
-The Java side in Listing~\ref{lst:ch10-crosstest} starts this program and talks to it through its standard input and output. No socket is needed.
+The Java side in Listing~\ref{lst:ch10-crosstest} starts this program and talks to it through its standard input and output. No socket is needed. It expects \texttt{echo.py} and \texttt{order.py} in a folder \texttt{peers}, below the folder in which you start it.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{Ten thousand orders for a program in another language}
@@ -1616,7 +1622,7 @@ different values: 4944  sent id 2822450791, the peer read -1472516505
 \end{minted}
 \end{listing}
 
-Now look at the second run in Listing~\ref{lst:ch10-crosstest-output}. Almost half of the values are wrong. But not one byte is different! Figure~\ref{fig:ch10-hidden} explains it. Python reads the number with the wrong sign, and then writes it with the same wrong idea. The two mistakes cancel each other out.
+Now look at the second run in Listing~\ref{lst:ch10-crosstest-output}. Almost half of the orders have a wrong value. But not one byte is different! Figure~\ref{fig:ch10-hidden} explains it. Python reads the number with the wrong sign, and then writes it with the same wrong idea. The two mistakes cancel each other out.
 
 \begin{figure}[H]
 \caption{The same mistake twice cancels itself out}
@@ -2319,7 +2325,7 @@ public class SignedOrder {
 \end{tikzpicture}
 \end{figure}
 
-OpenSSL is written in C, and it knows nothing about our program. Listing~\ref{lst:ch10-openssl} shows that it can still read the order and check the signature. Then we change two letters in the name, and the check fails.
+OpenSSL is written in C, and it knows nothing about our program. Listing~\ref{lst:ch10-openssl} shows that it can still read the order and check the signature. Then we change two letters in the name, and the check fails. The last command also prints a line with an internal error code, which is left out here.
 
 The numbers in the output are hexadecimal: \texttt{03E9} is 1001, and \texttt{0140} is 320. Both programs follow public standards, \gls{der} and \gls{rfc}~8032, and this is why they agree without knowing each other.
 
@@ -2579,6 +2585,7 @@ import java.io.ByteArrayOutputStream;
 import java.net.ProtocolException;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Map;
@@ -2635,7 +2642,8 @@ public class Fields {
                 byte[] value = new byte[b.get() & 0xff];
                 b.get(value);
                 if (known.contains(number)) {
-                    String text = new String(value, StandardCharsets.UTF_8);
+                    String text = StandardCharsets.UTF_8.newDecoder()
+                            .decode(ByteBuffer.wrap(value)).toString();
                     if (fields.put(number, text) != null) {
                         throw new ProtocolException("field " + number + " twice");
                     }
@@ -2645,6 +2653,8 @@ public class Fields {
             }
         } catch (BufferUnderflowException e) {
             throw new ProtocolException("message is cut off");
+        } catch (CharacterCodingException e) {
+            throw new ProtocolException("a text is not UTF-8");
         }
         return fields;
     }
@@ -2677,7 +2687,7 @@ cut off                  refused: message is cut off
 \begin{enumerate}
     \item \texttt{write} puts the fields one after the other. The values are texts here, to keep the program short.
     \item \texttt{read} takes a number and a length, and always moves over the value. Then it decides: known, unknown but harmless, or unknown and important.
-    \item A field that comes twice is an error, and so is a message that ends too early. Section~\ref{sec:ch10-security} shows why the first one matters.
+    \item A field that comes twice is an error, and so are a message that ends too early and a text that is not UTF-8. Section~\ref{sec:ch10-security} shows why the first one matters.
 \end{enumerate}
 
 In Listing~\ref{lst:ch10-fields-output}, the old reader sells the tea without sugar and knows nothing about the note. That is acceptable. The order in yen is refused, and that is right too.
@@ -3356,7 +3366,7 @@ Figure~\ref{fig:ch10-choose} helps with the format, and Table~\ref{tab:ch10-choo
 \textbf{Question} & \textbf{Good default} \\ \hline\hline
 Numbers & big-endian, unsigned, 64~bits for identifiers and times \\ \hline
 Identifiers in JSON & as text \\ \hline
-Money & whole cents, with the currency \\ \hline
+Money & whole numbers of the smallest unit, with the currency \\ \hline
 Time & UTC; the unit in the name of the field \\ \hline
 Text & UTF-8, NFC, strict decoder, length in bytes \\ \hline
 Commands and formatting & \texttt{Locale.ROOT} \\ \hline
@@ -3404,7 +3414,7 @@ Tests & a second language, test vectors, values at the borders \\ \hline
 \subsection{Books}
 
 \begin{itemize}
-    \item Martin Kleppmann, \emph{Designing Data-Intensive Applications}, O'Reilly, 2017. Its fourth chapter, \emph{Encoding and Evolution}, is about formats that change over time.
+    \item Martin Kleppmann, \emph{Designing Data-Intensive Applications}, 1st edition, O'Reilly, 2017. Its fourth chapter, \emph{Encoding and Evolution}, is about formats that change over time. In the second edition (with Chris Riccomini, 2026) the chapters have other numbers.
     \item Joshua Bloch, \emph{Effective Java}, 3rd edition, Addison-Wesley, 2018. The last chapter explains the dangers of serialization, and also has the example with the sets.
 \end{itemize}
 
