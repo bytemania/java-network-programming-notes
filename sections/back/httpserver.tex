@@ -672,9 +672,14 @@ public class NioHttpServer implements Runnable {
 
         Connection(SocketChannel channel) throws IOException {
             this.channel = channel;
-            channel.configureBlocking(false);
-            channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
-            key = channel.register(selector, SelectionKey.OP_READ);
+            try {
+                channel.configureBlocking(false);
+                channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
+                key = channel.register(selector, SelectionKey.OP_READ);
+            } catch (IOException e) {
+                channel.close();                 // the client has already gone
+                throw e;
+            }
             key.attach(this);
             expireIn(SocketHttpServer.IDLE_MS);
         }
@@ -868,7 +873,7 @@ Listing~\ref{lst:apphttp-nio} contains the lessons of Chapter~\ref{sec:ch5-nio}:
     \item \textbf{The disk still blocks.} A selector cannot wait for files. \texttt{FileChannel.open}, the checks of the path and the reading of the file run on the loop, and a slow disk or a network drive stops all clients. A server for such files needs the worker pool of Section~\ref{sec:ch5-offload}.
 \end{itemize}
 
-Without comments, blank lines and \texttt{main}, the server with sockets has 140 lines and the one with \gls{nio} has 187. The difference is the state: \texttt{response}, \texttt{start}, \texttt{sent}, \texttt{started} and \texttt{last} are fields here, and local variables or simply the place in the code there.
+Without comments, blank lines and \texttt{main}, the server with sockets has 140 lines and the one with \gls{nio} has 192. The difference is the state: \texttt{response}, \texttt{start}, \texttt{sent}, \texttt{started} and \texttt{last} are fields here, and local variables or simply the place in the code there.
 
 \section{Running and Testing the Servers}
 

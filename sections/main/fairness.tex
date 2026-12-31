@@ -23,7 +23,7 @@ The chapter covers:
     \item rate limits with a token bucket (Section~\ref{sec:ch8-rate});
     \item locks and pools that take turns (Section~\ref{sec:ch8-locks});
     \item what \gls{tcp} considers fair (Section~\ref{sec:ch8-tcp});
-    \item a complete fair server, and fairness between many servers (Section~\ref{sec:ch8-server});
+    \item a fair server built from these parts, and fairness between many servers (Section~\ref{sec:ch8-server});
     \item attackers who pretend to be many clients (Section~\ref{sec:ch8-security}).
 \end{itemize}
 
@@ -34,7 +34,7 @@ The programs are in package \texttt{com.net.ch8} and use only the loopback inter
 
 \subsection{Many Places to Push Ahead}
 
-A request passes through several places in a server, and at each of them clients compete (Figure~\ref{fig:ch8-places}). A greedy client needs to win at only one of them. So fairness is not a switch that is turned on once. Each place needs its own rule, and the sections of this chapter go through them.
+A request passes through several places in a server, and at each of them clients compete (Figure~\ref{fig:ch8-places}). A greedy client needs to win at only one of them. So fairness is not a switch that you turn on once. Each place needs its own rule, and the sections of this chapter go through them.
 
 \begin{figure}[H]
 \caption{Where a greedy client gets ahead of the others, and how it does that}
@@ -42,7 +42,7 @@ A request passes through several places in a server, and at each of them clients
 \centering
 \begin{tikzpicture}[font=\scriptsize]
   \node[dkey,minimum width=2.2cm] (n0) at (0.00,0) {waiting line};
-  \node[align=center,text=red!70!black] at (0.00,-1.05) {many requests\\at once};
+  \node[align=center,text=red!70!black] at (0.00,-1.05) {many requests\\together};
   \node[align=center,text=gray!50!black] at (0.00,-1.75) {Section~\ref{sec:ch8-lines}};
   \node[dfn,minimum width=2.2cm] (n1) at (2.90,0) {event loop};
   \node[align=center,text=red!70!black] at (2.90,-1.05) {sends without\\a pause};
@@ -273,7 +273,7 @@ But the second row is worth another look. Its index is almost perfect, and still
 
 A normal queue serves requests in the order of their arrival. That sounds fair, and it is, as long as each client sends about as much as the others. But the queue counts requests, not clients. Whoever sends 500 requests gets 500 places (Figure~\ref{fig:ch8-lines}, top).
 
-The cure is to give every client a line of its own. The worker takes one request from each line in turn, which is called \textbf{round robin} (Figure~\ref{fig:ch8-lines}, bottom). Now the 500 requests of the greedy client stand behind each other, and not in front of everybody else.
+The cure is simple: you give every client a line of its own. The worker takes one request from each line in turn, which is called \textbf{round robin} (Figure~\ref{fig:ch8-lines}, bottom). Now the 500 requests of the greedy client stand behind each other, and not in front of everybody else.
 
 \begin{figure}[H]
 \caption{A greedy client (G) and three polite clients (1, 2, 3), with one line and with four}
@@ -408,7 +408,7 @@ package com.net.ch8;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 
-/** One client sends 500 requests at once, then nine others send one each. */
+/** One client sends 500 requests in one go, then nine others send one each. */
 public class OneGreedy {
 
     public static void main(String[] args) throws Exception {
@@ -509,7 +509,7 @@ Listing~\ref{lst:ch8-onegreedy-output} has the numbers, and Figure~\ref{fig:ch8-
 
 The lower half shows a second effect, which is even more important. A queue must have a limit, or it fills the memory (Section~\ref{sec:ch6-threads}). But \emph{who is refused} when it is full? With one line, the greedy client has taken all 100 places, and the nine polite clients are sent away. With a line for each client, the limit counts for each line. The greedy client loses 400 of its 500 requests, and the others do not notice anything.
 
-Both runs did the same amount of work in the same time. Fairness did not make the server faster. It decided who has to wait.
+With long lines, both designs had the same 509 requests and the same worker. Fairness does not make a server faster. It decides who has to wait.
 
 \section{Turns of the Same Size}
 \label{sec:ch8-size}
@@ -522,7 +522,7 @@ Round robin gives each client the same number of \emph{messages}. But messages h
 \begin{enumerate}
     \item In each turn, a client gets the same credit, for example 500~bytes.
     \item It sends messages as long as its credit covers the next one, and pays for each.
-    \item What is left is saved for its next turn. If its line is empty, the credit is deleted, so nobody can save for a year and then send everything at once.
+    \item What is left is saved for its next turn. If its line is empty, the credit is deleted, so nobody can save for a year and then send everything in one go.
 \end{enumerate}
 
 \begin{figure}[H]
@@ -677,13 +677,13 @@ Figure~\ref{fig:ch8-sizes} shows the shares of Listing~\ref{lst:ch8-deficit-outp
 \end{tikzpicture}
 \end{figure}
 
-The credit per turn should be at least as large as the largest message, 1500~bytes here. Then every client can send something in each turn, and the server never visits a client in vain. The small credit in the example only makes the steps visible.
+Choose a credit per turn that is at least as large as the largest message, 1500~bytes here. Then every client can send something in each turn, and the server never visits a client in vain. The small credit in the example only makes the steps visible.
 
 The ``bytes'' can be anything that is scarce: milliseconds of processor time, rows of a database, or money. For requests, the cost is often known only \emph{after} the work. Then let the credit go below zero, and the client waits until its next turns have paid the debt.
 
 \subsection{Weights and Priorities}
 
-The third line of the output gives client C the weight 2. It gets twice the credit in each turn, and so twice the share. This is how a server treats clients differently on purpose, for example those who pay more.
+The third line of the output gives client C the weight 2. It gets twice the credit in each turn, and so twice the share. Use weights if you want to treat clients differently on purpose, for example those who pay more.
 
 There is a second way, a \textbf{strict priority}: serve the important clients first, and the others when nothing important is waiting. It looks similar, but it is dangerous (Figure~\ref{fig:ch8-priority}). If the important clients always have work waiting, the others are never served. This is called \textbf{starvation}.
 
@@ -877,7 +877,7 @@ final class TurnLoop {
 }
 \end{minted}
 
-The important part is the \texttt{do}/\texttt{while} loop in \texttt{handle}. In the fair version it runs exactly once, and reads at most 64~KiB, the size of the buffer. This size is the longest turn that a client can get.
+Look at the \texttt{do}/\texttt{while} loop in \texttt{handle}. In the fair version it runs exactly once, and reads at most 64~KiB, the size of the buffer. This size is the longest turn that a client can get.
 
 In Listing~\ref{lst:ch8-turnlooptest}, a greedy client sends without a pause. A polite client asks 100 times for one byte, and measures how long the answer takes.
 
@@ -953,7 +953,7 @@ read until empty     median 3.79 ms, slowest 239.45 ms
 
 With one read per turn (Listing~\ref{lst:ch8-turnlooptest-output}), the slowest of the 100 answers needed less than 3~ms. With ``read until empty'', the slowest needed 239~ms, almost a hundred times as long. How long the polite client waits is pure chance: it must hope that the socket of the greedy one is empty for a moment. In three other runs, the slowest answer needed 393 and 652~ms, and once there was no answer within three seconds.
 
-The rule holds for everything that a loop does for one connection: \textbf{limit each turn}. Limit the bytes read, the messages handled and the bytes written. Chapter~\ref{sec:ch5-nio} followed this rule without a measurement. Here is the reason.
+Follow this rule for everything that your loop does for one connection: \textbf{limit each turn}. Limit the bytes read, the messages handled and the bytes written. Chapter~\ref{sec:ch5-nio} followed this rule without a measurement. Here is the reason.
 
 \section{Rate Limits}
 \label{sec:ch8-rate}
@@ -988,7 +988,7 @@ Fair turns share out what is there. Sometimes you want a fixed limit instead: th
 So there are two settings with different meanings:
 \begin{itemize}
     \item the \textbf{rate} says how many requests are allowed in the long run;
-    \item the \textbf{size} says how many may come at once after a quiet time.
+    \item the \textbf{size} says how many may come together after a quiet time.
 \end{itemize}
 
 The size matters because real clients come in bursts. Opening one page may cause eight requests at the same moment, and then nothing for a minute. A limit without a reserve would refuse most of them.
@@ -1144,7 +1144,7 @@ Figure~\ref{fig:ch8-level} shows the same numbers as a picture. Of the first eig
 
 \subsection{Refuse or Slow Down?}
 
-What should happen to a client that is too fast? \emph{Refusing} is quick and clear, but the protocol needs an answer for it, such as the \texttt{BUSY} of Section~\ref{sec:ch6-async}, and the client must understand it. Otherwise it tries again at once, and makes everything worse (Section~\ref{sec:ch7-retry}).
+What do you do with a client that is too fast? \emph{Refusing} is quick and clear, but the protocol needs an answer for it, such as the \texttt{BUSY} of Section~\ref{sec:ch6-async}, and the client must understand it. Otherwise it tries again at once, and makes everything worse (Section~\ref{sec:ch7-retry}).
 
 For a stream of bytes there is a quieter way: \textbf{read more slowly}. Figure~\ref{fig:ch8-throttle} shows what happens then. The receive buffer fills up, \gls{tcp} closes the window, and the client's \texttt{write} blocks. This is the back-pressure of Section~\ref{sec:ch4-backpressure}, used on purpose. The client does not have to know anything about it.
 
@@ -1271,12 +1271,12 @@ Good for & Contracts, prices, protection against faulty loops & Sharing what is 
 \end{tabular}
 \end{table}
 
-A server usually needs both. The fixed limit is set generously and stops accidents. The fair share decides when many clients come at the same time.
+You usually need both. Set the fixed limit generously; it stops accidents. The fair share decides when many clients come at the same time.
 
 \section{Locks that Take Turns}
 \label{sec:ch8-locks}
 
-Threads that wait for a lock are clients too. One could expect that the lock goes to the thread that has waited longest. By default, Java promises nothing of the kind. The documentation of \texttt{ReentrantLock} says that the lock ``does not guarantee any particular access order''.
+Threads that wait for a lock are clients too. You could expect that the lock goes to the thread that has waited longest. By default, Java promises nothing of the kind. The documentation of \texttt{ReentrantLock} says that the lock ``does not guarantee any particular access order''.
 
 Figure~\ref{fig:ch8-lock} shows why. A waiting thread is asleep, and waking it up takes time. A thread that is already running can take the lock in the meantime. This is good for the throughput, because the lock is never unused. But the sleeping thread may be unlucky again and again. With \texttt{new ReentrantLock(true)} the lock is \emph{fair}: it goes to the thread that has waited longest, and everybody waits until that thread is awake.
 
@@ -1375,7 +1375,7 @@ fair                612,541 turns,  76,558 to  76,591 each, longest wait  0.3 ms
 \begin{itemize}
     \item \textbf{The fair lock is slower.} It was handed over 613\,000 times instead of 1.4~million times. Every time, a thread had to wake up first.
     \item \textbf{The fair lock is even.} All threads had the same number of turns, up to a few dozen. On a busy computer they can differ much more, since not every thread runs for the whole two seconds. With the unfair lock they were about 6\,\% apart, which is still close.
-    \item \textbf{The longest wait is shorter,} 0.3 instead of 4.1~ms. But this number depends on luck. In four other runs it was between 7 and 75~ms for the unfair lock, and between 0.6 and 21~ms for the fair one, because the operating system also decides when a thread may run.
+    \item \textbf{The longest wait is shorter,} 0.3 instead of 4.1~ms. But this number depends on luck, because the operating system also decides when a thread may run. In four other runs it was between 7 and 75~ms for the unfair lock, and between 0.6 and 21~ms for the fair one.
 \end{itemize}
 
 So use the default lock for short work in memory. Nobody notices a few milliseconds there, and the throughput is better. Use the fair variant when threads wait for something that is held \emph{long}, such as a connection from a pool. There, being overtaken a few times costs seconds, and the time to wake up does not matter. This is why the pool of Listing~\ref{lst:ch6-syncpool} creates its \texttt{Semaphore} with \texttt{true}.
@@ -1583,7 +1583,7 @@ There is a second way to draw the same thing, and it is the usual one in books. 
   \draw[->,blue!70!black,very thick] (2.086,1.669) -- (3.961,3.544);
   \draw[->,blue!70!black,thick,densely dashed] (3.961,3.544) -- (1.980,1.772);
   \draw[->,blue!70!black,very thick] (1.980,1.772) -- (3.855,3.647);
-  \fill (6.75,0.07) circle (0.07) node[below=1pt,fill=white,inner sep=1pt] {start};
+  \fill (6.75,0.07) circle (0.07) node[above left=0.5pt and 1pt,inner sep=1pt] {start};
   \node[anchor=west,text=green!45!black] at (5.15,5.10) {equal shares};
   \node[anchor=east,text=red!70!black] at (2.32,4.95) {line full};
   \draw[->,very thick,blue!70!black] (9.0,3.2) -- (9.8,3.2) node[right,text=black] {both add 1 per round trip};
@@ -1688,7 +1688,7 @@ In the second case of the program, client A has opened four connections, and B o
 
 There is a second imbalance. ``One segment per round trip'' is not the same speed for everybody. With a round trip of 10~ms, a connection adds 100~segments per second to its window. With 100~ms, it adds only 10. So a client in the same city gets more than one on another continent.
 
-A server cannot change these rules, but it can count correctly at its own end. That is the subject of the next section.
+You cannot change these rules, but your server can count correctly at its own end. That is the subject of the next section.
 
 \section{A Fair Server}
 \label{sec:ch8-server}
@@ -1752,17 +1752,22 @@ package com.net.ch8;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 
 /** Four workers answer all requests. Who has to wait behind whom? */
 final class FairServer {
 
     enum Lines { ONE_FOR_ALL, PER_CONNECTION, PER_CLIENT }
+
+    static final int OPEN = 1_000;                 // requests of one connection
 
     final ServerSocket listener =
             new ServerSocket(0, 128, InetAddress.getLoopbackAddress());
@@ -1789,8 +1794,9 @@ final class FairServer {
     }
 
     private void serve(Socket s) {
-        BlockingQueue<Long> answers = new ArrayBlockingQueue<>(1_000);
-        Thread writer = Thread.ofVirtual().unstarted(() -> write(s, answers));
+        BlockingQueue<Long> answers = new ArrayBlockingQueue<>(OPEN);
+        Semaphore free = new Semaphore(OPEN);      // one is taken by each request
+        Thread writer = Thread.ofVirtual().unstarted(() -> write(s, answers, free));
         try (s) {
             DataInputStream in = new DataInputStream(s.getInputStream());
             String client = in.readUTF();          // a real server checks a login
@@ -1800,16 +1806,28 @@ final class FairServer {
                 case PER_CLIENT -> client;
             };
             writer.start();
-            while (true) {
-                long request = in.readLong();
-                if (!queue.offer(line, () -> answer(s, answers, request))) {
-                    return;                        // far too many: hang up
-                }
-            }
-        } catch (IOException e) {
-            // the client has gone
+            read(in, line, answers, free);
+            free.tryAcquire(OPEN, 10, TimeUnit.SECONDS);     // the last answers
+        } catch (IOException | InterruptedException e) {
+            // the client has gone, or it sent far too much
         } finally {
             writer.interrupt();
+        }
+    }
+
+    /** Puts requests into the line until the client says that it has finished. */
+    private void read(DataInputStream in, String line, BlockingQueue<Long> answers,
+            Semaphore free) throws IOException {
+        try {
+            while (true) {
+                long request = in.readLong();
+                if (!free.tryAcquire()
+                        || !queue.offer(line, () -> answer(answers, request))) {
+                    throw new IOException("too many open requests");
+                }
+            }
+        } catch (EOFException e) {
+            // no more requests, but answers may still be missing
         }
     }
 
@@ -1824,23 +1842,22 @@ final class FairServer {
     }
 
     /** Done by a worker: it must never wait for a client. */
-    private static void answer(Socket s, BlockingQueue<Long> answers, long request) {
+    private static void answer(BlockingQueue<Long> answers, long request) {
         try {
             Thread.sleep(5);                       // the work
-            if (!answers.offer(request)) {
-                s.close();                         // it does not read: hang up
-            }
-        } catch (IOException | InterruptedException e) {
-            // the client has gone
+            answers.add(request);                  // there is always room
+        } catch (InterruptedException e) {
+            // nobody interrupts the workers
         }
     }
 
     /** One thread for each connection writes. Only this one may have to wait. */
-    private static void write(Socket s, BlockingQueue<Long> answers) {
+    private static void write(Socket s, BlockingQueue<Long> answers, Semaphore free) {
         try {
             DataOutputStream out = new DataOutputStream(s.getOutputStream());
             while (true) {
                 out.writeLong(answers.take());
+                free.release();                    // this request is finished
             }
         } catch (IOException | InterruptedException e) {
             // the connection is over
@@ -1853,12 +1870,15 @@ How it works:
 \begin{enumerate}
     \item The client first sends its name. A real server must check who it is, for example with the login of Section~\ref{sec:ch6-login}.
     \item The \texttt{switch} chooses the line: one for all, one per connection, or one per client.
-    \item The thread of the connection only reads and puts requests into the queue. If the line is full, it closes the connection.
+    \item The thread of the connection only reads and puts requests into the queue. Each request takes one of 1000 permits. If none is left, or if the line is full, the server closes the connection.
     \item A worker takes the next request, works for 5~ms and puts the answer into the answer queue of the connection. It never writes to the socket.
-    \item A second virtual thread for each connection takes the answers out and writes them.
+    \item A second virtual thread for each connection takes the answers out and writes them. After each answer it gives the permit back.
+    \item A client may close only its sending side, to say ``that was all''. Then \texttt{read} ends, but answers may still be missing. The thread waits until it can have all 1000 permits, because then every answer is written. It waits for at most ten seconds, and closes the connection.
 \end{enumerate}
 
-Why does a worker not write the answer itself? A client may send requests and never read the answers. Then the socket fills up, and \texttt{write} blocks. With only four workers, all of them would soon hang at this one client, and nobody else would be served. A line for each client decides who is served \emph{next}, not for how long a worker is held. So \textbf{a shared worker must never wait for a client}. Here only the writer of that connection waits. When 1000 answers are waiting, the client is hung up.
+Why does a worker not write the answer itself? A client may send requests and never read the answers. Then the socket fills up, and \texttt{write} blocks. With only four workers, all of them would soon hang at this one client, and nobody else would be served. A line for each client decides who is served \emph{next}, not for how long a worker is held. So \textbf{a shared worker must never wait for a client}. Here only the writer of that connection waits. When 1000 requests of a connection are open, the server hangs up.
+
+One limit is still missing. A client that connects and says nothing keeps its two threads and its descriptor for ever. Section~\ref{sec:ch12-limits} adds the clock for that.
 
 Listing~\ref{lst:ch8-fairservertest} starts one greedy client with 20 connections, each with 10 open requests. Five polite clients have one connection each, and send the next request only after the answer.
 
@@ -1928,13 +1948,13 @@ public class FairServerTest {
 \label{lst:ch8-fairservertest-output}
 \begin{minted}[linenos=false]{text}
                  greedy client  polite client  its wait
-ONE_FOR_ALL          625/s             3/s     313 ms
-PER_CONNECTION       520/s            21/s      47 ms
-PER_CLIENT           233/s            80/s      12 ms
+ONE_FOR_ALL          585/s             3/s     333 ms
+PER_CONNECTION       514/s            21/s      47 ms
+PER_CLIENT           230/s            77/s      13 ms
 \end{minted}
 \end{listing}
 
-The server answered between 620 and 650 requests per second in all three cases (Listing~\ref{lst:ch8-fairservertest-output}). Figure~\ref{fig:ch8-result} shows who got them.
+The server answered between 600 and 620 requests per second in all three cases (Listing~\ref{lst:ch8-fairservertest-output}). Figure~\ref{fig:ch8-result} shows who got them.
 
 \begin{figure}[H]
 \caption{One greedy client with 20 connections and five polite clients with one each (measured)}
@@ -1944,44 +1964,44 @@ The server answered between 620 and 650 requests per second in all three cases (
   \node[anchor=west,font=\small\bfseries] at (0,0.8) {Answers per second};
   \node[anchor=west,font=\small\bfseries] at (7.8,0.8) {A polite client waits};
   \node[anchor=east] at (-0.1,0.00) {one line for all};
-  \draw[fill=red!30] (0,-0.22) rectangle (6.349,0.22);
-  \node at (3.21,0.00) {greedy 625};
-  \draw[fill=green!35] (6.349,-0.22) rectangle (6.501,0.22);
-  \node[anchor=west] at (6.53,0.00) {5 $\times$ 3};
-  \draw[fill=blue!20] (7.8,-0.22) rectangle (10.75,0.22);
-  \node[anchor=west] at (10.80,0.00) {313~ms};
+  \draw[fill=red!30] (0,-0.22) rectangle (5.942,0.22);
+  \node at (2.97,0.00) {greedy 585};
+  \draw[fill=green!35] (5.942,-0.22) rectangle (6.094,0.22);
+  \node[anchor=west] at (6.12,0.00) {5 $\times$ 3};
+  \draw[fill=blue!20] (7.8,-0.22) rectangle (10.94,0.22);
+  \node[anchor=west] at (10.99,0.00) {333~ms};
   \node[anchor=east] at (-0.1,-0.95) {one per connection};
-  \draw[fill=red!30] (0,-1.17) rectangle (5.282,-0.73);
-  \node at (2.63,-0.95) {greedy 520};
-  \draw[fill=green!35] (5.282,-1.17) rectangle (5.496,-0.73);
-  \draw[fill=green!35] (5.496,-1.17) rectangle (5.709,-0.73);
-  \draw[fill=green!35] (5.709,-1.17) rectangle (5.922,-0.73);
-  \draw[fill=green!35] (5.922,-1.17) rectangle (6.136,-0.73);
-  \draw[fill=green!35] (6.136,-1.17) rectangle (6.349,-0.73);
-  \node[anchor=west] at (6.38,-0.95) {5 $\times$ 21};
+  \draw[fill=red!30] (0,-1.17) rectangle (5.221,-0.73);
+  \node at (2.61,-0.95) {greedy 514};
+  \draw[fill=green!35] (5.221,-1.17) rectangle (5.434,-0.73);
+  \draw[fill=green!35] (5.434,-1.17) rectangle (5.648,-0.73);
+  \draw[fill=green!35] (5.648,-1.17) rectangle (5.861,-0.73);
+  \draw[fill=green!35] (5.861,-1.17) rectangle (6.074,-0.73);
+  \draw[fill=green!35] (6.074,-1.17) rectangle (6.288,-0.73);
+  \node[anchor=west] at (6.32,-0.95) {5 $\times$ 21};
   \draw[fill=blue!20] (7.8,-1.17) rectangle (8.24,-0.73);
   \node[anchor=west] at (8.29,-0.95) {47~ms};
   \node[anchor=east] at (-0.1,-1.90) {one per client};
-  \draw[fill=red!30] (0,-2.12) rectangle (2.367,-1.68);
-  \node at (1.18,-1.90) {greedy 233};
-  \draw[fill=green!35] (2.367,-2.12) rectangle (3.180,-1.68);
-  \draw[fill=green!35] (3.180,-2.12) rectangle (3.992,-1.68);
-  \draw[fill=green!35] (3.992,-2.12) rectangle (4.805,-1.68);
-  \draw[fill=green!35] (4.805,-2.12) rectangle (5.618,-1.68);
-  \draw[fill=green!35] (5.618,-2.12) rectangle (6.430,-1.68);
-  \node[anchor=west] at (6.55,-1.90) {5 $\times$ 80};
-  \draw[fill=blue!20] (7.8,-2.12) rectangle (7.91,-1.68);
-  \node[anchor=west] at (7.96,-1.90) {12~ms};
+  \draw[fill=red!30] (0,-2.12) rectangle (2.336,-1.68);
+  \node at (1.17,-1.90) {greedy 230};
+  \draw[fill=green!35] (2.336,-2.12) rectangle (3.118,-1.68);
+  \draw[fill=green!35] (3.118,-2.12) rectangle (3.900,-1.68);
+  \draw[fill=green!35] (3.900,-2.12) rectangle (4.683,-1.68);
+  \draw[fill=green!35] (4.683,-2.12) rectangle (5.465,-1.68);
+  \draw[fill=green!35] (5.465,-2.12) rectangle (6.247,-1.68);
+  \node[anchor=west] at (6.32,-1.90) {5 $\times$ 77};
+  \draw[fill=blue!20] (7.8,-2.12) rectangle (7.92,-1.68);
+  \node[anchor=west] at (7.97,-1.90) {13~ms};
 \end{tikzpicture}
 \end{figure}
 
 \begin{itemize}
-    \item \textbf{One line for all.} The greedy client always has 200 requests in the line. A polite client stands behind them, and waits 313~ms for an answer that takes 5~ms to compute.
+    \item \textbf{One line for all.} The greedy client always has 200 requests in the line. A polite client stands behind them, and waits 333~ms for an answer that takes 5~ms to compute.
     \item \textbf{One line per connection.} This is better, but the greedy client has 20 of the 25 lines. It is the mistake of \gls{tcp} from the last section.
-    \item \textbf{One line per client.} Now there are six lines. A polite client waits 12~ms, and gets about 25~times as many answers as at the beginning.
+    \item \textbf{One line per client.} Now there are six lines. A polite client waits 13~ms, and gets about 25~times as many answers as at the beginning.
 \end{itemize}
 
-The greedy client still gets 233 answers per second, almost three times as many as each of the others. Is that unfair? No, it is max-min fairness. The polite clients send one request at a time, so they cannot use more than about 80 per second. The greedy one may have what they leave. If they wanted more, the share of the greedy client would shrink.
+The greedy client still gets 230 answers per second, three times as many as each of the others. Is that unfair? No, it is max-min fairness. The polite clients send one request at a time, so they cannot use more than about 80 per second. The greedy one may have what they leave. If they wanted more, the share of the greedy client would shrink.
 
 \subsection{Fairness between Many Servers}
 
@@ -2068,7 +2088,7 @@ The defence is not a better queue, but a name that is expensive to get (Figure~\
 \end{tikzpicture}
 \end{figure}
 
-So a server should change the name during a session. Before the login, only the address is known, so it counts by address, with a small share. After the login, it counts by account.
+So let your server change the name during a session. Before the login, only the address is known, so it counts by address, with a small share. After the login, it counts by account.
 
 An address needs some care. With \gls{ip} version~6, one customer usually receives a whole \texttt{/64} network, with $2^{64}$ addresses (Chapter~\ref{sec:ch2-addr}). \gls{rfc}~8019 recommends to count by the \texttt{/48} or \texttt{/64} network. Listing~\ref{lst:ch8-clientkey} does the latter.
 
@@ -2292,7 +2312,7 @@ a minute later      false
 
 Listing~\ref{lst:ch8-puzzledemo} tries the puzzle, and Listing~\ref{lst:ch8-puzzledemo-output} shows who pays. With 20~bits, the client works for 123~ms, and the server for less than 0.1~ms. The last three lines show that an answer cannot be passed on: it is valid only for this connection and this minute. A real server also accepts the minute before, because a client may ask at the end of a minute and answer at the beginning of the next.
 
-A puzzle has limits that should be known before it is used:
+A puzzle has limits that you should know before you use it:
 \begin{itemize}
     \item \textbf{It is unfair itself.} An old telephone needs much longer than a fast computer, and a graphics card or a special chip computes SHA-256 far faster than both.
     \item \textbf{A botnet has many processors} that cost the attacker nothing.
@@ -2334,7 +2354,7 @@ A limit for all clients together remains necessary in any case. A thousand clien
     \item \textbf{Add a token bucket} as a generous upper limit against accidents. Choose its size for the bursts of honest clients.
     \item \textbf{Slow down streams,} and refuse requests.
     \item \textbf{Use fair locks} only for things that are held long, such as pooled connections.
-    \item \textbf{Count anonymous clients by network,} give them a small common share, and count by account after the login.
+    \item \textbf{Count anonymous clients by network,} give each network a small share, and count by account after the login.
     \item \textbf{Keep puzzles for an attack.} Most servers never need them.
 \end{itemize}
 
@@ -2404,4 +2424,4 @@ A limit for all clients together remains necessary in any case. A thousand clien
     \item In \texttt{TcpShares}, start with 70 and 20, and subtract 10 instead of halving. Which panel of Figure~\ref{fig:ch8-rules} do you get?
 \end{itemize}
 
-The video and the course were found and listed, but not watched. Nothing in this chapter was run on Linux.
+Nothing in this chapter was run on Linux.

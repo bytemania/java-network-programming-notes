@@ -2018,10 +2018,15 @@ final class FrameConnection implements EventLoop.Handler {
         this.loop = loop;
         this.channel = channel;
         this.listener = listener;
-        channel.configureBlocking(false);
-        channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
-        key = channel.register(loop.selector, channel.isConnected()
-                ? SelectionKey.OP_READ : SelectionKey.OP_CONNECT, this);
+        try {
+            channel.configureBlocking(false);
+            channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
+            key = channel.register(loop.selector, channel.isConnected()
+                    ? SelectionKey.OP_READ : SelectionKey.OP_CONNECT, this);
+        } catch (IOException e) {
+            channel.close();                     // the peer has already gone
+            throw e;
+        }
     }
 
     @Override
@@ -3328,4 +3333,4 @@ The limits must also fit \emph{together}. A server with 1000 connections of 64 r
     \item Let \texttt{Clients} use pools of 16, 32 and 64 connections, and compare the times with Little's law.
 \end{itemize}
 
-The page of the course and the videos were opened, but not watched in full. Nothing in this chapter was run on Linux.
+Nothing in this chapter was run on Linux.

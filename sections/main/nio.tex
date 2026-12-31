@@ -917,9 +917,14 @@ public class FrameServer implements Runnable {
 
         Connection(SocketChannel channel) throws IOException {
             this.channel = channel;
-            channel.configureBlocking(false);
-            channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
-            key = channel.register(selector, SelectionKey.OP_READ);
+            try {
+                channel.configureBlocking(false);
+                channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
+                key = channel.register(selector, SelectionKey.OP_READ);
+            } catch (IOException e) {
+                channel.close();                 // the client has already gone
+                throw e;
+            }
             key.attach(this);
         }
 
@@ -1048,8 +1053,8 @@ public class FrameServer implements Runnable {
                 refused++;
                 ch.close();
             } else {
+                new Connection(ch);              // may fail, so count it later
                 connections++;
-                new Connection(ch);
             }
         }
     }
@@ -1081,6 +1086,8 @@ public class FrameServer implements Runnable {
 \end{minted}
 
 One line is easy to miss. After a pause, complete requests may already be waiting in the program's own buffer, where the selector cannot see them. If the server only turned \texttt{OP\_READ} on again, it would wait for new bytes that the client, itself waiting for answers, never sends. The loop in \texttt{ready} therefore decodes again whenever a flush has ended the pause. The general rule: a selector knows about the kernel's buffers, never about yours.
+
+A second line looks harmless. \texttt{accept} counts a connection only \emph{after} its constructor has succeeded. A client can reset the connection before the server has set the first option, and then the constructor fails. If the server had already counted it, 1000 such clients would fill all places, and nobody would ever free them.
 
 \subsection{Deadlines without Threads}
 

@@ -94,7 +94,7 @@ A request goes through six steps, always in the same order (Figure~\ref{fig:ch9-
 \end{tikzpicture}
 \end{figure}
 
-The error tells you the step. A \emph{refused} connection, for example, is good news in a way: the name was right, the machine is running, and the network works. Only the program on that port is missing. You can forget the first two steps and look at the third.
+The error tells you the step. A \emph{refused} connection, for example, is usually good news in a way: the name was right, the machine is running, and the network works. Only the program on that port is missing. So look at the third step first. (Some firewalls also refuse connections, in the name of the machine behind them.)
 
 Three habits make the search shorter:
 \begin{itemize}
@@ -238,7 +238,9 @@ not our address, after 0 ms
     \item \textbf{Not our address.} A server can only listen on an address of its own machine.
 \end{itemize}
 
-The time is as useful as the text. An error after 1~ms comes from a machine that answered. An error after exactly the timeout means that nobody did.
+One more failure is missing in the listing, because it needs a computer with a broken network. In a Linux container without a network, \texttt{connect} failed after 34~ms with \texttt{SocketException: Network is unreachable}. When a rule in its routing table blocked the address, it was \texttt{NoRouteToHostException: No route to host}, after 14~ms. Nobody had answered in either case. The kernel of the client simply knew no way to the address.
+
+The time is as useful as the text. An error after exactly the timeout means that nobody answered. An error after 1~ms usually comes from a machine that did. But it can also come from your own kernel, as in the last two cases.
 
 The texts in the output come from the operating system. Linux uses other words for some of them. A program should therefore look at the \emph{class} of the exception and never at its text.
 
@@ -382,7 +384,7 @@ Two of the lines in Listing~\ref{lst:ch9-lostconnection-output} deserve attentio
     \item \textbf{``Broken pipe'' comes too late.} The first \texttt{write} after the end looked fine. Only the second one failed. So the exception does not point to the message that was lost, but to the one after it.
 \end{itemize}
 
-The last case is the only one that your own program causes. If you see \texttt{Socket closed}, do not search in the network. Search for the thread that called \texttt{close}.
+The last case is the only one of the five that your own program causes. If you see \texttt{Socket closed}, do not search in the network. Search for the thread that called \texttt{close}.
 
 Table~\ref{tab:ch9-exceptions} puts everything together. The last column answers the question that comes next: may the program simply try again? After a refused connection, yes, because the server has never seen the request. After a read timeout, perhaps not. The server may have done the work, and only the answer is missing. Then a second try may order the tea twice.
 
@@ -390,16 +392,19 @@ Table~\ref{tab:ch9-exceptions} puts everything together. The last column answers
 \caption{What an exception says, and what to do first}
 \label{tab:ch9-exceptions}
 \centering
-\begin{tabular}{>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{3.3cm}>{\raggedright\arraybackslash}p{3.9cm}>{\raggedright\arraybackslash}p{2.0cm}}
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.5cm}>{\raggedright\arraybackslash}p{3.3cm}>{\raggedright\arraybackslash}p{3.7cm}>{\raggedright\arraybackslash}p{2.7cm}}
 \hline
 \textbf{What you see} & \textbf{How far it got} & \textbf{Check first} & \textbf{Try again?} \\ \hline\hline
-Unknown host & Not even an address & The name, the name service & Yes, later \\ \hline
-Connection refused & The machine answered & Is the server running? Which port? & Yes, later \\ \hline
+Unknown host & Not even an address & Spelling, name service & Yes, later \\ \hline
+Connection refused & The machine answered & The server, the port & Yes, later \\ \hline
 Connect timed out & Nobody answered & Firewall, address, full accept queue & Yes, later \\ \hline
-Read timed out & Connected, no answer & The server: is it busy or stuck? & Only if doing it twice is harmless \\ \hline
-\texttt{read} gives $-1$, end of stream & The peer closed in an orderly way & The log of the peer: why? & The same \\ \hline
+No route to host, network unreachable & No way to the machine & Your own network, the \gls{vpn}, the address & Yes, later \\ \hline
+Read timed out & Connected, no answer & Is the server stuck? & Only if doing it twice is harmless \\ \hline
+\texttt{read} gives $-1$, end of stream & The peer closed & The log of the peer & The same \\ \hline
 Connection reset, broken pipe & The peer stopped suddenly & Did the peer crash? Did it have unread data? & The same \\ \hline
 Socket closed & We closed it & Our own code & No \\ \hline
+Address already in use & Our server is not up & An old copy of the server & When the port is free \\ \hline
+Too many open files & Our process is full & A missing \texttt{close} (Section~\ref{sec:ch3-fd}) & No: find the leak \\ \hline
 \end{tabular}
 \end{table}
 
@@ -1604,7 +1609,7 @@ $ tcpdump -nn -# -ttttt -r silence.pcap
 
 \begin{itemize}
     \item \textbf{Refused.} The \texttt{SYN} gets a reset. The machine is there, but nobody listens on the port.
-    \item \textbf{No answer.} The same \texttt{SYN}, with the same sequence number, goes out seven times. Nothing comes back, not even a reset. Suspect a firewall, a wrong address or a machine that is down.
+    \item \textbf{No answer.} The same \texttt{SYN}, with the same sequence number, goes out seven times. Nothing comes back, not even a reset. Suspect a firewall, a wrong address or a machine that is down. Look at the pauses too: five times one second, and then two. This is how newer Linux kernels do it. Older ones double the pause from the beginning.
 \end{itemize}
 
 In the third capture, the connection opens, and then packets are lost for two seconds (Listing~\ref{lst:ch9-cap-lost}).
@@ -1703,7 +1708,7 @@ A quick \texttt{ACK}, a late answer & The answer takes long & The server program
 
 A real capture has thousands of packets. Table~\ref{tab:ch9-filters} has the filters that help most. A filter for \texttt{tcpdump} chooses what is captured, or what is printed from a file. A filter in Wireshark chooses what is displayed. Wireshark is also better at finding problems, because it follows each connection and compares the packets.
 
-All filters were tried on the captures of this section, those for Wireshark with its command-line version \texttt{tshark}. For example, \texttt{tcp.analysis.retransmission} found exactly the packets 5 to 8 of Listing~\ref{lst:ch9-cap-lost}.
+All filters were tried on the captures of this section, those for Wireshark with its command-line version \texttt{tshark}. For example, \texttt{tcp.analysis.retransmission} found exactly the packets 5 to 8 of Listing~\ref{lst:ch9-cap-lost}. The filter for a slow reader leaves out the resets, because a reset also says \texttt{win 0} (Listing~\ref{lst:ch9-cap-noconn}).
 
 \begin{table}[H]
 \caption{Filters for tcpdump and for Wireshark}
@@ -1716,7 +1721,7 @@ One port & \texttt{tcp port 7070} & \texttt{tcp.port == 7070} \\ \hline
 Beginnings and ends & \texttt{tcp[tcpflags] \& (tcp-syn|tcp-fin|tcp-rst) != 0} & \texttt{tcp.flags.syn == 1 || tcp.flags.fin == 1 || tcp.flags.reset == 1} \\ \hline
 Only resets & \texttt{tcp[tcpflags] \& tcp-rst != 0} & \texttt{tcp.flags.reset == 1} \\ \hline
 Packets sent again & -- & \texttt{tcp.analysis.retransmission} \\ \hline
-A reader that is too slow & \texttt{tcp[14:2] == 0} & \texttt{tcp.analysis.zero\_window} \\ \hline
+A reader that is too slow & \texttt{tcp[14:2] == 0 \&\& tcp[tcpflags] \& tcp-rst == 0} & \texttt{tcp.analysis.zero\_window} \\ \hline
 A long pause & -- & \texttt{tcp.time\_delta > 0.5} \\ \hline
 One connection & \texttt{host} and \texttt{port} of both sides & \texttt{tcp.stream == 0} \\ \hline
 \end{tabular}
@@ -1807,7 +1812,8 @@ The remedy is a proxy like the wiretap, but one that does damage (Figure~\ref{fi
   \draw[fill=green!30] (1.00,-3.71) rectangle (2.20,-3.39);
   \node[text=red!70!black] at (2.45,-3.55) {$\times$};
   \node[anchor=west] at (7.00,-3.55) {10 bytes, then \texttt{RST}};
-  \node[anchor=east] at (6.70,-4.15) {time};
+  \draw[->,gray] (0.90,-3.98) -- (6.75,-3.98);
+  \node[anchor=north east,inner sep=1pt] at (6.70,-4.08) {time};
 \end{tikzpicture}
 \end{figure}
 
@@ -1848,17 +1854,26 @@ final class FaultProxy implements AutoCloseable {
         try {
             while (true) {
                 Socket client = listener.accept();
-                Socket server = new Socket(InetAddress.getLoopbackAddress(), target);
-                Thread.ofVirtual().start(() -> copy(client, server, Fault.NONE));
-                Thread.ofVirtual().start(() -> copy(server, client, fault));
+                Thread.ofVirtual().start(() -> serve(client));
             }
         } catch (IOException e) {
             // closed
         }
     }
 
+    private void serve(Socket client) {
+        try (client;
+             Socket server = new Socket(InetAddress.getLoopbackAddress(), target)) {
+            Thread back = Thread.ofVirtual().start(() -> copy(server, client, fault));
+            copy(client, server, Fault.NONE);
+            back.join();                         // then both sockets are closed
+        } catch (IOException | InterruptedException e) {
+            // the server cannot be reached
+        }
+    }
+
     private static void copy(Socket from, Socket to, Fault fault) {
-        try (from; to) {
+        try {
             InputStream in = from.getInputStream();
             OutputStream out = to.getOutputStream();
             int count = 0;
@@ -1873,14 +1888,24 @@ final class FaultProxy implements AutoCloseable {
                     case CUT, RESET -> {
                         if (count == 10) {
                             to.setSoLinger(fault == Fault.RESET, 0);
-                            return;              // closes both sides
+                            throw new IOException("broken on purpose");
                         }
                     }
                 }
                 out.write(b);
             }
+            to.shutdownOutput();                 // pass the end on
         } catch (IOException | InterruptedException e) {
-            // one side has gone
+            close(to);
+            close(from);
+        }
+    }
+
+    private static void close(Socket s) {
+        try {
+            s.close();
+        } catch (IOException e) {
+            // it is gone either way
         }
     }
 
@@ -1891,7 +1916,7 @@ final class FaultProxy implements AutoCloseable {
 }
 \end{minted}
 
-The method \texttt{copy} in Listing~\ref{lst:ch9-faultproxy} reads one byte at a time and decides in the \texttt{switch} what happens to it. This is slow, but it is easy to control, and speed does not matter in a test.
+The method \texttt{copy} in Listing~\ref{lst:ch9-faultproxy} reads one byte at a time and decides in the \texttt{switch} what happens to it. This is slow, but it is easy to control, and speed does not matter in a test. An orderly end is passed on, as in the wiretap. An exception closes both sides, and \texttt{CUT} and \texttt{RESET} throw one on purpose.
 
 Listing~\ref{lst:ch9-faulttest} sends a client through each fault. The client has a read timeout of one second and nothing else. Is that enough?
 
@@ -1965,10 +1990,10 @@ public class FaultTest {
 \caption{Output of FaultTest (Java 25.0.5.1)}
 \label{lst:ch9-faulttest-output}
 \begin{minted}[linenos=false]{text}
-NONE       26 ms  20 bytes
-LATE      510 ms  20 bytes
-DRIP     4094 ms  20 bytes
-SILENT   1001 ms  java.net.SocketTimeoutException: Read timed out
+NONE        5 ms  20 bytes
+LATE      507 ms  20 bytes
+DRIP     4083 ms  20 bytes
+SILENT   1004 ms  java.net.SocketTimeoutException: Read timed out
 CUT         3 ms  java.io.EOFException
 RESET       1 ms  java.net.SocketException: Connection reset
 \end{minted}
@@ -1983,22 +2008,22 @@ RESET       1 ms  java.net.SocketException: Connection reset
   \node[text=blue!70!black] at (1.90,0.55) {the limit of the client: 1 s};
   \node[anchor=east] at (-0.15,0.00) {\texttt{NONE}};
   \draw[fill=green!30] (0.00,-0.19) rectangle (0.05,0.19);
-  \node[anchor=west,fill=white,inner sep=1.5pt] at (0.13,0.00) {26~ms, 20 bytes};
+  \node[anchor=west,fill=white,inner sep=1.5pt] at (2.05,0.00) {5~ms, 20 bytes};
   \node[anchor=east] at (-0.15,-0.60) {\texttt{LATE}};
   \draw[fill=green!30] (0.00,-0.79) rectangle (0.97,-0.41);
-  \node[anchor=west,fill=white,inner sep=1.5pt] at (1.05,-0.60) {510~ms, 20 bytes};
+  \node[anchor=west,fill=white,inner sep=1.5pt] at (2.05,-0.60) {507~ms, 20 bytes};
   \node[anchor=east] at (-0.15,-1.20) {\texttt{DRIP}};
   \draw[fill=green!30] (0.00,-1.39) rectangle (7.80,-1.01);
-  \node[anchor=west,fill=white,inner sep=1.5pt] at (7.88,-1.20) {4094~ms, 20 bytes};
+  \node[anchor=west,fill=white,inner sep=1.5pt] at (7.88,-1.20) {4083~ms, 20 bytes};
   \node[anchor=east] at (-0.15,-1.80) {\texttt{SILENT}};
   \draw[fill=red!30] (0.00,-1.99) rectangle (1.91,-1.61);
-  \node[anchor=west,fill=white,inner sep=1.5pt] at (1.99,-1.80) {1001~ms, read timed out};
+  \node[anchor=west,fill=white,inner sep=1.5pt] at (2.05,-1.80) {1004~ms, read timed out};
   \node[anchor=east] at (-0.15,-2.40) {\texttt{CUT}};
   \draw[fill=red!30] (0.00,-2.59) rectangle (0.05,-2.21);
-  \node[anchor=west,fill=white,inner sep=1.5pt] at (0.13,-2.40) {3~ms, end of stream};
+  \node[anchor=west,fill=white,inner sep=1.5pt] at (2.05,-2.40) {3~ms, end of stream};
   \node[anchor=east] at (-0.15,-3.00) {\texttt{RESET}};
   \draw[fill=red!30] (0.00,-3.19) rectangle (0.05,-2.81);
-  \node[anchor=west,fill=white,inner sep=1.5pt] at (0.13,-3.00) {1~ms, connection reset};
+  \node[anchor=west,fill=white,inner sep=1.5pt] at (2.05,-3.00) {1~ms, connection reset};
 \end{tikzpicture}
 \end{figure}
 
@@ -2761,7 +2786,7 @@ Now the detective work begins. Listing~\ref{lst:ch9-dumplock} shows \texttt{orde
 
 \begin{enumerate}
     \item \texttt{order-2} is \texttt{BLOCKED}. It waits for the object with the address \texttt{0x...31061a080}.
-    \item Search the file for this address. There is exactly one line with \texttt{locked} and the same address. It belongs to \texttt{order-1}. So \texttt{order-1} has the key to the room.
+    \item Search the file for this address, and look for the word \texttt{locked}. In this dump, only \texttt{order-1} has such a line. So \texttt{order-1} has the key to the room.
     \item What does \texttt{order-1} do with it? Read its trace from top to bottom, down to the first line of your own code: it is in \texttt{askPrice}, and it reads from a socket.
     \item So the locks are not the problem. The problem is a server that does not answer, and a lock that is held during the call (Figure~\ref{fig:ch9-dumpchain}).
 \end{enumerate}
@@ -2789,11 +2814,11 @@ This is the most important rule for reading dumps. \textbf{Do not look at the th
 
 Two details help here. The dump prints the class of the lock. The program uses small classes of its own, such as \texttt{Stock}, and that is why the dump says \texttt{HungShop\$Stock} and not \texttt{java.lang.Object}. And the line number of a blocked thread can be the line \emph{after} the word \texttt{synchronized}: here it is 56, and the word is in line 55.
 
-One line can confuse you. A thread that has called \texttt{wait()} shows both \texttt{waiting on <x>} and \texttt{locked <x>}, with the same address. It has \emph{not} got the lock: \texttt{wait()} gives it back until the thread is woken up. The thread \texttt{Finalizer}, which is in every dump, is an example.
+One line can confuse you. A thread that has called \texttt{wait()} shows both \texttt{waiting on <x>} and \texttt{locked <x>}, with the same address. It has \emph{not} got the lock: \texttt{wait()} gives it back until the thread is woken up. So a second thread may show \texttt{locked <x>} at the same time, and that one is the real owner. The thread \texttt{Finalizer}, which is in every dump, is an example.
 
 \subsection{A Deadlock}
 
-At the end of the file, the \gls{jvm} has already done the work for us:
+At the end of the file, the \gls{jvm} has already done the work for us (Listing~\ref{lst:ch9-dumpdead}).
 
 \begin{listing}[H]
 \caption{The report at the end of the dump (long lines are broken)}
@@ -2859,7 +2884,7 @@ The \gls{jvm} finds circles of \texttt{synchronized}, and also circles of \textt
 
 \subsection{Busy or Asleep?}
 
-\texttt{order-1} and \texttt{report} are both \texttt{RUNNABLE}. One of them sleeps, the other one keeps a processor busy. One dump cannot tell you which. Two dumps can:
+\texttt{order-1} and \texttt{report} are both \texttt{RUNNABLE}. One of them sleeps, the other one keeps a processor busy. One dump cannot tell you which. Two dumps can, and Listing~\ref{lst:ch9-dumpcpu} has three.
 
 \begin{listing}[H]
 \caption{The same thread in three dumps}
@@ -2957,7 +2982,7 @@ The opposite is a warning. If \emph{no} worker of a pool is idle, then the pool 
 
 \subsection{Let a Program Read It}
 
-The steps so far are so simple that a program can do them. Listing~\ref{lst:ch9-dumpreader} needs less than 70~lines and no library. It reads two dumps.
+The steps so far are so simple that a program can do them. Listing~\ref{lst:ch9-dumpreader} needs about 70~lines and no library. It reads two dumps.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{A small reader for thread dumps}
@@ -2991,7 +3016,9 @@ public class DumpReader {
         after.forEach((name, text) -> {
             Matcher m = HOLDS.matcher(text);
             while (m.find()) {
-                owner.put(m.group(1), name);
+                if (!givenBack(text, m.group(1))) {
+                    owner.put(m.group(1), name);
+                }
             }
         });
 
@@ -3016,6 +3043,12 @@ public class DumpReader {
         return result;
     }
 
+    /** A thread in wait() still shows "locked", but it has given the lock back. */
+    static boolean givenBack(String text, String lock) {
+        return text.contains("- waiting on <" + lock)
+                || text.contains("- waiting to re-lock in wait() <" + lock);
+    }
+
     static double cpu(String text) {
         Matcher m = HEAD.matcher(text);
         return m.find() ? Double.parseDouble(m.group(2)) : 0;
@@ -3030,7 +3063,7 @@ public class DumpReader {
 
 \begin{enumerate}
     \item \texttt{threads} cuts the file at the empty lines. It keeps only blocks that have a line from our own package.
-    \item The first loop remembers who has which lock: from the address to the name of the thread.
+    \item The first loop remembers who has which lock: from the address to the name of the thread. It leaves out the locks that a thread has given back with \texttt{wait()}.
     \item The second loop prints a line for each thread: the state, the processor time \emph{between} the two dumps, and the first line of our own code. If the thread waits for a lock, the owner comes last.
 \end{enumerate}
 
@@ -3049,7 +3082,7 @@ mailer   WAITING       cpu +    0 ms  HungShop.lambda$main$5(HungShop.java:35)
 \end{minted}
 \end{listing}
 
-The 516~lines of two files have become eight. Read the arrows: \texttt{order-2} and \texttt{order-3} point to \texttt{order-1}, which has no arrow. That is the end of the chain. \texttt{refund} and \texttt{invoice} point to each other. That is the circle. And \texttt{report} is the only thread that works.
+The 516~lines of two files have become eight (Listing~\ref{lst:ch9-dumpreader-output}). Read the arrows: \texttt{order-2} and \texttt{order-3} point to \texttt{order-1}, which has no arrow. That is the end of the chain. \texttt{refund} and \texttt{invoice} point to each other. That is the circle. And \texttt{report} is the only thread that works.
 
 \subsection{Do Not Forget the Virtual Threads}
 
@@ -3283,7 +3316,7 @@ final class SickServer implements AutoCloseable {
     private void work() {
         while (!listener.isClosed()) {
             try (Socket s = listener.accept()) {
-                s.setSoTimeout(timeout);         // 0 means: wait forever
+                s.setSoTimeout(timeout);         // 0 means: wait for ever
                 for (int b; (b = s.getInputStream().read()) >= 0; ) {
                     s.getOutputStream().write(b);
                 }
@@ -3453,7 +3486,7 @@ Follow the first half of Listing~\ref{lst:ch9-investigation-output} like a detec
 
 Why did a restart help? It closed the four silent connections. And why did it take hours? Because a silent client is rare: a laptop that was closed, or a cable that was pulled. Every one of them takes one worker away, and the fourth one takes the last.
 
-The proof is a step that people like to skip. Only if the change makes the symptom go away, \emph{and} you can explain why, have you found the cause. Look also at what is still not good. The good client had to wait for a whole second until a worker was free. A virtual thread for each connection (Chapter~\ref{sec:ch6-cs}) solves this better than a short timeout.
+The proof is a step that people like to skip. Only if the change makes the symptom go away, \emph{and} you can explain why, have you found the cause. Look also at what is still not good. The good client had to wait for a whole second until a worker was free. A virtual thread for each connection (Chapter~\ref{sec:ch6-cs}) solves this better than a short timeout: a silent client then holds only its own thread. But keep a longer time limit as well. Otherwise the silent connections pile up until no descriptors are left.
 
 \section{Security: The Tools Work for Attackers Too}
 \label{sec:ch9-security}
@@ -3667,7 +3700,7 @@ It happened yesterday & Logs with identifiers & A better log for next time \\ \h
 
 \begin{itemize}
     \item Ask first how far a request got. Each step rules out the steps before it.
-    \item The time of an error says as much as its text. A quick error means that somebody answered.
+    \item The time of an error says as much as its text. A quick error usually means that somebody answered, or that your own kernel knew no way.
     \item \texttt{read} returns $-1$ at the end, without an exception. A broken pipe is reported one message too late.
     \item \texttt{Recv-Q} shows a program that does not read. Many connections in \texttt{CLOSE\_WAIT} show a program that does not close.
     \item A wiretap shows what was really sent. The first strange message counts, not the first exception.
@@ -3728,4 +3761,4 @@ It happened yesterday & Logs with identifiers & A better log for next time \\ \h
     \item Capture one connection with \texttt{tcpdump} and find the three packets of the handshake.
 \end{itemize}
 
-The videos and the labs were found and listed, but not watched or done. The programs were run on macOS. The Linux examples of Section~\ref{sec:ch9-commands} and the captures of Section~\ref{sec:ch9-capture} were made in a Linux container.
+The programs were run on macOS. The Linux examples of Section~\ref{sec:ch9-commands} and the captures of Section~\ref{sec:ch9-capture} were made in a Linux container.

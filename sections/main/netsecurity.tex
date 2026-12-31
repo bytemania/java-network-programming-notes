@@ -592,7 +592,113 @@ an alarm after 1 second: the customer is served after 885 ms
 \end{minted}
 \end{listing}
 
-Without the alarm, twenty connections that send almost nothing close the shop (Listing~\ref{lst:ch12-slowattack-output}). With it, the attackers are out after one second, and the customer is served. The attacker can come back, of course. So each address or each customer also needs its own limit; Section~\ref{sec:ch8-server} builds it.
+Without the alarm, twenty connections that send almost nothing close the shop (Listing~\ref{lst:ch12-slowattack-output}). With it, the attackers are out after one second, and the customer is served. The attacker can come back, of course. So there is a third limit. If only the total is limited, one attacker can take all places, again and again. So each client gets only a few of them (Figure~\ref{fig:ch12-places}).
+
+\begin{figure}[H]
+\caption{Twenty places, an attacker (red) and ten customers (green)}
+\label{fig:ch12-places}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east] at (-0.15,0) {only a total limit};
+  \foreach \i in {0,...,19} \draw[fill=red!35] (0.42*\i,-0.19) rectangle (0.42*\i+0.36,0.19);
+  \node[anchor=west,text=red!70!black] at (8.5,0) {full: no customer gets in};
+  \node[anchor=east] at (-0.15,-0.80) {also 4 for each client};
+  \foreach \i in {0,...,3} \draw[fill=red!35] (0.42*\i,-0.99) rectangle (0.42*\i+0.36,-0.61);
+  \foreach \i in {4,...,13} \draw[fill=green!30] (0.42*\i,-0.99) rectangle (0.42*\i+0.36,-0.61);
+  \foreach \i in {14,...,19} \draw[gray] (0.42*\i,-0.99) rectangle (0.42*\i+0.36,-0.61);
+  \node[anchor=west,text=green!45!black] at (8.5,-0.80) {all ten are served};
+\end{tikzpicture}
+\end{figure}
+
+Listing~\ref{lst:ch12-places} counts both. The name of a client is the one of Section~\ref{sec:ch8-security}: the whole address with \gls{ip} version~4, and the \texttt{/64} network with version~6. In the test, the attacker has 100 addresses in the same network.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A limit for all clients, and one for each client}
+\label{lst:ch12-places}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.net.InetAddress;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.Map;
+
+/** A number of places, and only a few of them for each client. */
+final class Places {
+
+    private final int total, each;
+    private final Map<String, Integer> taken = new HashMap<>();
+    private int open;
+
+    Places(int total, int each) {
+        this.total = total;
+        this.each = each;
+    }
+
+    /** Takes a place, or says no. Never waits. */
+    synchronized boolean enter(String client) {
+        int mine = taken.getOrDefault(client, 0);
+        if (open == total || mine == each) {
+            return false;
+        }
+        taken.put(client, mine + 1);
+        open++;
+        return true;
+    }
+
+    synchronized void leave(String client) {
+        int mine = taken.remove(client);
+        if (mine > 1) {
+            taken.put(client, mine - 1);
+        }
+        open--;
+    }
+
+    /** The IPv4 address, or the first 64 bits of the IPv6 address. */
+    static String name(InetAddress address) {
+        byte[] b = address.getAddress();
+        return HexFormat.of().formatHex(b, 0, b.length == 4 ? 4 : 8);
+    }
+
+    public static void main(String[] args) {
+        for (int each : new int[] {20, 4}) {
+            Places places = new Places(20, each);
+            int attacker = come(places, "2001:db8:1:2::", 100);
+            int customers = come(places, "192.0.2.", 10);
+            System.out.printf("%2d places for each client: the attacker has %2d, "
+                    + "%2d of 10 customers get in%n", each, attacker, customers);
+        }
+    }
+
+    /** Connects from many addresses that begin alike; returns how many get in. */
+    static int come(Places places, String network, int addresses) {
+        int in = 0;
+        for (int i = 1; i <= addresses; i++) {
+            if (places.enter(name(InetAddress.ofLiteral(network + i)))) {
+                in++;
+            }
+        }
+        return in;
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of Places (Java 25.0.5.1)}
+\label{lst:ch12-places-output}
+\begin{minted}[linenos=false]{text}
+20 places for each client: the attacker has 20,  0 of 10 customers get in
+ 4 places for each client: the attacker has  4, 10 of 10 customers get in
+\end{minted}
+\end{listing}
+
+\begin{enumerate}
+    \item \texttt{enter} looks at both limits. The map has only clients that hold a place now, so it cannot grow without end.
+    \item \texttt{leave} gives the place back, and removes the client with its last one.
+    \item The attacker has 100 addresses, but only one network, and so only one name (Listing~\ref{lst:ch12-places-output}).
+\end{enumerate}
+
+To use it in \texttt{GuardedServer}, replace the semaphore: \texttt{enter} instead of \texttt{tryAcquire}, and \texttt{leave} instead of \texttt{release}. Be generous before the login, because many honest people can share one address behind a \gls{nat}. After the login, count by account. An attacker with many real networks still gets many places, so the alarm clock stays necessary.
 
 Table~\ref{tab:ch12-limits} collects the limits that a server needs. They must hold together, for the whole connection: a maximum for one frame does not help if a client may send a million of them.
 
@@ -604,7 +710,7 @@ Table~\ref{tab:ch12-limits} collects the limits that a server needs. They must h
 \hline
 \textbf{Limit} & \textbf{Against} & \textbf{Where} \\ \hline\hline
 Connections in total & no descriptors, no memory & \texttt{GuardedServer} \\ \hline
-Connections for each address or customer & one client with all the places & Section~\ref{sec:ch8-server} \\ \hline
+Connections for each address or customer & one client with all the places & \texttt{Places} (Listing~\ref{lst:ch12-places}) \\ \hline
 Time until the login is complete & slow strangers & \texttt{GuardedServer} \\ \hline
 Time for one message & slow customers & Sections~\ref{sec:ch3-timeouts}, \ref{sec:ch5-nio} \\ \hline
 Size of a message, before memory is reserved & a length of 2~GB & \texttt{Frames} (Listing~\ref{lst:ch12-frames}) \\ \hline
@@ -3792,5 +3898,3 @@ JDK or \gls{bc} & the \gls{jdk} if it has the algorithm and is fast enough; \gls
     \item Continue a cut file: send the size of the \texttt{.part} file through the channel, and compare the hash of the whole file at the end.
     \item Use \gls{bc} for Ed25519 in \texttt{Identity}, and run \texttt{HandshakeCost} again.
 \end{itemize}
-
-The pages of the IACR and of No Starch Press refuse programs, so they were only found through a search. The videos and courses were found and listed, but not watched or done.
