@@ -387,6 +387,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.LockSupport;
 
 /** A blocking server. The executor decides which thread serves a connection. */
 public class SyncServer {
@@ -423,8 +424,8 @@ public class SyncServer {
                 } catch (RejectedExecutionException e) {
                     refuse(s);
                 }
-            } catch (IOException e) {
-                // the listener was closed, or one accept failed
+            } catch (IOException e) {        // closed, or no descriptor is free
+                LockSupport.parkNanos(100_000_000);
             }
         }
     }
@@ -489,6 +490,8 @@ public class SyncServer {
     }
 }
 \end{minted}
+
+When \texttt{accept} fails, usually because no descriptor is free, the server waits for 100~ms and goes on. So one bad moment does not end it.
 
 To stay short, this server leaves out two deadlines. \texttt{setSoTimeout} limits each single \texttt{read}. With an idle limit of 600~ms, a client that sends one byte every 400~ms is never idle, and it keeps its thread. And a client that does not read its answers can hold the thread in \texttt{write}. \texttt{VirtualFrameServer} (Listing~\ref{lst:ch5-vt}) shows both deadlines. Add them to every server that strangers can reach.
 
@@ -2144,7 +2147,7 @@ final class FrameConnection implements EventLoop.Handler {
 }
 \end{minted}
 
-With these two, the server is short (Listing~\ref{lst:ch6-asyncserver}). Follow one request through it. \texttt{frame} is called in the loop and hands the work to the pool. A worker runs \texttt{Service.answer}, which may block. \texttt{c.loop.execute} brings the answer back into the loop, and only there is the connection touched again. If the pool rejects the task, the client gets \texttt{BUSY} immediately. So does a new client when there are already as many connections as buffers. \texttt{check} looks at each connection at least once a second and closes those that are idle, or late with a frame.
+With these two, the server is short (Listing~\ref{lst:ch6-asyncserver}). Follow one request through it. \texttt{frame} is called in the loop and hands the work to the pool. A worker runs \texttt{Service.answer}, which may block. \texttt{c.loop.execute} brings the answer back into the loop, and only there is the connection touched again. If the pool rejects the task, the client gets \texttt{BUSY} immediately. So does a new client when there are already as many connections as buffers. \texttt{check} looks at each connection at least once a second and closes those that are idle, or late with a frame. If \texttt{accept} fails because no descriptor is free, \texttt{next} stops listening for 100~ms. Otherwise the first loop would spin on Linux (Section~\ref{sec:ch5-security}).
 
 \Needspace{12\baselineskip}
 \captionof{listing}{The asynchronous server}
@@ -2208,7 +2211,7 @@ public class AsyncServer {
         @Override
         public void ready(SelectionKey key) throws IOException {
             SocketChannel ch;
-            while ((ch = listener.accept()) != null) {
+            while ((ch = next(key)) != null) {
                 if (clients.incrementAndGet() > MAX_CLIENTS) {
                     clients.decrementAndGet();
                     refuse(ch);
@@ -2217,6 +2220,21 @@ public class AsyncServer {
                 SocketChannel channel = ch;
                 EventLoop loop = loops[accepted.getAndIncrement() % loops.length];
                 loop.execute(() -> new Session(loop, channel));
+            }
+        }
+
+        /** The next client, or null. Without a free descriptor, the door closes. */
+        private SocketChannel next(SelectionKey door) {
+            try {
+                return listener.accept();
+            } catch (IOException e) {
+                door.interestOps(0);
+                loops[0].after(100, () -> {
+                    if (door.isValid()) {            // the server may have stopped
+                        door.interestOps(SelectionKey.OP_ACCEPT);
+                    }
+                });
+                return null;
             }
         }
 

@@ -323,7 +323,7 @@ How it works:
     \item If something goes wrong, the server closes this one client and never the listener. A client can be gone before the server has even looked at it. If you close the wrong channel then, one such client stops the server for all the others.
 \end{enumerate}
 
-The server is so short because it leaves things out. A message of 8 bytes always fits into the send buffer of a client that reads its answers. A client that does not read is simply disconnected. Section~\ref{sec:ch5-partial} shows how a real server handles partial writes.
+The server is so short because it leaves things out. A message of 8 bytes always fits into the send buffer of a client that reads its answers. A client that does not read is simply disconnected. Section~\ref{sec:ch5-partial} shows how a real server handles partial writes. And without a free descriptor, loop~0 spins on Linux. \texttt{FrameServer} shows the cure (Section~\ref{sec:ch5-security}).
 
 \section{Ten Thousand Connections}
 \label{sec:ch7-idle}

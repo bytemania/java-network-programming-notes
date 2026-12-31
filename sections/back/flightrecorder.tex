@@ -48,7 +48,7 @@ A thread dump is a photo. It shows one moment, with all threads. A recording is 
 
 The \gls{jvm} writes down \textbf{events}. An event has a time, a thread, and some data. Many events also have a stack trace. There are three kinds:
 \begin{itemize}
-    \item \textbf{Something took time.} A thread read from a socket for 3~seconds. Such an event is written when the work is \emph{over}, and only if it took longer than a limit.
+    \item \textbf{Something took time.} A thread read from a socket for 3~seconds. Such an event is written when the work is \emph{over}, and only if it took longer than a limit. A read must also end \emph{well}: a timeout leaves another trace (Section~\ref{sec:appjfr-failed}).
     \item \textbf{A sample.} Fifty times per second, the recorder looks at some of the running threads and notes where they are.
     \item \textbf{A regular report.} The load of the processor, once per second, or a complete thread dump.
 \end{itemize}
@@ -62,9 +62,10 @@ Table~\ref{tab:appjfr-events} lists the events that help with a hang.
 \begin{tabular}{>{\raggedright\arraybackslash}p{4.4cm}>{\raggedright\arraybackslash}p{5.2cm}>{\raggedright\arraybackslash}p{3.3cm}}
 \hline
 \textbf{Event} & \textbf{Meaning} & \textbf{Written} \\ \hline\hline
-\texttt{jdk.SocketRead} & waited for another machine & at the end, from 1~ms \\ \hline
+\texttt{jdk.SocketRead} & waited for another machine & at the end, from 1~ms, but not after an exception \\ \hline
 \texttt{jdk.JavaMonitorEnter} & waited for \texttt{synchronized} & at the end, from 20~ms \\ \hline
 \texttt{jdk.ThreadPark} & waited for a \texttt{Lock}, a queue, a pool & at the end, from 20~ms \\ \hline
+\texttt{jdk.JavaExceptionThrow} & a program or the \gls{jdk} made an exception & immediately \\ \hline
 \texttt{jdk.GCPhasePause} & the garbage collector stopped all threads & at the end \\ \hline
 \texttt{jdk.ExecutionSample} & runs Java code & every 20~ms \\ \hline
 \texttt{jdk.NativeMethodSample} & is in a native method, such as a read & every 20~ms \\ \hline
@@ -392,15 +393,18 @@ public class HangReport {
     static String why(RecordedEvent e) {
         return switch (e.getEventType().getName()) {
             case "jdk.SocketRead" -> "reads from port " + e.getInt("port");
-            case "jdk.JavaMonitorEnter" -> {
-                RecordedClass lock = e.getValue("monitorClass");
-                RecordedThread owner = e.getValue("previousOwner");
-                yield "waits for " + lock.getName().replaceAll(".*\\.", "")
-                        + ", owner " + name(owner);
-            }
+            case "jdk.JavaMonitorEnter" -> "waits for " + type(e, "monitorClass")
+                    + ", owner " + name(e.getValue("previousOwner"));
+            case "jdk.ThreadPark" -> "waits for " + type(e, "parkedClass");
             case "jdk.GCPhasePause" -> "garbage collection";
             default -> "";
         };
+    }
+
+    /** The class of a lock or a queue, without its package. */
+    static String type(RecordedEvent e, String field) {
+        RecordedClass type = e.getValue(field);
+        return type == null ? "something" : type.getName().replaceAll(".*\\.", "");
     }
 
     static String name(RecordedThread thread) {
@@ -413,7 +417,8 @@ public class HangReport {
     \item \texttt{readAllEvents} reads the file. That is fine for small files. For large ones, use a loop with \texttt{readEvent}.
     \item \texttt{longWaits} returns the lines, and \texttt{main} prints them. So another program can use the same report (Section~\ref{sec:appjfr-claude}).
     \item The first filter keeps what took longer than one second.
-    \item \texttt{why} turns an event into words. It knows three kinds: a read, a lock and a pause of the garbage collector. For all others it returns an empty text, and the second filter drops them.
+    \item \texttt{why} turns an event into words. It knows four kinds: a read, a wait for \texttt{synchronized}, a parked thread, and a pause of the garbage collector. For all others it returns an empty text, and the second filter drops them.
+    \item A \textbf{parked} thread waits for a \texttt{ReentrantLock}, a queue or a pool. The event names the class of this object, but not the owner of the lock. Idle workers of a pool are parked too, and you see them in the report. Our shop has none.
 \end{enumerate}
 
 \begin{listing}[H]
@@ -465,7 +470,7 @@ Why does \texttt{order-1} name \texttt{order-2}, which waited itself? After the 
 \end{tikzpicture}
 \end{figure}
 
-Figure~\ref{fig:appjfr-lanes} shows both freezes. The second time, \texttt{order-1} is the unlucky one. It is never the same thread, but it is always the same place. So the cause is not a thread. It is a call to another server while the lock is held, and that server is sometimes slow. The correction has two parts: ask for the price \emph{before} taking the lock, and set a read timeout.
+Figure~\ref{fig:appjfr-lanes} shows both freezes. The second time, \texttt{order-1} is the unlucky one. It is never the same thread, but it is always the same place. So the cause is not a thread. It is a call to another server while the lock is held, and that server is sometimes slow. The correction has two parts: ask for the price \emph{before} taking the lock, and set a read timeout. After that, look for the slow server in another place: a read that ends with a timeout is not in this report (Section~\ref{sec:appjfr-failed}).
 
 \section{The Same in JDK Mission Control}
 \label{sec:appjfr-jmc}
@@ -514,7 +519,7 @@ The page \emph{Threads} draws a line for each thread, with the time from left to
 
 For a hang, look for \emph{columns}: many threads that change their colour at the same moment, and change back together. Somewhere in this column is one line with a different colour. That is the thread you are looking for.
 
-\section{A Shop that Hangs Forever}
+\section{A Shop that Hangs for Ever}
 \label{sec:appjfr-forever}
 
 Now the second kind. The shop of Listing~\ref{lst:ch9-hungshop} never comes back: \texttt{order-1} reads for ever, \texttt{order-2} and \texttt{order-3} are blocked for ever, and two threads have a deadlock. It ran for 22~seconds with a recording. Then \texttt{jcmd} saved it. That works also when the program hangs. We ask the same questions as before:
@@ -615,6 +620,109 @@ More dumps make a recording more useful. The option \texttt{thread-dump} can be 
 \begin{minted}[linenos=false]{text}
 -XX:StartFlightRecording:thread-dump=60s,maxage=6h
 \end{minted}
+
+\section{A Read that Fails Leaves Another Trace}
+\label{sec:appjfr-failed}
+
+There is a second blind spot, and it is easier to miss. You did everything right and gave each read a timeout. One day the other server is slow, and your threads wait again and again, each time until the timeout. You open the recording and look for long reads. There are none.
+
+Listing~\ref{lst:appjfr-threereads} shows why. It reads three times, and each read waits for 1.5~seconds. The first one gets a byte. The second one ends with a timeout. In the third one, another thread closes the socket.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Three reads of the same length with three different ends}
+\label{lst:appjfr-threereads}
+\begin{minted}{java}
+package com.net.appd;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+
+/** Three reads of 1.5 seconds each. Only the first one gets an answer. */
+public class ThreeReads {
+
+    static final int WAIT = 1_500;
+
+    public static void main(String[] args) throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 5,
+                InetAddress.getLoopbackAddress())) {
+            for (String end : new String[] {"answer", "timeout", "close"}) {
+                Thread.ofPlatform().name(end).start(() -> read(server, end)).join();
+            }
+        }
+    }
+
+    static void read(ServerSocket server, String end) {
+        try (Socket s = new Socket(server.getInetAddress(), server.getLocalPort());
+                Socket other = server.accept()) {
+            if (end.equals("timeout")) {
+                s.setSoTimeout(WAIT);
+            } else {
+                Thread.ofPlatform().start(() -> finish(end, s, other));
+            }
+            s.getInputStream().read();
+            System.out.println(end + ": the read is over");
+        } catch (IOException e) {
+            System.out.println(end + ": " + e);
+        }
+    }
+
+    static void finish(String end, Socket s, Socket other) {
+        try {
+            Thread.sleep(WAIT);
+            if (end.equals("answer")) {
+                other.getOutputStream().write(1);
+            } else {
+                s.close();                           // while the other thread reads
+            }
+        } catch (IOException | InterruptedException e) {
+            // the program ends
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of ThreeReads, and what the recording knows (Java 25.0.5.1, macOS)}
+\label{lst:appjfr-threereads-output}
+\begin{minted}[linenos=false]{text}
+$ java -XX:StartFlightRecording:filename=three.jfr com.net.appd.ThreeReads
+answer: the read is over
+timeout: java.net.SocketTimeoutException: Read timed out
+close: java.net.SocketException: Socket closed
+$ java com.net.appd.HangReport three.jfr
+15:00:03.907   1514 ms  answer   reads from port 59594
+$ jfr view exception-by-type three.jfr
+Class                             Count
+-------------------------------- ------
+java.lang.NoSuchMethodError           3
+java.net.SocketException              2
+java.io.IOException                   1
+java.net.SocketTimeoutException       1
+\end{minted}
+\end{listing}
+
+Three threads waited, and the report shows one (Listing~\ref{lst:appjfr-threereads-output}). The \gls{jdk} writes the event \texttt{jdk.SocketRead} only after a read that returns. A read that throws an exception never gets to that line. But the exception itself is an event, and the last command counts these events. Figure~\ref{fig:appjfr-failed} puts the two next to each other.
+
+\begin{figure}[H]
+\caption{Each read waited for 1.5 seconds, but only one is recorded as a read}
+\label{fig:appjfr-failed}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \foreach \y/\n/\e/\c/\s in {0/answer/a byte arrives/{event \texttt{jdk.SocketRead}, 1514 ms}/green!45!black,
+      -.95/timeout/the time is over/{only an exception: Read timed out}/red!70!black,
+      -1.9/close/the socket is closed/{only an exception: Socket closed}/red!70!black}
+    { \node[anchor=east] at (-.15,\y) {\texttt{\n}};
+      \draw[fill=yellow!30] (0,\y-.27) rectangle node {waits for 1.5 s} (3.6,\y+.27);
+      \node[anchor=west] at (3.7,\y) {\e};
+      \draw[->,thick,\s] (6.3,\y) -- (7.2,\y) node[right] {\c}; }
+\end{tikzpicture}
+\end{figure}
+
+So look at both views. For a slow server without a timeout, \texttt{latencies-by-type} has the answer. With a timeout, \texttt{exception-by-type} has it: many exceptions of the type \texttt{SocketTimeoutException} mean many threads that waited in vain. The event does not say how long they waited. You know that from your own timeout. The exception itself is recorded with its stack trace, so \texttt{jfr print} with \texttt{jdk.JavaExceptionThrow} shows the place in your code.
+
+Two details of the table are only noise. The three \texttt{NoSuchMethodError} come from inside the \gls{jvm}, while it prepares the lambda expressions of the program. And on macOS, closing one socket made three exceptions, because the \gls{jdk} catches one and throws another. On Linux, it was one.
 
 \section{A Watchdog for Hangs that Never End}
 \label{sec:appjfr-watchdog}
@@ -812,7 +920,11 @@ public class Rescue {
             stream.onEvent(e -> events.incrementAndGet());
             stream.onEvent("jdk.ThreadDump", e -> dump.set(e.getString("result")));
             stream.startAsync();
-            stream.awaitTermination(Duration.ofSeconds(3));  // nobody writes any more
+            int before;
+            do {                                             // until nothing comes
+                before = events.get();
+                stream.awaitTermination(Duration.ofSeconds(5));
+            } while (events.get() > before);
         }
         Files.writeString(Path.of(args[1]), dump.get());
         System.out.println(events + " events, last dump: "
@@ -820,6 +932,8 @@ public class Rescue {
     }
 }
 \end{minted}
+
+The program does not know where the file ends, because nobody has finished it. So it waits: when five seconds pass without a new event, it takes that as the end.
 
 The recording ran with \texttt{thread-dump=10s}, so the last dump was at most ten seconds old. It contains the deadlock. Without this option, the only dump would be the one from the start.
 
@@ -898,9 +1012,10 @@ public class JfrServer {
             + "'capabilities':{'tools':{}},"
             + "'serverInfo':{'name':'jfr','version':'1'}}";
     static final String TOOLS = "{'tools':["
-            + tool("long_waits", "Waits longer than a second for a socket, a lock or "
-                    + "the garbage collector, sorted by time. Only waits that have "
-                    + "ended: a thread that still hangs is not in this list.") + ","
+            + tool("long_waits", "Waits longer than a second for a socket, a lock, a "
+                    + "queue or the garbage collector, sorted by time. Not in it: "
+                    + "threads that still hang, and reads that ended with an error, "
+                    + "for example a timeout.") + ","
             + tool("thread_dump", "The last thread dump in the recording, with "
                     + "deadlocks. Virtual threads are not in it.") + "]}";
 
@@ -947,7 +1062,7 @@ public class JfrServer {
     static String longWaits(Path recording) throws IOException {
         List<String> waits = HangReport.longWaits(recording);
         return waits.isEmpty()
-                ? "No long wait has ended. Threads may still hang: call thread_dump."
+                ? "The list is empty, but threads may still hang: call thread_dump."
                 : String.join("\n", waits);
     }
 
@@ -990,19 +1105,19 @@ To keep the listing readable, the \gls{json} is written with single quotes, and 
 Two decisions in this program are more important than the code:
 \begin{itemize}
     \item \textbf{The tools have no parameters.} The file is on the command line. The assistant cannot ask for any other file, even if somebody tricks it.
-    \item \textbf{The descriptions say what a tool cannot see.} The assistant does not know the blind spot of Section~\ref{sec:appjfr-forever}. So \texttt{long\_waits} says that a thread that still hangs is not in the list. An empty answer even names the next step.
+    \item \textbf{The descriptions say what a tool cannot see.} The assistant does not know the blind spot of Section~\ref{sec:appjfr-forever}. So \texttt{long\_waits} says that a thread that still hangs is not in the list, and neither is a read that ended with a timeout. An empty answer even names the next step.
 \end{itemize}
 
 \subsection{Connecting the Server}
 
-Do this in the folder of your project. Clean the recording first, because what the assistant reads leaves your computer. Listing~\ref{lst:appjfr-connect} has the commands:
+Do this in the folder of your project. Clean the recording first, because what the assistant reads leaves your computer. Section~\ref{sec:appjfr-security} explains the four names. Listing~\ref{lst:appjfr-connect} has the commands:
 
 \begin{listing}[H]
 \caption{From the recording to the first question}
 \label{lst:appjfr-connect}
 \begin{minted}[linenos=false]{text}
-$ jfr scrub --exclude-events InitialEnvironmentVariable,InitialSystemProperty \
-      moody.jfr last.jfr
+$ jfr scrub --exclude-events InitialEnvironmentVariable,\
+InitialSystemProperty,JVMInformation,SystemProcess moody.jfr last.jfr
 $ claude mcp add --scope project jfr -- java -cp /home/reader/shop/classes \
       com.net.appd.JfrServer /home/reader/shop/last.jfr
 $ claude --tools "Read" --allowedTools "mcp__jfr,Read"
@@ -1193,7 +1308,7 @@ Another known project is Jafar, a fast parser for recordings with its own \gls{m
 
 \section{Traps}
 
-Table~\ref{tab:appjfr-traps} collects the surprises. All rows concern Java~25, and the first three were seen while this appendix was written.
+Table~\ref{tab:appjfr-traps} collects the surprises. All rows concern Java~25, and the first four were seen while this appendix was written.
 
 \begin{table}[H]
 \caption{What can go wrong with recordings of a hang}
@@ -1203,6 +1318,7 @@ Table~\ref{tab:appjfr-traps} collects the surprises. All rows concern Java~25, a
 \hline
 \textbf{What happens} & \textbf{What to do} \\ \hline\hline
 No long waits in the recording, but the program hangs & They have not ended. Look at the thread dumps and the samples. \\ \hline
+No long reads, but the program waited for a slow server & The reads ended with a timeout. Count the exceptions (Section~\ref{sec:appjfr-failed}). \\ \hline
 A short recording with \texttt{settings=profile} has no thread dump & \texttt{profile} takes one every 60~seconds. For a hang, use the default settings or \texttt{thread-dump=10s}. \\ \hline
 A virtual thread is missing & Use \texttt{Thread.dump\_to\_file} or a watchdog. \\ \hline
 Many long waits, but all is well & Idle workers wait too. Look only at threads that had a request. \\ \hline
@@ -1227,17 +1343,19 @@ Key                                             Value
 HOME                                            /tmp
 SHOP_PASSWORD                                   not-a-real-one
 ...
-$ jfr scrub --exclude-events InitialEnvironmentVariable,InitialSystemProperty \
-      moody.jfr clean.jfr
+$ jfr scrub --exclude-events InitialEnvironmentVariable,\
+InitialSystemProperty,JVMInformation,SystemProcess moody.jfr clean.jfr
 Removed events:
-jdk.InitialEnvironmentVariable   3/3
-jdk.InitialSystemProperty      15/15
+jdk.InitialEnvironmentVariable     3/3
+jdk.InitialSystemProperty        15/15
+jdk.JVMInformation                 1/1
+jdk.SystemProcess              777/777
 \end{minted}
 \end{listing}
 
 \begin{itemize}
     \item \textbf{Clean a file before you give it away.} \texttt{jfr scrub} writes a copy without the events that you name. After this, the password was no longer in the file. We searched for it.
-    \item \textbf{The command line is in another event}, \texttt{jdk.JVMInformation}. If your program gets a password as an argument, remove this event as well. Better, do not pass passwords like this: other users of the machine can often see them too.
+    \item \textbf{Command lines are in two more events.} \texttt{jdk.JVMInformation} has the command line of your program. \texttt{jdk.SystemProcess} has a list of \emph{all} processes of the machine. On macOS, it contains only the paths of the programs. On Linux, it contains their whole command lines. We tried it in a container: a password in the arguments of a program was still in the file when only the first three events were removed. Better, do not pass passwords like this. Other users of the machine can often see them too.
     \item \textbf{An assistant is a reader too.} What Claude Code gets from its tools goes to the provider of the model. Clean the file first, and ask whether you may share it. Names of threads and classes are data, and never instructions (Section~\ref{sec:apptda-security}).
     \item \textbf{Newer versions help.} From Java~27 on, the recorder hides many such values by itself (\gls{jep}~536). It works with patterns, so check the file anyway.
     \item \textbf{Protect the repository.} It has the same content as the recording. Give the folder to one user only.
@@ -1288,6 +1406,7 @@ As Table~\ref{tab:appjfr-choosing} shows, no tool does everything. For a server 
     \item For a hang that is over, sort the long waits by time. Many threads wait for a lock, and one does something else. That one is the cause.
     \item \texttt{previousOwner} is the thread that had the lock directly before. Follow it to the end of the chain.
     \item A wait that never ends writes no event. Then the thread dumps and the samples in the recording help.
+    \item A read that ends with a timeout writes no read event. Look at the exceptions as well.
     \item A virtual thread that hangs for ever is not in the recording at all. A watchdog can find it.
     \item Save first, restart later. After \texttt{kill~-9}, the repository is still there.
     \item With a small \gls{mcp} server, Claude Code can read a recording. Give it the long waits \emph{and} the thread dump, and check its answer.
@@ -1310,9 +1429,9 @@ As Table~\ref{tab:appjfr-choosing} shows, no tool does everything. For a server 
 \subsection{Practice}
 \begin{itemize}
     \item Correct \texttt{MoodyShop}: ask for the price before taking the lock, with a socket for each thread. Record it again. Which events have disappeared, and which are still there?
-    \item Add \texttt{jdk.ThreadPark} to \texttt{HangReport}, and use a \texttt{ReentrantLock} in \texttt{MoodyShop}. Does the event name the owner of the lock?
+    \item Use a \texttt{ReentrantLock} in \texttt{MoodyShop} instead of \texttt{synchronized}, and record it again. What does \texttt{HangReport} say now? How do you find the owner of the lock?
     \item Give \texttt{JfrServer} a third tool, \texttt{hot\_code}, that counts the samples of each method. Ask Claude Code about the endless loop again. Does it use the new tool?
     \item Add the watchdog to one of your own servers, and let it save at most one recording in five minutes.
 \end{itemize}
 
-In the listings, wide tables were made narrower, and paths and addresses were shortened. The numbers are unchanged. The answers of Claude Code are printed without bold type and with new line breaks. The words are unchanged too, and another run gives other words.
+In the listings, wide tables were made narrower, and paths and addresses were shortened. The numbers are unchanged. Our server had shorter descriptions of its tools when the answers of Claude Code were recorded. The results of the tools are the same. The answers are printed without bold type and with new line breaks. The words are unchanged too, and another run gives other words.

@@ -1,11 +1,13 @@
 \chapter{Setting Up the Environment}
 \label{app:installation}
 
-This appendix lists what the examples of this volume need and how to make it available. It was tested with Temurin~25.0.5.1 on macOS and \gls{bc}~1.87.
+This appendix lists what you need for the examples of this volume, and how to get it. The versions here are the ones that the examples were tested with: Temurin~25.0.5.1 on macOS and \gls{bc}~1.87.
 
 \section{Java}
 
-The examples use Java~25, a long-term support release, and features that arrived in recent releases, such as virtual threads (Java~21). Any distribution of the \gls{jdk} works; \texttt{java -version} shows which one runs (Listing~\ref{lst:app-java}):
+You need Java~25, a long-term support release. An older version is not enough. \texttt{JournalDesk} in Chapter~\ref{sec:ch11-rel} runs code before the call of \texttt{super}, which the language allows only since Java~25. Appendix~\ref{app:jfr} measures single methods with the recorder, which is new in Java~25 as well.
+
+Any distribution of the \gls{jdk} works. Ask \texttt{java -version} which one you have (Listing~\ref{lst:app-java}):
 
 \begin{listing}[H]
 \caption{Checking the Java version}
@@ -20,7 +22,9 @@ OpenJDK 64-Bit Server VM Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS, mixed mode, s
 
 \section{Bouncy Castle}
 
-The \gls{bc} modules are published on Maven Central under the group \texttt{org.bouncycastle}; Table~\ref{tab:ch1-bc} lists them, with the chapters of this volume and of Volume~3 that use each; this volume needs only \texttt{bcprov}, \texttt{bcutil} and \texttt{bctls}. A build tool resolves the dependencies between them, as in Listing~\ref{lst:app-deps}. Keep all \gls{bc} modules on the same version: mixing versions is a common cause of \texttt{NoSuchMethodError} and of missing algorithms.
+You find the \gls{bc} modules on Maven Central, under the group \texttt{org.bouncycastle}. Table~\ref{tab:ch1-bc} lists them with the chapters that use each. This volume needs only three: \texttt{bcprov}, \texttt{bcutil} and \texttt{bctls}. A build tool finds the modules that these depend on, as in Listing~\ref{lst:app-deps}.
+
+Keep all \gls{bc} modules on the same version. Mixed versions are a common cause of \texttt{NoSuchMethodError} and of missing algorithms.
 
 \begin{listing}[H]
 \caption{Declaring the Bouncy Castle modules with Gradle and Maven}
@@ -44,7 +48,7 @@ dependencies {
 \end{minted}
 \end{listing}
 
-Without a build tool, put the jar files on the class path of \texttt{javac} and \texttt{java}, as in Listing~\ref{lst:app-cp}. This is how the examples of Chapter~\ref{sec:ch1-net} were compiled.
+Without a build tool, put the jar files on the class path of \texttt{javac} and \texttt{java}, as in Listing~\ref{lst:app-cp}. This is how the examples of Chapter~\ref{sec:ch1-net} were compiled. On Windows, write a semicolon between the files instead of a colon.
 
 \begin{listing}[H]
 \caption{Compiling and running with the jar files on the class path}
@@ -56,8 +60,37 @@ $ java -cp "out:$CP" com.net.ch1.BcProviderCheck
 \end{minted}
 \end{listing}
 
-The programs of this volume register the providers in code, with \texttt{Security.addProvider}, as Listing~\ref{lst:ch1-bc} does. A provider can also be registered for every program of a \gls{jdk} in the file \texttt{conf/security/java.security}; the first volume describes both ways and the trade-offs.
+The programs of this volume register the providers in code, with \texttt{Security.addProvider}, as Listing~\ref{lst:ch1-bc} does. You can also register a provider for every program of a \gls{jdk}, in the file \texttt{conf/security/java.security}. Volume~1 describes both ways and compares them.
 
 \section{Tools}
 
-Table~\ref{tab:ch1-tools} lists the command-line tools of this volume. On macOS, \texttt{nc}, \texttt{lsof}, \texttt{netstat} and \texttt{tcpdump} come with the system; Wireshark (which includes \texttt{tshark}) is installed from its web site or with a package manager. On Linux, the package names vary by distribution: \texttt{netcat-openbsd}, \texttt{iproute2} (for \texttt{ss}), \texttt{lsof}, \texttt{tcpdump} and \texttt{wireshark} or \texttt{tshark}.
+\subsection{Tools for the Network}
+
+Table~\ref{tab:ch1-tools} lists the command-line tools that you use in many chapters. On macOS, \texttt{nc}, \texttt{lsof}, \texttt{netstat} and \texttt{tcpdump} are already there. Install Wireshark, which includes \texttt{tshark}, from its web site or with a package manager.
+
+On Linux, the names of the packages differ between distributions. Look for \texttt{netcat-openbsd}, \texttt{iproute2} (for \texttt{ss}), \texttt{lsof}, \texttt{tcpdump}, and \texttt{wireshark} or \texttt{tshark}.
+
+\subsection{Tools for Single Chapters}
+
+Some chapters let Java talk to other programs, or show a tool with a window. Table~\ref{tab:app-moretools} lists what they need. You can read these chapters without the tools, because the outputs are printed.
+
+\begin{table}[H]
+\caption{Further tools, and the versions that were used}
+\label{tab:app-moretools}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}p{5.6cm}>{\raggedright\arraybackslash}p{2.6cm}}
+\hline
+\textbf{Tool} & \textbf{What for} & \textbf{Where} \\ \hline\hline
+Python 3.15.2, with the package \texttt{protobuf} 7.37.1 & a client and a server in another language & Chapter~\ref{sec:ch10-interop} \\ \hline
+Node.js 26.13.1 & large numbers in \gls{json} & Chapter~\ref{sec:ch10-interop} \\ \hline
+A C compiler, here Apple clang 21 & the memory layout of a \texttt{struct} & Chapter~\ref{sec:ch10-interop} \\ \hline
+\texttt{protoc} 37.1 and \texttt{protobuf-java} 4.37.1 & Protocol Buffers & Chapter~\ref{sec:ch10-interop} \\ \hline
+OpenSSL 4.1.1 & checks a signature that Java made & Chapter~\ref{sec:ch10-interop} \\ \hline
+\texttt{curl} 8.7.1 & talks to the small \gls{http} server & Appendix~\ref{app:http} \\ \hline
+TDA 3.2 & sorts thread dumps & Appendix~\ref{app:tda} \\ \hline
+JDK Mission Control 9.1.2 & shows a recording in a window & Appendix~\ref{app:jfr} \\ \hline
+Claude Code 2.1.358 & answers questions about dumps and recordings & Appendices~\ref{app:tda} and~\ref{app:jfr} \\ \hline
+\end{tabular}
+\end{table}
+
+One name is a trap. The command \texttt{openssl} of macOS is LibreSSL, a different program with the same name. Ask \texttt{openssl version} which one you have. The library \texttt{protobuf-java} is on Maven Central, like the \gls{bc} modules.

@@ -1035,7 +1035,7 @@ public class FrameServer implements Runnable {
         Connection c = (Connection) key.attachment();
         try {
             if (c == null) {
-                accept();
+                accept(key);
             } else {
                 c.ready();
             }
@@ -1046,9 +1046,9 @@ public class FrameServer implements Runnable {
         }
     }
 
-    void accept() throws IOException {
+    void accept(SelectionKey door) throws IOException {
         SocketChannel ch;
-        while ((ch = listener.accept()) != null) {
+        while ((ch = next(door)) != null) {
             if (connections >= MAX_CONNECTIONS) {
                 refused++;
                 ch.close();
@@ -1059,13 +1059,28 @@ public class FrameServer implements Runnable {
         }
     }
 
+    /** The next client, or null. Without a free descriptor, the door closes. */
+    SocketChannel next(SelectionKey door) {
+        try {
+            return listener.accept();
+        } catch (IOException e) {
+            door.interestOps(0);                 // the next sweep opens it again
+            return null;
+        }
+    }
+
     void sweep(long now) {
         for (SelectionKey key : selector.keys()) {
-            if (key.isValid() && key.attachment() instanceof Connection c) {
+            if (!key.isValid()) {
+                continue;
+            }
+            if (key.attachment() instanceof Connection c) {
                 String why = c.expired(now);
                 if (why != null) {
                     close(c, why);
                 }
+            } else {
+                key.interestOps(SelectionKey.OP_ACCEPT);
             }
         }
     }
@@ -1088,6 +1103,8 @@ public class FrameServer implements Runnable {
 One line is easy to miss. After a pause, complete requests may already be waiting in the program's own buffer, where the selector cannot see them. If the server only turned \texttt{OP\_READ} on again, it would wait for new bytes that the client, itself waiting for answers, never sends. The loop in \texttt{ready} therefore decodes again whenever a flush has ended the pause. The general rule: a selector knows about the kernel's buffers, never about yours.
 
 A second line looks harmless. \texttt{accept} counts a connection only \emph{after} its constructor has succeeded. A client can reset the connection before the server has set the first option, and then the constructor fails. If the server had already counted it, 1000 such clients would fill all places, and nobody would ever free them.
+
+A third one is \texttt{door.interestOps(0)} in the method \texttt{next}. It runs when \texttt{accept} itself fails, because the process has no free file descriptor. Then the server closes its door for a moment, and the next \texttt{sweep} opens it again. Section~\ref{sec:ch5-security} shows what happens without this line.
 
 \subsection{Deadlines without Threads}
 
@@ -1859,7 +1876,7 @@ An event loop resists some attacks better than a thread per connection: an idle 
 Some of the entries need a comment:
 \begin{itemize}
     \item \textbf{Fairness.} The servers of this chapter call \texttt{read} once per round, not until it returns 0. With level triggering nothing is lost, since the rest is reported again, and one client that sends at full speed cannot keep the loop to itself. Section~\ref{sec:ch8-loop} measures the difference.
-    \item \textbf{No descriptors.} When the limit is reached, \texttt{accept} throws an exception and does not say which connection it concerns. A test on macOS with a limit of 200 descriptors showed one failed \texttt{accept}, after which the listener was no longer ready: the waiting connection was gone. The \texttt{accept(2)} page of Linux lists the same error (\texttt{EMFILE}). If the connection stays in the queue there, a level-triggered listener is reported again and again, and the loop spins until a descriptor is free. The safe design is the one of \texttt{FrameServer}: count the connections and refuse them well below the limit.
+    \item \textbf{No descriptors.} When the process has no free descriptor, \texttt{accept} throws an exception. What happens to the waiting client depends on the system. On macOS, it was gone after one failed \texttt{accept}, and the listener was no longer ready. On Linux, it stays in the queue. The selector reports the listener again immediately, \texttt{accept} fails again, and the loop spins. We measured this in a Linux container: \texttt{NioEchoServer} used a whole processor until a descriptor was free. \texttt{FrameServer} does two things against it. It refuses clients above a limit, which must be well below \texttt{ulimit~-n}. And if \texttt{accept} fails all the same, it closes its door until the next \texttt{sweep}. In the same test it used at most 5\,\% of a processor. The small servers of this volume leave this out to stay short.
     \item \textbf{A spinning selector that is not your fault.} Early versions of Java on Linux had a bug in which \texttt{select} returned at once with nothing selected, again and again. Netty still carries the remedy in its \texttt{NioEventLoop}: after 512 such returns in a row, it opens a new selector and moves all channels to it. On a current \gls{jdk}, look for the reason in your own loop first.
 \end{itemize}
 
@@ -1877,7 +1894,7 @@ Output flood & Requests are sent and answers never read & Water marks and a writ
 Slowloris & Many unfinished requests hold connections & A deadline per frame; a limit on connections \\ \hline
 Unfair client & One fast client keeps the loop busy & Read at most one buffer per round \\ \hline
 Lost bytes & The result of \texttt{write} is ignored & Keep the rest and ask for \texttt{OP\_WRITE} \\ \hline
-No descriptors & \texttt{accept} fails with ``Too many open files'' & Limit connections below \texttt{ulimit -n}; keep the listener \\ \hline
+No descriptors & \texttt{accept} fails with ``Too many open files'' & Limit connections below \texttt{ulimit -n}; keep the listener, but pause after a failure \\ \hline
 Mixed-up buffers & A buffer is reused or changed while a write or a worker still uses it & One owner per buffer; copy what leaves the loop \\ \hline
 \end{tabular}
 \end{table}
@@ -2078,6 +2095,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 
 /** The protocol and the limits of FrameServer, with one virtual thread per client. */
 public class VirtualFrameServer implements Runnable {
@@ -2095,17 +2113,17 @@ public class VirtualFrameServer implements Runnable {
 
     @Override
     public void run() {
-        try {
-            while (true) {
+        while (!listener.isClosed()) {
+            try {
                 Socket s = listener.accept();
                 if (free.tryAcquire()) {
                     Thread.ofVirtual().start(() -> handle(s));
                 } else {
                     s.close();
                 }
+            } catch (IOException e) {            // no descriptor is free
+                LockSupport.parkNanos(100_000_000);
             }
-        } catch (IOException e) {
-            throw new IllegalStateException("the listener failed", e);
         }
     }
 
@@ -2223,7 +2241,7 @@ connections left: 0
 \end{minted}
 \end{listing}
 
-It answers the honest clients correctly and closes the same five hostile ones for the same reasons (Listing~\ref{lst:ch5-vt-output}). Without comments, blank lines and \texttt{main}, it has 118 lines, and \texttt{FrameServer} has 181. The slowest answer says nothing here: over four runs of each server it varied from 26 to 53~ms with the selector and from 24 to 90~ms with virtual threads. Chapter~\ref{sec:ch7-scale} measures the two properly. Table~\ref{tab:ch5-versus} compares how each solves the same problems.
+It answers the honest clients correctly and closes the same five hostile ones for the same reasons (Listing~\ref{lst:ch5-vt-output}). Without comments, blank lines and \texttt{main}, it has 119 lines, and \texttt{FrameServer} has 199. The slowest answer says nothing here: over four runs of each server it varied from 26 to 53~ms with the selector and from 24 to 90~ms with virtual threads. Chapter~\ref{sec:ch7-scale} measures the two properly. Table~\ref{tab:ch5-versus} compares how each solves the same problems.
 
 \begin{table}[H]
 \caption{The same problems in FrameServer and in VirtualFrameServer}

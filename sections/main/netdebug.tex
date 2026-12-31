@@ -2186,7 +2186,7 @@ The second row has a trap. \texttt{Thread.print} did not show a waiting virtual 
 
 A dump is a photograph. Java Flight Recorder (JFR) is a film. It is a part of the \gls{jvm} that writes down events, such as a slow read, a garbage collection or a thread that sleeps. It was built to run all the time, also in production: its authors set themselves the goal of at most 1\,\% overhead.
 
-The event \texttt{jdk.SocketRead} is made for network programs. It contains the peer, the number of bytes, the duration and the place in the code. A threshold keeps out what is not interesting. In Listing~\ref{lst:ch9-slowreads}, the threshold is 20~ms.
+The event \texttt{jdk.SocketRead} is made for network programs. It contains the peer, the number of bytes, the duration and the place in the code. A threshold keeps out what is not interesting. In Listing~\ref{lst:ch9-slowreads}, the threshold is 20~ms. One case is missing: a read that ends with an exception, such as a timeout, writes no event of this kind (Section~\ref{sec:appjfr-failed}).
 
 \Needspace{12\baselineskip}
 \captionof{listing}{The JVM reports slow reads while the program runs}

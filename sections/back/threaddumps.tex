@@ -69,7 +69,13 @@ Remember the double arrow, \texttt{>{}>}. A single one starts a new file each ti
 
 \section{Reading a Dump in the Window}
 
-Figure~\ref{fig:apptda-overview} shows the window after a click on the first dump.
+Figure~\ref{fig:apptda-overview} shows the window after a click on the first dump. The numbers in the picture mean:
+\begin{enumerate}
+    \item \textbf{The tree} has one entry for each dump in the file. Open one, and you see the threads, the deadlocks and the locks. The numbers in brackets tell you where it is worth to click.
+    \item \textbf{The states} as a coloured bar. The four \texttt{BLOCKED} threads are red. In a healthy server, this bar has almost no red.
+    \item \textbf{The number of deadlocks.} A red number here is the first thing to follow.
+    \item \textbf{Deadlocks} in the tree. Open the entry, and you get the report that Listing~\ref{lst:ch9-dumpdead} shows.
+\end{enumerate}
 
 \begin{figure}[H]
 \caption{TDA with the first dump of the shop}
@@ -84,16 +90,14 @@ Figure~\ref{fig:apptda-overview} shows the window after a click on the first dum
 \end{tikzpicture}
 \end{figure}
 
-\begin{enumerate}
-    \item \textbf{The tree} has one entry for each dump in the file. Open one, and you see the threads, the deadlocks and the locks. The numbers in brackets tell you where it is worth to click.
-    \item \textbf{The states} as a coloured bar. The four \texttt{BLOCKED} threads are red. In a healthy server, this bar has almost no red.
-    \item \textbf{The number of deadlocks.} A red number here is the first thing to follow.
-    \item \textbf{Deadlocks} in the tree. Open the entry, and you get the report that Listing~\ref{lst:ch9-dumpdead} shows.
-\end{enumerate}
-
 Do not worry about the 13 \texttt{RUNNABLE} threads. Most of them belong to the \gls{jvm}, and \texttt{RUNNABLE} does not mean busy (Section~\ref{sec:ch9-dump}).
 
-The best part of TDA is the entry \emph{Monitors}. A monitor is the lock behind \texttt{synchronized}. By hand, you had to search for an address to find the owner of a lock. Here, one click does it (Figure~\ref{fig:apptda-monitor}).
+The best part of TDA is the entry \emph{Monitors}. A monitor is the lock behind \texttt{synchronized}. By hand, you had to search for an address to find the owner of a lock. Here, one click does it (Figure~\ref{fig:apptda-monitor}). Follow the numbers:
+\begin{enumerate}
+    \item The lock of the class \texttt{Stock} is \emph{locked by} \texttt{order-1}.
+    \item \texttt{order-2} and \texttt{order-3} wait for it.
+    \item Below is the stack trace of the selected thread. The first line of our own code is \texttt{askPrice}, and above it is a \texttt{read} from a socket. The cause is found.
+\end{enumerate}
 
 \begin{figure}[H]
 \caption{Who has the lock, who waits for it, and what the owner does}
@@ -107,12 +111,6 @@ The best part of TDA is the entry \emph{Monitors}. A monitor is the lock behind 
 \end{tikzpicture}
 \end{figure}
 
-\begin{enumerate}
-    \item The lock of the class \texttt{Stock} is \emph{locked by} \texttt{order-1}.
-    \item \texttt{order-2} and \texttt{order-3} wait for it.
-    \item Below is the stack trace of the selected thread. The first line of our own code is \texttt{askPrice}, and above it is a \texttt{read} from a socket. The cause is found.
-\end{enumerate}
-
 Table~\ref{tab:apptda-tree} connects the seven questions of Figure~\ref{fig:ch9-dumppath} with the window.
 
 \begin{table}[H]
@@ -122,14 +120,17 @@ Table~\ref{tab:apptda-tree} connects the seven questions of Figure~\ref{fig:ch9-
 \begin{tabular}{>{\raggedright\arraybackslash}p{5.4cm}>{\raggedright\arraybackslash}p{7.4cm}}
 \hline
 \textbf{Question} & \textbf{In TDA} \\ \hline\hline
-Is there a deadlock? & \emph{Deadlocks}, in each dump \\ \hline
-Who is \texttt{BLOCKED}, and by whom? & \emph{Monitors}: open a lock with waiting threads \\ \hline
-Who keeps a lock? & \emph{Threads locking Monitors} \\ \hline
-Which threads did not move? & \emph{Tools}, \emph{Find long running threads}, or Alt+L; it needs two or more dumps \\ \hline
-Which threads are idle? & \emph{Tools}, \emph{Filters}: hide them by name or stack trace \\ \hline
-Who uses the processor? & Not shown: compare \texttt{cpu} yourself, as in Listing~\ref{lst:ch9-dumpcpu} \\ \hline
+1. Is there a deadlock? & \emph{Deadlocks}, in each dump \\ \hline
+2. Which threads are only idle? & \emph{Tools}, \emph{Filters}: hide them by name or stack trace \\ \hline
+3. Is a thread \texttt{BLOCKED}, and by whom? & \emph{Monitors}: open a lock with waiting threads \\ \hline
+4. Which \texttt{RUNNABLE} threads use processor time? & Not shown: compare \texttt{cpu} yourself, as in Listing~\ref{lst:ch9-dumpcpu} \\ \hline
+5. Which threads are in \texttt{read} or \texttt{connect}? & No list for this: click on a thread, and read the top of its stack trace \\ \hline
+6. Are all workers of a pool in the same place? & No list for this either: click on one worker after the other \\ \hline
+7. Are there virtual threads? & Not in \texttt{Thread.print}: open the JSON file of \texttt{Thread.dump\_to\_file} as well \\ \hline
 \end{tabular}
 \end{table}
+
+Two more places in the window are useful. \emph{Threads locking Monitors} lists every thread that keeps a lock. And with \emph{Tools}, \emph{Find long running threads} (Alt+L), you see which threads did not move from one dump to the next. It needs two or more dumps.
 
 \section{What MCP Is}
 
@@ -154,7 +155,8 @@ $ java -Djava.awt.headless=true -jar tda-3.2.jar --mcp
 > {"jsonrpc":"2.0","id":5,"method":"tools/call",
      "params":{"name":"check_deadlocks","arguments":{}}}
 < {"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text",
-     "text":"[\"Deadlock found in dump 'Dump No. 0': Deadlocks (1 deadlock)\", ...]"}]}}
+     "text":"[\"Deadlock found in dump 'Dump No. 0': Deadlocks (1 deadlock)\",
+     ...]"}]}}
 \end{minted}
 \end{listing}
 
@@ -254,7 +256,7 @@ invoice, report and mailer stacks.
 \end{minted}
 \end{listing}
 
-The second time, Claude Code was also allowed to search and to read files, and we added one sentence: ``You may also read hung.log and HungShop.java, but only the parts that you need.'' Listing~\ref{lst:apptda-calls} shows what it did, and Listing~\ref{lst:apptda-b} what it answered.
+The second time, Claude Code was also allowed to search and to read files. We added one sentence to the question: ``You may also read hung.log and HungShop.java, but only the parts that you need.'' Listing~\ref{lst:apptda-calls} shows what it did, and Listing~\ref{lst:apptda-b} what it answered.
 
 \begin{listing}[H]
 \caption{The nine calls of the second session (shortened)}

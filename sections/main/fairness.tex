@@ -877,7 +877,7 @@ final class TurnLoop {
 }
 \end{minted}
 
-Look at the \texttt{do}/\texttt{while} loop in \texttt{handle}. In the fair version it runs exactly once, and reads at most 64~KiB, the size of the buffer. This size is the longest turn that a client can get.
+Look at the \texttt{do}/\texttt{while} loop in \texttt{handle}. In the fair version it runs exactly once, and reads at most 64~KiB, the size of the buffer. This size is the longest turn that a client can get. For a real server, add the pause of \texttt{FrameServer} for the case that \texttt{accept} fails (Section~\ref{sec:ch5-security}).
 
 In Listing~\ref{lst:ch8-turnlooptest}, a greedy client sends without a pause. A polite client asks 100 times for one byte, and measures how long the answer takes.
 
