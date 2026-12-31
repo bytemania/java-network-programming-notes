@@ -7,6 +7,8 @@ LaTeX study notes: **Java Network Programming**, volume 2 of a series of three. 
 - `./build.sh` builds `main.pdf`; `./build.sh --clean` rebuilds from scratch.
 - `./clean.sh` removes generated files; `./clean.sh --all` also removes the PDF.
 - `.latexmkrc` runs `makeglossaries` for the acronym list.
+- `./build-ebooks.sh` (after `build.sh`) builds `main.epub` and `main.mobi`. `ebook/prepare.py` turns the LaTeX into simple LaTeX for pandoc: numbers come from `main.aux`, TikZ pictures and `\[...\]` formulas become PNG files, listings are coloured with Pygments. It knows only the LaTeX that the book uses. A new macro, environment, float layout or kind of table column needs a rule there; most unknown things stop it with a message, or pandoc with a warning. After such a change, look at the EPUB.
+- `.github/workflows/book.yml` builds the book on GitHub with TeX Live 2026 (image pinned by digest), pandoc and calibre. A push to `main` or `master` that changes the book publishes PDF, EPUB and MOBI as a new release (date and build number, such as `2026-12-31b122`); a pull request only builds. A broken reference or an invalid EPUB stops it. Linux is strict about upper and lower case in file names, macOS is not.
 
 ## Layout
 
@@ -19,6 +21,9 @@ LaTeX study notes: **Java Network Programming**, volume 2 of a series of three. 
 - `sections/end/`: `conclusion.tex` and `backcover.tex`.
 - `examples/`: files printed in the notes.
 - `img/`: screenshots, included as `../../img/<name>.png`; labels are drawn over them with TikZ.
+- `ebook/`: the converter (`prepare.py`), the pandoc filter and the style of the e-books. `_ebook/` is generated.
+- `.github/workflows/`: `book.yml` (build and release) and `changelog.yml` (every new commit needs an entry). `.githooks/`: the same check before a commit.
+- `CHANGELOG.md`: see Git.
 
 ## Chapter order (approved)
 
@@ -110,7 +115,8 @@ This book follows the conventions of volume 1. Read `../java_security/CLAUDE.md`
 - **Audit status:** the Introduction, chapters 1-12 and the Conclusion were read in full and repaired; and so were the four appendices (December 2026). The sessions with Claude Code, the screenshots and `jmc-jev-mcp` were not repeated.
 - **Links, videos and courses:** the Introduction says once that they were found but not followed in full. Do not repeat it at the end of a chapter; only say there what was not run on Linux.
 - **Limits found by attacking our own servers:** `FrameServer.decode` sets `frameSince` back to 0 after a whole frame (otherwise a fast honest client is cut off). `AsyncServer` accepts at most `EventLoop.BUFFERS` clients and closes half frames after one second. `SyncServer` leaves out its two deadlines on purpose, and the text says so. A client that resets at once makes `setOption` fail on macOS: every event-loop server then closes that one channel, counts it only after the constructor has succeeded, and never closes its listener. `Balancer` and `FaultProxy` close both sockets if one side breaks, and pass an orderly end on. `FairServer` writes the last answers after a half-close (permits of a `Semaphore`). `DumpReader` ignores locks given back with `wait()`. `Places` (chapter 12) is the limit of connections for each client. `GuardedServer` keeps its listener when `accept` fails (no free descriptor); the small servers of chapters 10 and 11 do not, and the text says so. `FileReceiver` refuses empty pieces and a size that is not 8 bytes. `FileDesk` has a thread and a deadline for each client. `Download.fetch` believes no offset and no size of the server, and `run` survives a reset. `Outbox` puts unreadable files aside. `Journal` takes a lock, cuts off only a record that is too short, and refuses a journal with a wrong checksum. `JournalDesk` reads its journal before `super(0)` (Java 25). `Breaker` ignores failures while it is open. To test the descriptor limit, use `ulimit -n 60` together with `java -XX:-MaxFDLimit`. Without a free descriptor, `accept` fails again and again on Linux and a selector loop spins (macOS hides this: test in a container). `FrameServer`, `AsyncServer` and `NioHttpServer` therefore close the door (`interestOps(0)`) for about 100 ms, and `VirtualFrameServer`, `SyncServer` and `SocketHttpServer` wait 100 ms; the small servers leave it out, and the text says so. `SocketHttpServer.next` calculates its deadline once, because empty lines do not begin a request. `HangReport` knows `jdk.ThreadPark`. `Rescue` waits until no new event comes for five seconds. Clean a recording with all four names (`InitialEnvironmentVariable`, `InitialSystemProperty`, `JVMInformation`, `SystemProcess`): on Linux the last one has the command lines of all processes. Keep these when you change the programs.
-- **Skills:** `write-book-chapter` for new text, `book-editorial-audit` for the audit and its scripts (`check_latex.py`, `check_pdf.py`, `apply_edits.py`), `create-technical-book` for a new volume. They are installed for Claude Code and for Gemini.
+- **Programs on Linux and e-books:** test servers in a container too. After a change to figures, tables or listings, build the EPUB as well.
+- **Skills:** `write-book-chapter` for new text, `book-editorial-audit` for the audit and its scripts (`check_latex.py`, `check_pdf.py`, `apply_edits.py`), `create-technical-book` for a new volume. They are installed for Claude Code (`~/.claude/skills`) and for Gemini (`~/.gemini/config/skills`): change both copies together.
 
 ## Gotchas
 
@@ -128,4 +134,6 @@ CC BY-NC 4.0 (the user's choice of a non-commercial licence, December 2026; it w
 
 ## Git
 
-Remote: `origin` (public GitHub repository `bytemania/java-network-programming-notes`), branch `main`. Commit or push only when asked.
+Remote: `origin` (public GitHub repository `bytemania/java-network-programming-notes`), branch `main`. Commit or push only when asked. A push to `main` that changes the book publishes a release that everyone can see: say so before you push.
+
+**Changelog (user requirement):** every commit adds an entry to `CHANGELOG.md`, in the same commit, newest first under its date: the subject of the commit as a `###` heading, then what changed for the reader in one to four short lines. A commit cannot contain its own hash, so leave it out; you may add the hash of the commit before. The new entries become the notes of the next release. `.githooks/pre-commit` refuses a commit without an entry; switch it on once per clone with `git config core.hooksPath .githooks`. Do not go around it with `--no-verify`.
