@@ -58,11 +58,11 @@ Each end of a \gls{tcp} connection has two buffers in the kernel (Figure~\ref{fi
 \end{tikzpicture}
 \end{figure}
 
-The receiver tells the sender how much room it has. Every segment carries the 16-bit Window field of Chapter~\ref{sec:ch3-tcp}, scaled by the window-scale factor: the number of bytes, counted from the acknowledgment number, that the receiver will accept. Section~3.8.6 of \gls{rfc}~9293 (Managing the Window) describes the rules. The window is the free space of the receive buffer, so when the reading program stops reading, the window shrinks with every segment that arrives, until it is zero. The sender then stops sending, its own send buffer fills with unsent bytes, and the next \texttt{write} of the sending program blocks. This is \gls{tcp}'s \textbf{flow control}: a slow reader slows the writer, through two buffers and one field.
+The receiver tells the sender how much room it has. Every segment carries the 16-bit Window field of Chapter~\ref{sec:ch3-tcp}, scaled by the window-scale factor. It is the number of bytes, counted from the acknowledgment number, that the receiver will accept. Section~3.8.6 of \gls{rfc}~9293 (Managing the Window) describes the rules. The window is the free space of the receive buffer, so when the reading program stops reading, the window shrinks with every segment that arrives, until it is zero. The sender then stops sending, its own send buffer fills with unsent bytes, and the next \texttt{write} of the sending program blocks. This is \gls{tcp}'s \textbf{flow control}: a slow reader slows the writer, through two buffers and one field.
 
-Two refinements keep the window from becoming inefficient. Section~3.8.6.2 of \gls{rfc}~9293 (Silly Window Syndrome Avoidance) asks the receiver not to announce a window that opened by a few bytes, and the sender not to send small segments into it. The receiver waits until the window has opened by at least one \gls{mss} or half its buffer, and the sender waits until it can fill a segment. A window therefore reopens in jumps, which the measurements below show. And Section~3.8.6.3 lets the receiver delay acknowledgments, as Chapter~\ref{sec:ch3-options} measured with Nagle's algorithm.
+Two refinements keep the window from becoming inefficient. The first is Section~3.8.6.2 of \gls{rfc}~9293 (Silly Window Syndrome Avoidance). The receiver should not announce a window that opened by only a few bytes, and the sender should not send small segments into it. The receiver waits until the window has opened by at least one \gls{mss} or half its buffer, and the sender waits until it can fill a segment. A window therefore reopens in jumps, which the measurements below show. And Section~3.8.6.3 lets the receiver delay acknowledgments, as Section~\ref{sec:ch3-options} measured with Nagle's algorithm.
 
-The sizes of the buffers are set by the kernel, and a program can only ask (Table~\ref{tab:ch4-bufsizes}). Both systems grow the buffers of busy connections by themselves (\emph{auto-tuning}). On Linux, a program that sets \texttt{SO\_RCVBUF} or \texttt{SO\_SNDBUF} switches auto-tuning off for that buffer, as the \texttt{ip-sysctl} documentation says, so setting a size is usually worse than leaving it alone. The receive buffer must be set on the \texttt{ServerSocket} before \texttt{bind}, because its size decides the window scale that the \texttt{SYN,ACK} announces (Section~\ref{sec:ch3-options}).
+The sizes of the buffers are set by the kernel, and a program can only ask (Table~\ref{tab:ch4-bufsizes}). Both systems grow the buffers of busy connections by themselves (\emph{auto-tuning}). On Linux, a program that sets \texttt{SO\_RCVBUF} or \texttt{SO\_SNDBUF} switches auto-tuning off for that buffer, as the \texttt{ip-sysctl} documentation says. Setting a size is therefore usually worse than leaving it alone. The receive buffer must be set on the \texttt{ServerSocket} before \texttt{bind}, because its size decides the window scale that the \texttt{SYN,ACK} announces (Section~\ref{sec:ch3-options}).
 
 \begin{table}[H]
 \caption{Socket buffer sizes on Linux and macOS}
@@ -193,16 +193,16 @@ reader  4.3 s: writer at 1,728,512 bytes, 296 KiB/s
 The output (Listing~\ref{lst:ch4-window-output}) shows four things:
 \begin{itemize}
     \item \textbf{The kernel decides the sizes.} The program asked for 65\,536 bytes and got a send buffer of 81\,660 and a receive buffer of 342\,972. macOS rounds the values and its auto-tuning had already grown the receive buffer. A program must read back what it set.
-    \item \textbf{The bytes are in the two queues.} When the writer stopped, 335\,872 bytes waited in the receiver's \texttt{Recv-Q} and 81\,608 in the sender's \texttt{Send-Q}, 417\,480 in total. All of them had been accepted by \texttt{write} calls that returned or were still running. The writer had counted 413\,696 bytes, 101 whole blocks: the other 3\,784 bytes belong to the 102nd \texttt{write}, which copied part of its block into the send buffer and then blocked. A blocking \texttt{write} returns only when every byte is in the kernel.
+    \item \textbf{The bytes are in the two queues.} When the writer stopped, 335\,872 bytes waited in the receiver's \texttt{Recv-Q} and 81\,608 in the sender's \texttt{Send-Q}, 417\,480 in total. All of them had been accepted by \texttt{write} calls that returned or were still running. The writer had counted 413\,696 bytes, 101 whole blocks. The other 3\,784 bytes belong to the 102nd \texttt{write}, which copied part of its block into the send buffer and then blocked. A blocking \texttt{write} returns only when every byte is in the kernel.
     \item \textbf{A blocked writer looks busy.} The thread state is \texttt{RUNNABLE}, not \texttt{BLOCKED} or \texttt{WAITING}: a platform thread inside a native \texttt{write} is running as far as the \gls{jvm} knows. A thread dump of a stuck server shows such threads as runnable in \texttt{SocketOutputStream.write} or a similar frame (Chapter~\ref{sec:ch9-debug}).
-    \item \textbf{The writer runs at the reader's speed.} The reader takes about 300~KiB per second, and the writer's average rate falls towards it as the head start of the full buffers is used up. Between samples, the writer sometimes does not move at all: the window reopens in jumps, as Section~3.8.6.2 of \gls{rfc}~9293 asks.
+    \item \textbf{The writer runs at the reader's speed.} The reader takes about 300~KiB per second. At first the writer is ahead: during the first 20 reads, which took 320~KiB, it wrote 504~KiB, so for a moment the kernel held more than before. After 80 reads the two are level: 1280~KiB were read and 1284~KiB written. In the long run, a byte goes in only when a byte comes out. Between samples, the writer sometimes does not move at all: the window reopens in jumps, as Section~3.8.6.2 of \gls{rfc}~9293 asks.
 \end{itemize}
 
 \subsection{Zero Window and the Persist Timer}
 
-When the window is zero, the sender may not send data, but it must not wait silently either: if the segment that reopens the window were lost, both sides would wait for ever. Section~3.8.6.1 of \gls{rfc}~9293 (Zero-Window Probing) therefore requires the sender to probe a zero window (MUST-36). A timer, the \emph{persist timer}, sends at least one byte of new data from time to time, with exponential back-off, and the receiver answers with its current window. The same section lets a receiver keep its window closed indefinitely (MAY-8), and requires the sender to keep the connection open as long as the receiver acknowledges the probes (MUST-37).
+When the window is zero, the sender may not send data, but it must not wait silently either. If the segment that reopens the window were lost, both sides would wait for ever. Section~3.8.6.1 of \gls{rfc}~9293 (Zero-Window Probing) therefore requires the sender to probe a zero window (MUST-36). A timer, the \emph{persist timer}, sends at least one byte of new data from time to time, with exponential back-off, and the receiver answers with its current window. The same section lets a receiver keep its window closed indefinitely (MAY-8), and requires the sender to keep the connection open as long as the receiver acknowledges the probes (MUST-37).
 
-This is the right rule for a slow reader and a dangerous one for a server. A client that opens a connection, asks for a large response and never reads it keeps the server's send buffer full and the server's writing thread blocked. This lasts as long as its kernel answers the probes, which costs the client nothing. \gls{rfc}~6429, whose clarification \gls{rfc}~9293 absorbed, describes this attack and concludes that \gls{tcp} itself must not close such a connection, but that the application, or the operating system's resource management, may. In Java, that means the program: \texttt{Socket} has no write timeout, so a deadline for a write must be built, as \texttt{WriteDeadline} does in Listing~\ref{lst:ch4-deadline}.
+This is the right rule for a slow reader and a dangerous one for a server. A client that opens a connection, asks for a large response and never reads it keeps the server's send buffer full and the server's writing thread blocked. This lasts as long as its kernel answers the probes, which costs the client nothing. \gls{rfc}~6429, whose clarification \gls{rfc}~9293 absorbed, describes this attack. It concludes that \gls{tcp} itself must not close such a connection, but that the application may, or the operating system when it runs out of resources. In Java, that means the program: \texttt{Socket} has no write timeout, so a deadline for a write must be built, as \texttt{WriteDeadline} does in Listing~\ref{lst:ch4-deadline}.
 
 \section{Back-Pressure}
 \label{sec:ch4-backpressure}
@@ -215,7 +215,7 @@ A program breaks this chain as soon as it puts an unbounded queue between two st
 
 \subsection{A Deadline for Writes}
 
-Waiting is the right answer only for a bounded time. Listing~\ref{lst:ch4-deadline} plays the slow-read attack of the previous section: a client asks for 64~MiB and reads nothing. The server writes through \texttt{writeWithDeadline}, which schedules a watchdog task before it starts and cancels it when the write completes. If the deadline passes first, the watchdog closes the socket, which wakes the blocked \texttt{write} with an exception. This is the only way to stop a blocking write in \texttt{java.net}; Chapter~\ref{sec:ch5-nio} gets the same result with non-blocking channels and a selector.
+Waiting is the right answer only for a bounded time. Listing~\ref{lst:ch4-deadline} plays the slow-read attack of the previous section: a client asks for 64~MiB and reads nothing. The server writes through \texttt{writeWithDeadline}, which schedules a watchdog task before it starts and cancels it when the write completes. If the deadline passes first, the watchdog closes the socket, which wakes the blocked \texttt{write} with an exception. This is the usual way to stop a blocking write in \texttt{java.net}. There are two others. \texttt{shutdownOutput}, called by another thread, ends the write as well. And if the writer is a virtual thread, an interrupt ends the write and closes the socket; a blocked platform thread does not react to it. Chapter~\ref{sec:ch5-nio} gets the same result with non-blocking channels and a selector.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{A deadline for a whole write, against a client that never reads}
@@ -308,14 +308,14 @@ server socket closed: true
 \end{minted}
 \end{listing}
 
-After two seconds, the server had written 1\,441\,792 bytes, which filled the two buffers of the connection, and the watchdog closed the socket (Listing~\ref{lst:ch4-deadline-output}). The deadline covers the whole response, not one call. A client that reads one byte a second, and so keeps every \texttt{write} making a little progress, is stopped in the same way, which a per-call timeout could not do. The read side needs the same protection, a deadline for a whole request, which Section~\ref{sec:ch3-timeouts} built.
+After two seconds, the server had written 1\,441\,792 bytes, which filled the two buffers of the connection, and the watchdog closed the socket (Listing~\ref{lst:ch4-deadline-output}). The deadline covers the whole response, not one call. A client that reads one byte a second, and so keeps every \texttt{write} making a little progress, is stopped in the same way. A timeout for each call could not do that. The read side needs the same protection, a deadline for a whole request, which Section~\ref{sec:ch3-timeouts} built.
 
 \section{The Stream Stack}
 \label{sec:ch4-streams}
 
 \subsection{Layers and What Each Write Does}
 
-The streams of a \texttt{Socket} are thin. Every \texttt{write} on \texttt{getOutputStream()} is one system call, and every call can become a segment of its own, at once with \texttt{TCP\_NODELAY} or after a delay without it (Section~\ref{sec:ch3-options}). Programs rarely use them directly. They wrap them in a stack of decorators, each of which adds one thing (Table~\ref{tab:ch4-streams}), and the number of system calls depends on the stack.
+The streams of a \texttt{Socket} are thin. Every \texttt{write} on \texttt{getOutputStream()} is at least one system call. (The \gls{jdk} hands at most 128~KiB to the kernel at a time, so a larger array needs several.) Every call can also become a segment of its own: immediately with \texttt{TCP\_NODELAY}, or after a delay without it (Section~\ref{sec:ch3-options}). Programs rarely use them directly. They wrap them in a stack of decorators, each of which adds one thing (Table~\ref{tab:ch4-streams}), and the number of system calls depends on the stack.
 
 \begin{table}[H]
 \caption{The java.io classes stacked on a socket stream}
@@ -334,7 +334,7 @@ The streams of a \texttt{Socket} are thin. Every \texttt{write} on \texttt{getOu
 \end{tabular}
 \end{table}
 
-Listing~\ref{lst:ch4-streams} counts the calls that reach the socket. A small \texttt{FilterOutputStream} sits directly on the socket's stream and counts each \texttt{write}. The program sends the same frame, a 4-byte length and 14 bytes of text, through several stacks, and then closes the peer with a reset (Section~\ref{sec:ch3-close}) to see which classes report the failure.
+Listing~\ref{lst:ch4-streams} counts the calls that reach the socket. A small \texttt{FilterOutputStream} sits directly on the socket's stream and counts each \texttt{write}. The program sends the same frame, a 4-byte length and 14 bytes of text, through several stacks. It then closes the peer with a reset (Section~\ref{sec:ch3-close}) to see which classes report the failure.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{Counting the writes that reach the socket through each stream stack}
@@ -485,7 +485,7 @@ Closing any stream of the stack closes the socket, in both directions (Section~\
 \section{Partial Reads}
 \label{sec:ch4-partial}
 
-\gls{tcp} delivers bytes, not writes: Section~2.2 of \gls{rfc}~9293 calls it ``a reliable, in-order, byte-stream service'', and Section~3.9.1.2 adds that even the \texttt{PSH} bit ``is not a record marker''. A sender's \texttt{write} of one megabyte may arrive as many reads, and three small writes may arrive as one. The contract of \texttt{InputStream.read(byte[])} reflects this: it blocks until at least one byte is available and returns between one byte and the length of the array, or $-1$ at the end of the stream. Listing~\ref{lst:ch4-partial} shows what that means in practice.
+\gls{tcp} delivers bytes, not writes: Section~2.2 of \gls{rfc}~9293 calls it ``a reliable, in-order, byte-stream service'', and Section~3.9.1.2 adds that even the \texttt{PSH} bit ``is not a record marker''. A sender's \texttt{write} of one megabyte may arrive as many reads, and three small writes may arrive as one. The contract of \texttt{InputStream.read(byte[])} reflects this. It blocks until at least one byte is available. It then returns between one byte and the length of the array, or $-1$ at the end of the stream. Listing~\ref{lst:ch4-partial} shows what that means in practice.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{What read, readNBytes and readFully return}
@@ -581,11 +581,11 @@ readFully with 3 bytes and a FIN: java.io.EOFException
 \end{minted}
 \end{listing}
 
-One write of 1~MiB took twelve reads of irregular sizes, none of which was asked for (Listing~\ref{lst:ch4-partial-output}). The sizes depend on how fast the kernel moved the data and when the reader woke up, and change from run to run. A 10-byte header written in two pieces was returned by \texttt{read} as 6 bytes, and a program that assumes the whole header has arrived misreads every field after it. \texttt{available()} only reports what has already arrived, so it cannot tell whether a message is complete. Three methods read exactly $n$ bytes:
+One write of 1~MiB took twelve reads of irregular sizes, none of which was asked for (Listing~\ref{lst:ch4-partial-output}). No read returned more than 131\,072 bytes, although the array had room for twice as many: the \gls{jdk} also reads at most 128~KiB at a time. Otherwise the sizes depend on how fast the kernel moved the data and when the reader woke up, and they change from run to run. A 10-byte header written in two pieces was returned by \texttt{read} as 6 bytes, and a program that assumes the whole header has arrived misreads every field after it. \texttt{available()} only reports what has already arrived, so it cannot tell whether a message is complete. Three methods read exactly $n$ bytes:
 \begin{itemize}
     \item \texttt{DataInputStream.readFully(byte[])} blocks until the array is full and throws \texttt{EOFException} if the stream ends first, as the last line of the output shows. It needs an array of the full size in advance.
     \item \texttt{InputStream.readNBytes(int n)} (Java~11) reads up to $n$ bytes and returns fewer only at the end of the stream, which the caller must check. It allocates as the bytes arrive: asked for 1~GiB from a stream that held 40 bytes, it allocated about 17~KB, not 1~GiB.
-    \item \gls{bc}'s \texttt{org.bouncycastle.util.io.Streams.readFully(InputStream, byte[])} fills the array as far as the stream allows and returns the count, without throwing at the end of the stream; \texttt{Streams.readLenBytesFully} reads a given length and allocates as the bytes arrive.
+    \item \gls{bc}'s \texttt{org.bouncycastle.util.io.Streams.readFully(InputStream, byte[])} fills the array as far as the stream allows and returns the count. It does not throw at the end of the stream. \texttt{Streams.readLenBytesFully} reads a given length and allocates as the bytes arrive.
 \end{itemize}
 Every read of a fixed-size field, such as a header or a length, must go through one of them.
 
@@ -599,7 +599,7 @@ Since the stream has no boundaries, a protocol must mark them in the bytes. Ther
     \item \textbf{A delimiter} ends each message with a byte sequence that cannot occur inside it, such as \texttt{CR LF}. Text protocols use it. The receiver must scan every byte, and the content must be escaped or restricted so that it never contains the delimiter.
     \item \textbf{A length prefix} puts the size of the message in a fixed-size field in front of it. The receiver reads the field, then exactly that many bytes. Binary protocols use it.
     \item \textbf{A self-describing encoding} such as \gls{der} carries a tag and a length in front of every value, at every level of nesting, with a length field that is itself variable in size.
-    \item \textbf{The end of the stream} marks the end of the only message: the sender writes and then half-closes or closes. It is the simplest and the weakest, because the receiver cannot tell a complete message from one cut short by a reset or an attacker; Section~\ref{sec:ch4-security} returns to this truncation.
+    \item \textbf{The end of the stream} marks the end of the only message: the sender writes and then half-closes or closes. It is the simplest and the weakest, because the receiver cannot tell a complete message from one cut short by a reset or an attacker. Section~\ref{sec:ch4-security} returns to this truncation.
 \end{itemize}
 
 \begin{figure}[H]
@@ -621,7 +621,7 @@ Since the stream has no boundaries, a protocol must mark them in the bytes. Ther
 \end{tikzpicture}
 \end{figure}
 
-Every protocol of Volume~3 uses one of these methods, and most of them set a maximum size, which is as much part of the framing as the format (Table~\ref{tab:ch4-framing}).
+Every protocol of Volume~3 uses one of these methods. Most of them also set a maximum size, which is as much part of the framing as the format (Table~\ref{tab:ch4-framing}).
 
 \begin{table}[H]
 \caption{Framing in the protocols of Volume 3}
@@ -641,7 +641,7 @@ CMS, X.509 & \gls{der} or BER tag-length-value & none in the format & ch.~\vthre
 
 \subsection{Delimiters}
 
-A line protocol looks simple until two programs disagree about what a line is. \gls{rfc}~5321 is strict (Section~2.3.8): lines end with \texttt{CR LF}, and conforming implementations ``MUST NOT recognize or generate any other character or character sequence as a line terminator''. \gls{rfc}~9112 says the same for \gls{http}/1.1 (Section~2.2): a recipient must treat a bare \texttt{CR} as invalid or replace it with a space. Java's \texttt{BufferedReader.readLine} is lenient: it ends a line at \texttt{LF}, at \texttt{CR}, or at \texttt{CR LF}. Listing~\ref{lst:ch4-lines} reads the same bytes with \texttt{readLine} and with a strict reader that accepts only \texttt{CR LF}, rejects bare \texttt{CR} and \texttt{LF}, and stops at 1000 bytes.
+A line protocol looks simple until two programs disagree about what a line is. \gls{rfc}~5321 is strict (Section~2.3.8): lines end with \texttt{CR LF}, and conforming implementations ``MUST NOT recognize or generate any other character or character sequence as a line terminator''. \gls{rfc}~9112 is less strict for \gls{http}/1.1 (Section~2.2). A recipient must treat a bare \texttt{CR} as invalid or replace it with a space, but it may accept a single \texttt{LF} as the end of a line. Java's \texttt{BufferedReader.readLine} accepts everything: it ends a line at \texttt{LF}, at \texttt{CR}, or at \texttt{CR LF}. Listing~\ref{lst:ch4-lines} reads the same bytes with \texttt{readLine} and with a strict reader that accepts only \texttt{CR LF}, rejects bare \texttt{CR} and \texttt{LF}, and stops at 1000 bytes.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{Lenient and strict line framing}
@@ -754,11 +754,11 @@ bare LF:
 \end{minted}
 \end{listing}
 
-Where the strict reader sees one malformed line, \texttt{readLine} sees two valid commands (Listing~\ref{lst:ch4-lines-output}). When two programs on the same path, a proxy and a server or a sending and a receiving mail server, frame the same bytes differently, an attacker can hide a message inside another. One program sees one command, the next sees two. This is \emph{smuggling}. CVE-2023-51764 is one case. Postfix accepted \texttt{<LF>.<CR><LF>} as the end of a message, and other servers did not, so attackers could inject a second message with a forged sender. Postfix added an option, \texttt{smtpd\_forbid\_bare\_newline}, to refuse bare \texttt{LF} (\vthree{smtp}). And \texttt{readLine} has no limit: given 100\,000 bytes without a line end, it returned one line of 100\,000 characters, and given an endless stream it would have filled the heap.
+Where the strict reader sees one malformed line, \texttt{readLine} sees two valid commands (Listing~\ref{lst:ch4-lines-output}). This is dangerous when two programs on the same path frame the same bytes differently, for example a proxy and a server, or a sending and a receiving mail server. An attacker can then hide a message inside another. One program sees one command, the next sees two. This is \emph{smuggling}. CVE-2023-51764 is one case. Postfix accepted \texttt{<LF>.<CR><LF>} as the end of a message, and other servers did not, so attackers could inject a second message with a forged sender. Postfix added an option, \texttt{smtpd\_forbid\_bare\_newline}, to refuse bare \texttt{LF} (\vthree{smtp}). And \texttt{readLine} has no limit. Given 100\,000 bytes without a line end, it returned one line of 100\,000 characters. Given an endless stream, it would have filled the heap.
 
 \subsection{Length Prefixes}
 
-A length prefix removes the scanning and the escaping, and adds a field that the peer controls. Listing~\ref{lst:ch4-length} writes frames with a 4-byte big-endian length, encoded with \gls{bc}'s \texttt{Pack.intToBigEndian}, which writes the same bytes as \texttt{DataOutputStream.writeInt} into an array, so that the header and the payload go out in one \texttt{write}. The reader checks the length against a maximum \emph{before} it allocates anything. The program then feeds five hostile headers to a naive decoder, \texttt{new byte[in.readInt()]}, and to the checked one; it runs with a 256~MiB heap (\texttt{-Xmx256m}).
+A length prefix removes the scanning and the escaping, and adds a field that the peer controls. Listing~\ref{lst:ch4-length} writes frames with a 4-byte big-endian length. \gls{bc}'s \texttt{Pack.intToBigEndian} encodes it. It makes the same bytes as \texttt{DataOutputStream.writeInt}, but puts them into an array, so that the header and the payload go out in one \texttt{write}. The reader checks the length against a maximum \emph{before} it allocates anything. The program then feeds five hostile headers to a naive decoder, \texttt{new byte[in.readInt()]}, and to the checked one; it runs with a 256~MiB heap (\texttt{-Xmx256m}).
 
 \Needspace{12\baselineskip}
 \captionof{listing}{Length-prefixed frames, and a naive and a checked decoder against hostile lengths}
@@ -911,7 +911,7 @@ The rule is: check the length against the protocol's maximum, as an unsigned num
 
 A fixed 4-byte length wastes three bytes on a small message. A \emph{variable-length integer} uses fewer bytes for small values. Two encodings are common:
 \begin{itemize}
-    \item \textbf{Protocol Buffers varints} carry 7 bits per byte, least significant group first; the top bit of each byte says whether another byte follows. The value 150 is \texttt{96 01}. A 32-bit value takes at most five bytes, and a 64-bit value at most ten.
+    \item \textbf{Protocol Buffers varints} carry 7 bits per byte, least significant group first; the top bit of each byte says whether another byte follows. The value 150 is \texttt{96 01}. An unsigned 32-bit value takes at most five bytes, and a 64-bit value at most ten. A negative number of the type \texttt{int32} is extended to 64 bits first, so it always takes ten.
     \item \textbf{QUIC variable-length integers} (\gls{rfc}~9000, Section~16) put the size in the two top bits of the first byte. The values \texttt{00}, \texttt{01}, \texttt{10} and \texttt{11} mean 1, 2, 4 and 8 bytes, for values of 6, 14, 30 and 62 bits, in network byte order. The receiver knows the size after the first byte.
 \end{itemize}
 Listing~\ref{lst:ch4-varints} implements both and checks the QUIC decoder against the examples of Appendix~A.1 of \gls{rfc}~9000.
@@ -1145,8 +1145,8 @@ public class DerFraming {
 }
 \end{minted}
 
-\begin{listing}[H]
-\caption{Output of DerFraming (Java 25.0.5.1, Bouncy Castle 1.87, macOS, -Xmx256m)}
+\Needspace{12\baselineskip}
+\captionof{listing}{Output of DerFraming (Java 25.0.5.1, Bouncy Castle 1.87, macOS, -Xmx256m)}
 \label{lst:ch4-der-output}
 \begin{minted}[linenos=false]{text}
 OCTET STRING of      5 bytes: header 0405
@@ -1172,16 +1172,15 @@ read from the socket: OCTET STRING of 70000 bytes
   default:     invalid long form definite-length 0xFF
 pipeAllLimited, 2 MiB body, 1 MiB limit: StreamOverflowException: Data Overflow
 \end{minted}
-\end{listing}
 
 The headers grow with the length: \texttt{04 05} for 5 bytes, \texttt{04 81 c8} for 200, and \texttt{04 83 01 11 70} for 70\,000 (Listing~\ref{lst:ch4-der-output}). The hostile headers show how \gls{bc} defends itself, and where the program must help:
 \begin{itemize}
     \item \textbf{The limit.} \texttt{ASN1InputStream(InputStream, int limit)} rejects any object longer than the limit before it reads the content. Without one, the limit for a stream that is not a file or a byte array is the \gls{jvm}'s maximum heap, here 268\,435\,456 bytes. It can be lowered for the whole process with the system property \texttt{org.bouncycastle.asn1.max\_limit}. Always pass a limit that suits the protocol.
-    \item \textbf{No allocation before the bytes.} With the default limit, the header announcing 100~MiB passed the check, but \gls{bc}~1.87 did not allocate 100~MiB: it failed with ``object truncated'' after reading the empty stream. Its source explains that \texttt{toByteArray} allocates as bytes arrive, to avoid ``a heap-sized allocation before any data was read'' from ``a short crafted header'' (CWE-789, Memory Allocation with Excessive Size Value). Older versions, and other parsers, may not be so careful.
+    \item \textbf{No allocation before the bytes.} With the default limit, the header announcing 100~MiB passed the check. But \gls{bc}~1.87 did not allocate 100~MiB: it failed with ``object truncated'' after reading the empty stream. Its source explains that \texttt{toByteArray} allocates as bytes arrive, to avoid ``a heap-sized allocation before any data was read'' from ``a short crafted header'' (CWE-789, Memory Allocation with Excessive Size Value). Older versions, and other parsers, may not be so careful.
     \item \textbf{BER is accepted.} The non-minimal header \texttt{04 81 05} was accepted, and re-encoded as \gls{der} it becomes \texttt{04 05}: \texttt{ASN1InputStream} parses BER, the lenient superset. A program that must accept only \gls{der}, because it hashes or signs the received bytes, must re-encode and compare.
     \item \textbf{Malformed lengths.} An indefinite length on a primitive value and the reserved byte \texttt{0xFF} are both refused.
 \end{itemize}
-For a body that ends with the stream, \gls{bc}'s \texttt{Streams.pipeAllLimited(InputStream, long, OutputStream)} copies at most a given number of bytes and throws \texttt{StreamOverflowException} beyond it, as the last line shows. \texttt{Streams.readAllLimited} does the same into an array. The \gls{jdk} has no equivalent: \texttt{InputStream.transferTo} and \texttt{readAllBytes} read without limit.
+For a body that ends with the stream, \gls{bc}'s \texttt{Streams.pipeAllLimited(InputStream, long, OutputStream)} copies at most a given number of bytes and throws \texttt{StreamOverflowException} beyond it, as the last line shows. \texttt{Streams.readAllLimited} does the same into an array. The \gls{jdk} has no method that throws at a limit: \texttt{InputStream.transferTo} and \texttt{readAllBytes} read without one. A substitute is \texttt{readNBytes} with the maximum plus one: if it returns more than the maximum, the body is too long.
 
 \section{ByteBuffer}
 \label{sec:ch4-bytebuffer}
@@ -1347,11 +1346,11 @@ A \texttt{ByteBuffer} is big-endian by default, whatever the processor: \texttt{
 
 \texttt{ByteBuffer.allocate} returns a \textbf{heap buffer}, backed by a Java \texttt{byte[]} that the garbage collector manages and may move. \texttt{allocateDirect} returns a \textbf{direct buffer}, whose memory is outside the heap and does not move, so the kernel can read from it and write into it directly. Direct memory is limited by \texttt{-XX:MaxDirectMemorySize}, which defaults to the maximum heap size. It is freed only when the buffer object is collected. This makes direct buffers expensive to allocate and better kept and reused (Chapter~\ref{sec:ch6-cs} builds a pool of them).
 
-A system call cannot use a heap array that the collector may move, so when a program writes a heap buffer to a channel, the \gls{jdk} first copies it into a temporary direct buffer. The \gls{jdk}~25 source (\texttt{sun.nio.ch.Util} and \texttt{IOUtil}) shows the details. The temporary buffer is as large as the bytes remaining in the heap buffer, and it is cached per thread for the next write. It is allocated with \texttt{Unsafe.allocateMemory} rather than \texttt{allocateDirect}. The last line of Listing~\ref{lst:ch4-bytebuffer-output} shows the consequence. After a 4~MiB heap buffer was written, the \texttt{BufferPoolMXBean} for direct memory still reported one buffer of 1~MiB, the one that the program allocated itself. At the same time, Native Memory Tracking showed the category \texttt{Other} grown from 1~MiB to about 5~MiB. The 4~MiB temporary buffer is invisible to the MXBean, is not counted against \texttt{MaxDirectMemorySize}, and stays cached for the life of the thread. A server that writes large heap buffers from many threads can hold that much native memory per thread. The system property \texttt{jdk.nio.maxCachedBufferSize} limits the size of the cached buffers (by default there is no limit); writing from direct buffers, or in pieces of bounded size, avoids the copy altogether.
+A system call cannot use a heap array that the collector may move. So when a program writes a heap buffer to a channel, the \gls{jdk} first copies it into a temporary direct buffer. The \gls{jdk}~25 source (\texttt{sun.nio.ch.Util} and \texttt{IOUtil}) shows the details. The temporary buffer is as large as the bytes remaining in the heap buffer, and it is cached per thread for the next write. It is allocated with \texttt{Unsafe.allocateMemory} rather than \texttt{allocateDirect}. The last line of Listing~\ref{lst:ch4-bytebuffer-output} shows the consequence. After a 4~MiB heap buffer was written, the \texttt{BufferPoolMXBean} for direct memory still reported one buffer of 1~MiB, the one that the program allocated itself. At the same time, Native Memory Tracking showed the category \texttt{Other} grown from 1~MiB to about 5~MiB. The 4~MiB temporary buffer is invisible to the MXBean, is not counted against \texttt{MaxDirectMemorySize}, and stays cached for the life of the thread. A server that writes large heap buffers from many threads can hold that much native memory per thread. The system property \texttt{jdk.nio.maxCachedBufferSize} limits the size of the cached buffers (by default there is no limit). Writing from direct buffers avoids the copy altogether, and writing in pieces of bounded size keeps the buffers small.
 
 \subsection{A Frame Decoder}
 
-Section~\ref{sec:ch4-partial} read frames with blocking streams, which wait inside \texttt{readFully} until a frame is complete. A program that reads from channels, and in Chapter~\ref{sec:ch5-nio} from many channels with one thread, cannot wait: it must keep whatever has arrived and decode as much as it can. Listing~\ref{lst:ch4-decoder} does this with one \texttt{ByteBuffer}. After each read, it flips the buffer, peeks at the length with the absolute \texttt{getInt(index)}, which does not move the position. It takes the frame only if all of it is there, and compacts the rest for the next read. The sender writes 2000 frames as one stream, cut into pieces of random size.
+Section~\ref{sec:ch4-framing} read frames with blocking streams, which wait inside \texttt{readNBytes} until a frame is complete. A program that reads from channels, and in Chapter~\ref{sec:ch5-nio} from many channels with one thread, cannot wait. It must keep whatever has arrived and decode as much as it can. Listing~\ref{lst:ch4-decoder} does this with one \texttt{ByteBuffer}. After each read, it flips the buffer, peeks at the length with the absolute \texttt{getInt(index)}, which does not move the position. It takes the frame only if all of it is there, and compacts the rest for the next read. The sender writes 2000 frames as one stream, cut into pieces of random size.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{Length-prefixed frames decoded from a ByteBuffer, whatever the reads return}
@@ -1460,7 +1459,7 @@ public class FrameDecoder {
 \end{minted}
 \end{listing}
 
-All 2000 frames were decoded and checked, although all but one of the 1445 reads ended in the middle of a frame (Listing~\ref{lst:ch4-decoder-output}). Two details are easy to get wrong. The maximum frame size must be at most the capacity minus the header, or a frame that is too large for the buffer is never complete. The decoder then waits for ever on a full buffer. And \texttt{slice} returns a view that shares the buffer's memory: a frame handed to another thread must be copied before \texttt{compact} overwrites it.
+All 2000 frames were decoded and checked, although all but one of the 1445 reads ended in the middle of a frame (Listing~\ref{lst:ch4-decoder-output}). Two details are easy to get wrong. The maximum frame size must be at most the capacity minus the header, or a frame that is too large for the buffer is never complete. The program would not even wait for it: \texttt{read} returns 0 at once when the buffer is full, so the loop would turn for ever and use a whole processor core. And \texttt{slice} returns a view that shares the buffer's memory: a frame handed to another thread must be copied before \texttt{compact} overwrites it.
 
 \subsection{Stale Bytes: an Over-Read in Java}
 \label{sec:ch4-overread}
@@ -1477,6 +1476,7 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetAddress;
+import java.net.ProtocolException;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
@@ -1530,6 +1530,9 @@ public class BufferOverRead {
             try (Socket s = listener.accept()) {
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 int length = in.readUnsignedShort();
+                if (fixed && (length < 3 || length > POOLED.capacity())) {
+                    throw new ProtocolException("record length " + length);
+                }
                 POOLED.clear();
                 in.readFully(POOLED.array(), 0, length);   // record into the pool
                 POOLED.limit(length);
@@ -1544,11 +1547,12 @@ public class BufferOverRead {
                     byte[] echo = Arrays.copyOfRange(POOLED.array(), 3, 3 + claimed);
                     s.getOutputStream().write(echo);   // array() ignores the limit
                 }
+            } catch (IOException e) {
+                System.out.println("  server: " + e);
+            } finally {
                 if (fixed) {
                     Arrays.fill(POOLED.array(), (byte) 0); // nothing left behind
                 }
-            } catch (IOException e) {
-                System.out.println("  server: " + e);
             }
         }
     }
@@ -1567,12 +1571,18 @@ fixed server:
 \end{minted}
 \end{listing}
 
-The vulnerable server answered with \texttt{hi} followed by the rest of Alice's login record, password included (Listing~\ref{lst:ch4-overread-output}). No exception, no index out of bounds: the bytes were inside the array. The buffer's own limit would have stopped the read, but the handler copied from \texttt{array()}, which ignores position and limit, a common shortcut for speed. The fixed server does two things. Each of them is enough here, and both belong in production code. It checks the claimed length against the bytes that the record actually holds, the check that \gls{rfc}~6520 requires. And it clears the buffer when it is done, so that a reused buffer carries nothing from one request to the next. A buffer pool that hands out buffers that held secrets, keys or passwords, must clear them on return; \texttt{Arrays.fill} on the backing array, or \gls{bc}'s \texttt{org.bouncycastle.util.Arrays.clear}, does it for heap buffers.
+The vulnerable server answered with \texttt{hi} followed by the rest of Alice's login record, password included (Listing~\ref{lst:ch4-overread-output}). No exception, no index out of bounds: the bytes were inside the array. The buffer's own limit would have stopped the read, but the handler copied from \texttt{array()}, which ignores position and limit, a common shortcut for speed. The fixed server does three things:
+\begin{enumerate}
+    \item It checks the length of the record against the size of the buffer before it reads (Section~\ref{sec:ch4-framing}). Without this check, a length of 5000 ends the server's thread with an \texttt{IndexOutOfBoundsException}.
+    \item It checks the claimed length against the bytes that the record actually holds, the check that \gls{rfc}~6520 requires.
+    \item It clears the buffer in a \texttt{finally} block. So a reused buffer carries nothing from one request to the next, even after a rejected record.
+\end{enumerate}
+The second or the third step alone would have stopped this leak, but all three belong in production code. A buffer pool that hands out buffers that held secrets, keys or passwords, must clear them on return. \texttt{Arrays.fill} on the backing array, or \gls{bc}'s \texttt{org.bouncycastle.util.Arrays.clear}, does it for heap buffers.
 
 \section{Zero-Copy}
 \label{sec:ch4-zerocopy}
 
-A server that sends a file with a read-and-write loop moves every byte four times. The kernel copies it from the disk into the page cache, and \texttt{read} copies it into the program's array. Then \texttt{write} copies it into the socket's send buffer, and the network card copies it out (Figure~\ref{fig:ch4-zerocopy}). The two copies in the middle cross the boundary between the kernel and the program, and cost two system calls per buffer. \texttt{FileChannel.transferTo} asks the kernel to move the bytes from the page cache to the socket itself. The \gls{jdk}~25 source shows how: on macOS, \texttt{transferTo0} calls \texttt{sendfile}; on Linux, it tries \texttt{copy\_file\_range}, which does not accept a socket, and falls back to \texttt{sendfile}.
+A server that sends a file with a read-and-write loop moves every byte four times. The kernel copies it from the disk into the page cache, and \texttt{read} copies it into the program's array. Then \texttt{write} copies it into the socket's send buffer, and the network card copies it out (Figure~\ref{fig:ch4-zerocopy}). The two copies in the middle cross the boundary between the kernel and the program, and cost two system calls per buffer. \texttt{FileChannel.transferTo} asks the kernel to move the bytes from the page cache to the socket itself. The \gls{jdk}~25 source shows how. On macOS, \texttt{transferTo0} calls \texttt{sendfile}. On Linux, it tries \texttt{copy\_file\_range}, which does not accept a socket, and falls back to \texttt{sendfile}.
 
 \begin{figure}[H]
 \caption{Sending a file: a copy loop moves each byte through the program; transferTo keeps it in the kernel}
@@ -1599,10 +1609,10 @@ A server that sends a file with a read-and-write loop moves every byte four time
 \end{tikzpicture}
 \end{figure}
 
-Listing~\ref{lst:ch4-zerocopy} sends a 512~MiB file over loopback in three ways: a stream copy with an 8~KiB array, a channel copy through a 64~KiB direct buffer, and \texttt{transferTo}. It measures the median of five runs, and the \gls{cpu} time of the sending thread, which shows the work that each method costs the program.
+Listing~\ref{lst:ch4-zerocopy} sends a 512~MiB file over loopback in four ways. Two are stream copies, with an array of 8~KiB and one of 64~KiB. The third is a channel copy through a direct buffer of 64~KiB, and the fourth is \texttt{transferTo}. It measures the median of five runs, and the \gls{cpu} time of the sending thread, which shows the work that each method costs the program.
 
 \Needspace{12\baselineskip}
-\captionof{listing}{Sending a file three ways, with time and CPU time measured}
+\captionof{listing}{Sending a file four ways, with time and CPU time measured}
 \label{lst:ch4-zerocopy}
 \begin{minted}{java}
 package com.net.ch4;
@@ -1624,7 +1634,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 
-/** Sends a file three ways and measures time and the sender's CPU time. */
+/** Sends a file four ways and measures time and the sender's CPU time. */
 public class ZeroCopy {
 
     static final long SIZE = 512L << 20;                   // 512 MiB
@@ -1643,7 +1653,10 @@ public class ZeroCopy {
             }
         }
         try {
-            measure("stream copy, 8 KiB array", file, ZeroCopy::streamCopy);
+            measure("stream copy, 8 KiB array", file,
+                    (f, out) -> streamCopy(f, out, 8 * 1024));
+            measure("stream copy, 64 KiB array", file,
+                    (f, out) -> streamCopy(f, out, 64 * 1024));
             measure("channel copy, 64 KiB direct", file, ZeroCopy::channelCopy);
             measure("FileChannel.transferTo", file, ZeroCopy::transferTo);
         } finally {
@@ -1651,10 +1664,11 @@ public class ZeroCopy {
         }
     }
 
-    static void streamCopy(Path file, SocketChannel out) throws IOException {
+    static void streamCopy(Path file, SocketChannel out, int size)
+            throws IOException {
         try (InputStream in = new FileInputStream(file.toFile())) {
             OutputStream sock = out.socket().getOutputStream();
-            byte[] buf = new byte[8 * 1024];
+            byte[] buf = new byte[size];
             for (int n; (n = in.read(buf)) > 0; ) {
                 sock.write(buf, 0, n);                    // file -> heap -> kernel
             }
@@ -1723,17 +1737,23 @@ public class ZeroCopy {
 \caption{Output of ZeroCopy (Java 25.0.5.1, macOS, 512 MiB file in the page cache)}
 \label{lst:ch4-zerocopy-output}
 \begin{minted}[linenos=false]{text}
-stream copy, 8 KiB array      median   370 ms,  1385 MiB/s, sender CPU  351 ms
-channel copy, 64 KiB direct   median   137 ms,  3731 MiB/s, sender CPU  133 ms
-FileChannel.transferTo        median    68 ms,  7584 MiB/s, sender CPU   65 ms
+stream copy, 8 KiB array      median   574 ms,   892 MiB/s, sender CPU  435 ms
+stream copy, 64 KiB array     median   261 ms,  1959 MiB/s, sender CPU  181 ms
+channel copy, 64 KiB direct   median   184 ms,  2777 MiB/s, sender CPU  159 ms
+FileChannel.transferTo        median    81 ms,  6302 MiB/s, sender CPU   72 ms
 \end{minted}
 \end{listing}
 
-\texttt{transferTo} was about twice as fast as the direct-buffer copy and five times as fast as the stream copy, and used a fifth of its \gls{cpu} time (Listing~\ref{lst:ch4-zerocopy-output}). The measurement favours all three methods in the same way: the file had just been written, so it was in the page cache and no disk was read, and loopback has no network card. On a real network the link is usually slower than any of the three, and the gain of zero-copy shows up as \gls{cpu} time saved for other connections rather than as a faster transfer. Three limits apply:
+Listing~\ref{lst:ch4-zerocopy-output} shows two effects:
+\begin{itemize}
+    \item \textbf{The size of the buffer.} The same stream copy took 574~ms with an array of 8~KiB and 261~ms with one of 64~KiB, because it made an eighth of the system calls. Before you look for a cleverer method, use a larger buffer.
+    \item \textbf{The copies themselves.} \texttt{transferTo} was more than three times as fast as the better stream copy and more than twice as fast as the direct-buffer copy. It used less than half the \gls{cpu} time of either.
+\end{itemize}
+The measurement favours all methods in the same way. The file had just been written, so it was in the page cache and no disk was read, and loopback has no network card. On a real network the link is usually slower than any of them. The gain of zero-copy is then \gls{cpu} time saved for other connections, and not a faster transfer. Three limits apply:
 \begin{itemize}
     \item \textbf{transferTo may move fewer bytes than asked}, as \texttt{write} may, so it must be called in a loop, as \texttt{transferTo} in the listing does.
-    \item \textbf{Encryption ends it.} Bytes that must be encrypted have to pass through the program, or through a kernel that encrypts (kernel \gls{tls} on Linux), so \texttt{sendfile} does not combine with \texttt{SSLSocket} (\vthree{tls}). For this reason a secure file transfer, like the one of Chapter~\ref{sec:ch12-sec}, uses the copy loop.
-    \item \textbf{The file can change.} The kernel sends what the file holds at the moment of sending; a file that another program truncates or rewrites during the transfer sends a mixture, or fewer bytes. A protocol that sends a length first and the file after must check that the two agree.
+    \item \textbf{Encryption ends it.} Bytes that must be encrypted have to pass through the program, or through a kernel that encrypts (kernel \gls{tls} on Linux). So \texttt{sendfile} does not combine with \texttt{SSLSocket} (\vthree{tls}). For this reason a secure file transfer, like the one of Chapter~\ref{sec:ch12-sec}, uses the copy loop.
+    \item \textbf{The file can change.} The kernel sends what the file holds at the moment of sending. A file that another program truncates or rewrites during the transfer sends a mixture, or fewer bytes. A protocol that sends a length first and the file after must check that the two agree.
 \end{itemize}
 
 \section{Security: Attacks on Buffers and Framing}
@@ -1752,14 +1772,14 @@ Lying length & A header claims a negative, huge or just-too-large size & Unsigne
 Endless message & A line or a varint that never ends & A maximum for every element: line length, varint bytes, object size \\ \hline
 Slow reader & A zero window holds the send buffer and a thread (RFC~6429) & A deadline for the whole write (Section~\ref{sec:ch4-backpressure}) \\ \hline
 Slow sender & A request sent one byte at a time & A deadline for the whole read (Section~\ref{sec:ch3-timeouts}) \\ \hline
-Smuggling & Two programs frame the same bytes differently & Strict framing; reject bare \texttt{CR} and \texttt{LF} (RFC~5321, RFC~9112) \\ \hline
+Smuggling & Two programs frame the same bytes differently & Strict framing; refuse a bare \texttt{CR}, and a bare \texttt{LF} too, even where it is allowed (RFC~9112) \\ \hline
 Over-read & A claimed length larger than the data returns stale bytes & Check claimed against actual length; clear reused buffers \\ \hline
 Truncation & The connection is cut and a partial message looks complete & Length-prefixed or explicitly ended messages, not the end of the stream \\ \hline
 Two encodings & A value has several valid encodings, so filters and signatures disagree & Canonical formats (\gls{der}); re-encode and compare \\ \hline
 \end{tabular}
 \end{table}
 
-Two points cut across the table. First, every limit must hold for the whole connection, not only for one message. A server that limits frames to 1~MiB but allows a thousand frames in flight per connection, or a thousand connections per client, has only moved the problem (Chapters~\ref{sec:ch6-cs} and~\ref{sec:ch7-scale}). Second, framing gives no integrity. A man in the middle can change a length, cut a stream, or insert a frame, and the checks of this chapter only make the receiver fail cleanly. Only cryptography makes such changes detectable: the secure channel of Chapter~\ref{sec:ch12-sec} authenticates every frame, its length and its position in the stream, and marks the last frame so that truncation is detected.
+Two points cut across the table. First, every limit must hold for the whole connection, not only for one message. Suppose a server limits frames to 1~MiB, but allows a thousand frames in flight per connection, or a thousand connections per client. It has only moved the problem (Chapters~\ref{sec:ch6-cs} and~\ref{sec:ch7-scale}). Second, framing gives no integrity. A man in the middle can change a length, cut a stream, or insert a frame, and the checks of this chapter only make the receiver fail cleanly. Only cryptography makes such changes detectable. The secure channel of Chapter~\ref{sec:ch12-sec} authenticates every frame, its length and its position in the stream. It also marks the last frame, so that truncation is detected.
 
 \section{Choosing}
 \label{sec:ch4-choosing}
@@ -1784,14 +1804,14 @@ Two points cut across the table. First, every limit must hold for the whole conn
     \item A \texttt{write} copies bytes into the kernel's send buffer, a \texttt{read} takes them from the receive buffer. The receive window is the free space of the receiver's buffer; when it is zero, the sender stops and its \texttt{write} blocks, in the state \texttt{RUNNABLE}.
     \item A zero window may last for ever: \gls{rfc}~9293 requires probes and forbids \gls{tcp} from closing the connection, so a peer that never reads can hold a writer indefinitely. Java has no write timeout; a watchdog that closes the socket provides a deadline.
     \item Blocking writes are back-pressure; unbounded queues destroy it.
-    \item Each \texttt{write} on a socket stream is a system call; \texttt{writeBytes} makes one per character. \texttt{flush} moves bytes into the kernel, not to the peer. \texttt{PrintWriter} hides write errors.
+    \item Each \texttt{write} on a socket stream is at least one system call; \texttt{writeBytes} makes one per character. \texttt{flush} moves bytes into the kernel, not to the peer. \texttt{PrintWriter} hides write errors.
     \item \texttt{read} returns any number of bytes from one; fixed-size fields need \texttt{readNBytes}, \texttt{readFully} or \gls{bc}'s \texttt{Streams.readFully}.
     \item Messages are framed by delimiters, length prefixes, self-describing encodings or the end of the stream. Lenient delimiters enable smuggling; unchecked lengths exhaust memory; the end of the stream cannot detect truncation.
     \item QUIC integers allow non-minimal encodings; \gls{der} allows exactly one. \gls{bc}'s \texttt{ASN1InputStream} parses BER, checks lengths against a limit that defaults to the maximum heap, and allocates as bytes arrive.
     \item A \texttt{ByteBuffer} has position, limit and capacity; \texttt{flip}, \texttt{compact} and \texttt{clear} move them without erasing bytes. It is big-endian by default.
     \item Writing a heap buffer to a channel copies it into a per-thread temporary direct buffer that the \texttt{BufferPoolMXBean} does not see.
     \item Reused buffers carry stale data: a trusted claimed length leaks it, as Heartbleed did.
-    \item \texttt{transferTo} uses \texttt{sendfile} on macOS and Linux and was twice as fast as a direct-buffer copy, with half the \gls{cpu} time.
+    \item \texttt{transferTo} uses \texttt{sendfile} on macOS and Linux and was more than twice as fast as a direct-buffer copy, with less than half the \gls{cpu} time. A larger buffer alone made a stream copy twice as fast.
 \end{itemize}
 
 \section{Further Reading}

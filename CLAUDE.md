@@ -100,14 +100,15 @@ This book follows the conventions of volume 1. Read `../java_security/CLAUDE.md`
 
 ## Editorial rules (from the audit of December 2026)
 
-- **One voice.** Short sentences (about 15 words on average, rarely over 35) and "you", in every chapter. Chapters 1-6 are still longer and more formal than 7-12: move towards the later ones when you edit them.
+- **One voice.** Short sentences (about 15 words on average, rarely over 35) and "you", in every chapter. Chapters 1-3 are still longer and more formal than 7-12: move towards the later ones when you edit them.
 - **When a chapter is added, removed or moved**, update everything that `\ref` does not reach: the outline and the written-out count in the Introduction, Figure `fig:ch1-map`, the count in `network.tex`, the back cover, `README.md`, this file, and sentences such as "outside the scope".
 - **This volume or Volume 3?** The protocols (TLS, HTTP, SMTP, FTP, ...) belong to Volume 3. Never write "the protocols of this volume". Call this text "this volume", not "this book".
 - **Mention every figure, table and listing in the text**, output listings too, and vary the wording.
 - **Vary the chapter openings**: not the same kind of opening (a story from daily life) more than two or three times in a row.
 - **Claims:** do not say that programs use only the loopback interface or print the same everywhere (`FailureDemo` does not, and times and ports differ). Check "added in Java X" in the documentation of X and of the version before it.
 - **Spelling and words:** British spelling; "for ever" and not "forever"; "at once" only for "immediately", otherwise "at the same time".
-- **Audit status:** the Introduction, chapters 1-3 and the Conclusion were read in full; the other chapters and the appendices only with scripts. Next: chapters 4-6. To check there: the blocked writer and the maximum frame size (4), prompt accept, idle expiry and connection limits (6), the full list of exceptions (9), slowloris from the server's side (12).
+- **Audit status:** the Introduction, chapters 1-6 and the Conclusion were read in full and repaired; the other chapters and the appendices only with scripts. Next: chapters 7-9. To check there: the full list of exceptions (9), slowloris from the server's side (12), and the sentence in chapter 12 that says Section `sec:ch8-server` builds a limit for each address or customer (that section builds one line per client, not a limit on connections).
+- **Limits found by attacking our own servers:** `FrameServer.decode` sets `frameSince` back to 0 after a whole frame (otherwise a fast honest client is cut off). `AsyncServer` accepts at most `EventLoop.BUFFERS` clients and closes half frames after one second. `SyncServer` leaves out its two deadlines on purpose, and the text says so. Keep these when you change the programs.
 - **Skills:** `write-book-chapter` for new text, `book-editorial-audit` for the audit and its scripts (`check_latex.py`, `check_pdf.py`, `apply_edits.py`), `create-technical-book` for a new volume. They are installed for Claude Code and for Gemini.
 
 ## Gotchas
@@ -115,6 +116,7 @@ This book follows the conventions of volume 1. Read `../java_security/CLAUDE.md`
 - The editor (VS Code) builds `main.pdf` after every save. A second build at the same time damages `main.aux` and `main.toc` and stops with errors that have nothing to do with the text. Build in a copy (`build_copy.sh` of the skill `write-book-chapter`), or wait until `latexmk` has finished.
 - Chapters are loaded with `\import`, so paths in `\inputminted` are relative to the chapter folder.
 - Never commit local comments that switch chapters off in `main.tex`.
+- `preamble/preamble.tex` wraps `\captionof` so that it keeps `\parskip`; without that, the space between paragraphs is gone after the first long listing. Volumes 1 and 3 do not have this repair yet.
 - Do not name a TikZ style `in`, `cap` or `step`.
 - Cover text with `\coverspaced` must be plain letters and spaces.
 - Shell heredocs: end them with a bare `EOF` on its own line (a stray `\EOF` swallows the rest of the script).

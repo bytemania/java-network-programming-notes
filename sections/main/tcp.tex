@@ -988,7 +988,7 @@ backlog 16: 16 connections completed, then SocketTimeoutException after 500 ms
 
 On macOS, exactly \emph{backlog} connections complete (Listing~\ref{lst:ch3-backlog-output}). The next \texttt{connect} does not fail with a reset: the kernel drops the \texttt{SYN}, the client retransmits it, and only the 500-millisecond timeout ends the attempt. As soon as the server accepts one connection, there is room again. The \texttt{ServerSocket} documentation says that a connection is ``refused'' when the queue is full, but the systems of this volume drop the \texttt{SYN} instead, so that the client tries again. Linux sends a reset only if \texttt{tcp\_abort\_on\_overflow} is set. The kernel also caps the backlog: \texttt{kern.ipc.somaxconn} is 128 on this Mac, and \texttt{net.core.somaxconn} defaults to 4096 on Linux since kernel~5.4.
 
-Two lessons follow. First, a slow server makes its clients wait on connect timeouts, not on errors, so clients need a connect timeout and servers need to call \texttt{accept} promptly, the subject of Chapter~\ref{sec:ch6-cs}. Second, a connection that succeeded is not yet served: a client that sends a request into a full accept queue waits for its read timeout.
+Two lessons follow. First, a slow server makes its clients wait on connect timeouts, not on errors, so clients need a connect timeout and servers need to call \texttt{accept} promptly, as Section~\ref{sec:ch7-burst} measures. Second, a connection that succeeded is not yet served: a client that sends a request into a full accept queue waits for its read timeout.
 
 \section{Timeouts}
 \label{sec:ch3-timeouts}

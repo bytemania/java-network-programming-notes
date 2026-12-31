@@ -1471,26 +1471,26 @@ The most useful part is in the middle. Packet~5 confirms the question after 0.04
 \end{tikzpicture}
 \end{figure}
 
-The flags are worth learning by heart. Table~\ref{tab:ch9-flags} explains what you will see. The first seven lines are everyday life, the last four are rare. Table~\ref{tab:ch3-flags} has the same flags as bits of the header.
+The flags are worth learning by heart. Table~\ref{tab:ch9-flags} explains what you will see. The first seven lines are everyday life, the last four are rare. The last column names the packets of Listing~\ref{lst:ch9-cap-healthy} that have these flags. Table~\ref{tab:ch3-flags} has the same flags as bits of the header.
 
 \begin{table}[H]
 \caption{The flags as tcpdump prints them}
 \label{tab:ch9-flags}
 \centering
-\begin{tabular}{>{\raggedright\arraybackslash}p{1.35cm}>{\raggedright\arraybackslash}p{2.95cm}>{\raggedright\arraybackslash}p{5.85cm}>{\raggedright\arraybackslash}p{2.8cm}}
+\begin{tabular}{>{\raggedright\arraybackslash}p{1.2cm}>{\raggedright\arraybackslash}p{3.8cm}>{\raggedright\arraybackslash}p{6.2cm}>{\raggedright\arraybackslash}p{2.0cm}}
 \hline
-\textbf{Flags} & \textbf{Name} & \textbf{What it means in practice} & \textbf{Example} \\ \hline\hline
-\texttt{[S]} & SYN (synchronize) & Please open a connection: step 1 of the handshake & Listing~\ref{lst:ch9-cap-healthy}, packet 1 \\ \hline
-\texttt{[S.]} & SYN + ACK & The server agrees and confirms the request: step 2 & Listing~\ref{lst:ch9-cap-healthy}, packet 2 \\ \hline
-\texttt{[.]} & ACK \mbox{(acknowledgment)} & I have received everything up to this number. Long data also travels in such packets, so look at the length & Listing~\ref{lst:ch9-cap-healthy}, packets 3 and 5 \\ \hline
-\texttt{[P.]} & PSH + ACK (push) & Here is data, give it to the program at once & Listing~\ref{lst:ch9-cap-healthy}, packets 4 and 6 \\ \hline
-\texttt{[F.]} & FIN + ACK (finish) & I have no more data to send. The other side may still send & Listing~\ref{lst:ch9-cap-healthy}, packets 8 and 10 \\ \hline
-\texttt{[R]} & RST (reset) & The connection is broken off at once & -- \\ \hline
-\texttt{[R.]} & RST + ACK & The same, and it confirms what came before. This is the answer of a closed port & Listing~\ref{lst:ch9-cap-noconn}, packet 2 \\ \hline
-\texttt{[.U]} & URG (urgent) & Some of the data is urgent. Hardly used today & -- \\ \hline
-\texttt{[.E]} & ECE (ECN echo) & A router on the way reports a traffic jam & -- \\ \hline
-\texttt{[.W]} & CWR (congestion window reduced) & Answer to \texttt{E}: I am sending more slowly now & -- \\ \hline
-\texttt{[none]} & No flag at all & Never normal. Often a port scan (``null scan'') & -- \\ \hline
+\textbf{Flags} & \textbf{Name} & \textbf{What it means in practice} & \textbf{Packet} \\ \hline\hline
+\texttt{[S]} & SYN (synchronize) & Please open a connection (step 1) & 1 \\ \hline
+\texttt{[S.]} & SYN + ACK & The server agrees (step 2) & 2 \\ \hline
+\texttt{[.]} & ACK (acknowledgment) & Everything up to this number is here. Long data travels in such packets too & 3 and 5 \\ \hline
+\texttt{[P.]} & PSH + ACK (push) & Here is data; give it to the program now & 4 and 6 \\ \hline
+\texttt{[F.]} & FIN + ACK (finish) & No more data from this side & 8 and 10 \\ \hline
+\texttt{[R]} & RST (reset) & The connection is broken off & -- \\ \hline
+\texttt{[R.]} & RST + ACK & Broken off, or the port is closed & Listing~\ref{lst:ch9-cap-noconn} \\ \hline
+\texttt{[.U]} & URG (urgent) & Urgent data; hardly used today & -- \\ \hline
+\texttt{[.E]} & ECE (ECN echo) & A router reports a traffic jam & -- \\ \hline
+\texttt{[.W]} & CWR (window reduced) & Answer to \texttt{E}: I send more slowly now & -- \\ \hline
+\texttt{[none]} & No flag at all & Never normal; often a port scan & -- \\ \hline
 \end{tabular}
 \end{table}
 

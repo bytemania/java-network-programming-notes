@@ -1810,6 +1810,8 @@ with a deadline
 \end{minted}
 \end{listing}
 
+Without a deadline, the kitchen and the store finish their work for a customer who has gone (Listing~\ref{lst:ch11-chain-output} and Figure~\ref{fig:ch11-chain}). On a busy day this is dangerous: the slower the servers are, the more customers leave, and the more work is done for nobody. With a deadline, the kitchen sees that 194~ms are not enough. It refuses at once. No more work is wasted, and the customer knows it after 313~ms instead of 517.
+
 \begin{figure}[H]
 \caption{Three services work 300 ms each, one after the other (measured)}
 \label{fig:ch11-chain}
@@ -1870,8 +1872,6 @@ with a deadline
   \node[anchor=west] at (11.30,-6.00) {ms};
 \end{tikzpicture}
 \end{figure}
-
-Without a deadline, the kitchen and the store finish their work for a customer who has gone (Listing~\ref{lst:ch11-chain-output} and Figure~\ref{fig:ch11-chain}). On a busy day this is dangerous: the slower the servers are, the more customers leave, and the more work is done for nobody. With a deadline, the kitchen sees that 194~ms are not enough. It refuses at once. No more work is wasted, and the customer knows it after 313~ms instead of 517.
 
 The rules are short:
 \begin{enumerate}

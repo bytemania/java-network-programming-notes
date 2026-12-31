@@ -18,7 +18,7 @@ The price is that the program must do by itself what the blocked thread did for 
 The chapter covers:
 \begin{itemize}
     \item channels, blocking and non-blocking modes, and what each operation returns when it cannot do its work now (Section~\ref{sec:ch5-channels});
-    \item non-blocking connects: many at once, under one deadline (Section~\ref{sec:ch5-connect});
+    \item non-blocking connects: many at the same time, under one deadline (Section~\ref{sec:ch5-connect});
     \item the \texttt{Selector}: its key sets, level triggering, \texttt{wakeup}, and \texttt{kqueue} and \texttt{epoll} underneath (Section~\ref{sec:ch5-selector});
     \item an echo server for a thousand connections on one thread (Section~\ref{sec:ch5-echo});
     \item partial writes and the correct use of \texttt{OP\_WRITE} (Section~\ref{sec:ch5-partial});
@@ -202,12 +202,12 @@ Four lines of Listing~\ref{lst:ch5-basics-output} deserve attention:
 \section{Connecting without Waiting}
 \label{sec:ch5-connect}
 
-In non-blocking mode, \texttt{connect} sends the \texttt{SYN} and returns \texttt{false}. When the handshake has succeeded or failed, the selector reports the channel as ready for \texttt{OP\_CONNECT}, and the program calls \texttt{finishConnect}, which returns \texttt{true} or throws the exception that a blocking \texttt{connect} would have thrown. Readiness therefore does not mean success, only that the answer is known.
+In non-blocking mode, \texttt{connect} sends the \texttt{SYN} and returns \texttt{false}. When the handshake has succeeded or failed, the selector reports the channel as ready for \texttt{OP\_CONNECT}. The program then calls \texttt{finishConnect}, which returns \texttt{true} or throws the exception that a blocking \texttt{connect} would have thrown. Readiness therefore does not mean success, only that the answer is known.
 
 This makes it possible to try many addresses at the same time under a single deadline, for example every address of a name with several, or every node of a cluster. Listing~\ref{lst:ch5-connect} tries four: two open ports, a closed one, and one with a full accept queue, which drops the \texttt{SYN} as Section~\ref{sec:ch3-lifecycle} showed.
 
 \Needspace{12\baselineskip}
-\captionof{listing}{Many connects at once on one thread, all under one deadline}
+\captionof{listing}{Many connects at the same time on one thread, all under one deadline}
 \label{lst:ch5-connect}
 \begin{minted}{java}
 package com.net.ch5;
@@ -223,7 +223,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
-/** Many connects at once on one thread, all under one deadline. */
+/** Many connects at the same time on one thread, all under one deadline. */
 public class ConnectMany {
 
     record Attempt(String name, InetSocketAddress address) { }
@@ -316,7 +316,7 @@ full backlog deadline passed, closed (1001 ms)
 \end{minted}
 \end{listing}
 
-The three attempts that got an answer were settled as soon as it came, and the fourth was given up after one second (Listing~\ref{lst:ch5-connect-output}). Done one after another with blocking connects, the hanging address would have delayed the ones after it. Three rules follow from the documentation and the source of \texttt{SocketChannel}:
+The three attempts that got an answer were settled long before the deadline, and the fourth was given up after one second (Listing~\ref{lst:ch5-connect-output}). Done one after another with blocking connects, the hanging address would have delayed the ones after it. Three rules follow from the documentation and the source of \texttt{SocketChannel}:
 \begin{itemize}
     \item \textbf{Check the return value of \texttt{connect}.} It may be \texttt{true} for a local address. In that case no connection is pending, and \texttt{OP\_CONNECT} is never reported.
     \item \textbf{Remove \texttt{OP\_CONNECT} after \texttt{finishConnect}}, by setting the interest to \texttt{OP\_READ} or \texttt{OP\_WRITE} (here the channel is closed instead).
@@ -328,9 +328,9 @@ The three attempts that got an answer were settled as soon as it came, and the f
 
 \subsection{Keys and Their Three Sets}
 
-\texttt{channel.register(selector, ops, attachment)} connects a channel to a selector and returns a \texttt{SelectionKey}. The key holds four things: the channel, the \textbf{interest set} (what the program wants to know about), the \textbf{ready set} (what the last selection found), and an \textbf{attachment}, any object, in which the program keeps the state of the connection. The four operations are \texttt{OP\_ACCEPT}, \texttt{OP\_CONNECT}, \texttt{OP\_READ} and \texttt{OP\_WRITE}.
+\texttt{channel.register(selector, ops, attachment)} connects a channel to a selector and returns a \texttt{SelectionKey}. The key holds four things: the channel, the \textbf{interest set} (what the program wants to know about), the \textbf{ready set} (what the last selection found), and an \textbf{attachment}. The attachment can be any object, and the program keeps the state of the connection in it. The four operations are \texttt{OP\_ACCEPT}, \texttt{OP\_CONNECT}, \texttt{OP\_READ} and \texttt{OP\_WRITE}.
 
-The selector keeps its keys in three sets (Figure~\ref{fig:ch5-selector}): the \textbf{key set} with every registration, the \textbf{selected-key set} with the keys that were found ready, and the \textbf{cancelled-key set} with the keys that are to be removed.
+The selector keeps its keys in three sets (Figure~\ref{fig:ch5-selector}). The \textbf{key set} holds every registration, the \textbf{selected-key set} the keys that were found ready, and the \textbf{cancelled-key set} the keys that are to be removed.
 
 \begin{figure}[H]
 \caption{A selector: registrations, the selection, and the loop that handles the ready keys}
@@ -496,7 +496,7 @@ Two smaller points: the ready set is only valid just after a selection reported 
 
 A selector belongs to one thread, the one that runs the loop. The class is safe to use from other threads, but the selected-key set is not, and the state in the attachments is only simple because a single thread touches it. The usual rule is that other threads do two things only: put a task in a thread-safe queue, and call \texttt{wakeup}. The loop then returns from \texttt{select} and takes the task.
 
-\texttt{wakeup} cannot be lost. If no thread is waiting, the next \texttt{select} returns at once, as the line ``wakeup before select'' shows. The order ``queue first, then \texttt{wakeup}'' is therefore always safe. A changed interest set is a different matter: the documentation says that a change made during a selection is seen only by the \emph{next} one, so a thread that changes it from outside must also call \texttt{wakeup}.
+\texttt{wakeup} cannot be lost. If no thread is waiting, the next \texttt{select} returns at once, as the line ``wakeup before select'' shows. The order ``queue first, then \texttt{wakeup}'' is therefore always safe. A changed interest set is a different matter. The documentation says that a change made during a selection is seen only by the \emph{next} one. So a thread that changes it from outside must also call \texttt{wakeup}.
 
 A cancelled key stays in the key set until the next selection, as the last two lines show. The same holds after closing a channel. An action may therefore meet keys that are no longer valid, and operations on such a key throw \texttt{CancelledKeyException}: check \texttt{isValid} wherever a key was kept for later.
 
@@ -525,9 +525,9 @@ Both systems keep the list of watched descriptors in the kernel, and a wait retu
 \section{An Echo Server on One Thread}
 \label{sec:ch5-echo}
 
-Listing~\ref{lst:ch5-echo} is a complete server in the shape that all others in this chapter share: a loop that selects, a method that accepts, and a method that moves one connection forward by as much as is possible now.
+Listing~\ref{lst:ch5-echo} is a complete server in the shape that all others in this chapter share. A loop selects, one method accepts, and another moves one connection forward by as much as is possible now.
 
-The method \texttt{echo} contains no waiting and no special cases. It reads what has arrived into the free part of the buffer, writes what the kernel takes, and then \emph{computes} the interest set from the state: read if there is room and the client has not ended, write if something is left to send. If neither holds, the connection is finished.
+The method \texttt{echo} contains no waiting and no special cases. It reads what has arrived into the free part of the buffer, and writes what the kernel takes. Then it \emph{computes} the interest set from the state: read if there is room and the client has not ended, write if something is left to send. If neither holds, the connection is finished.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{An echo server for any number of connections, on one thread}
@@ -703,7 +703,7 @@ A thousand clients sent 100\,000 bytes each and got them back, over up to 916 co
 \section{Partial Writes and OP\_WRITE}
 \label{sec:ch5-partial}
 
-A blocking \texttt{write} returns when everything is in the send buffer. A non-blocking one returns when the send buffer is full, and the caller must send the rest later. Listing~\ref{lst:ch5-partial} sends 16~MiB to a slow reader in four ways: once, ignoring the result; in a loop until it is done; with a selector, asking for \texttt{OP\_WRITE} only while data is left; and with a selector that never stops asking. The two selector variants then keep the connection open for one more second.
+A blocking \texttt{write} returns when everything is in the send buffer. A non-blocking one returns when the send buffer is full, and the caller must send the rest later. Listing~\ref{lst:ch5-partial} sends 16~MiB to a slow reader in four ways. The first writes once and ignores the result, and the second writes in a loop until all is done. The third uses a selector and asks for \texttt{OP\_WRITE} only while data is left. The fourth never stops asking. The two selector variants then keep the connection open for one more second.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{One response of 16 MiB on a non-blocking channel, written in four ways}
@@ -952,6 +952,7 @@ public class FrameServer implements Runnable {
                 }
                 in.getInt();
                 answer(in.getInt());
+                frameSince = 0;                  // this frame is complete
             }
             in.compact();
             boolean half = in.position() > 0 && !completeFrame();
@@ -1090,9 +1091,9 @@ Section~\ref{sec:ch4-backpressure} needed a watchdog to stop a blocked \texttt{w
     \item an \textbf{idle limit} since the last request, against connections that are opened and forgotten. The keep-alive of Section~\ref{sec:ch3-keepalive} does not catch these, because the peer's kernel answers it.
 \end{itemize}
 
-The first two measure from the \emph{start} of a message and not from the last byte, so slow progress does not extend them. The sweep visits every connection ten times a second, which is fine for a thousand; for many more, servers keep the deadlines in a priority queue or a timer wheel.
+The first two measure from the \emph{start} of a message and not from the last byte, so slow progress does not extend them. When a whole frame has been decoded, \texttt{decode} sets \texttt{frameSince} back to 0. Without that line, a fast and honest client whose reads always end inside a frame would look like a slow one, and would be cut off after a second. The sweep visits every connection ten times a second, which is fine for a thousand; for many more, servers keep the deadlines in a priority queue or a timer wheel.
 
-Listing~\ref{lst:ch5-clients} attacks the server while it works. It starts 200 honest clients that check every answer, together with five others: one announces a frame of 2~GiB, one sends a byte every half second, one sends requests and never reads, one reads a byte every 10~ms, and one stays silent.
+Listing~\ref{lst:ch5-clients} attacks the server while it works. It starts 200 honest clients that check every answer, together with five hostile ones. One announces a frame of 2~GiB, and one sends a byte every half second. One sends requests and never reads, one reads a byte every 10~ms, and one stays silent.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{200 honest clients and five hostile ones against one server}
@@ -1222,16 +1223,16 @@ public class FrameClients {
 \label{lst:ch5-clients-output}
 \begin{minted}[linenos=false]{text}
 0.0 s: closed, request length 2147483647 (most queued: 0 KiB)
-honest: 200 clients, 100 answers each, all correct; slowest answer 28 ms
+honest: 200 clients, 100 answers each, all correct; slowest answer 42 ms
 1.1 s: closed, frame deadline, 3 bytes of a frame (most queued: 0 KiB)
-2.1 s: closed, write deadline, 128 KiB still queued (most queued: 265 KiB)
-2.2 s: closed, write deadline, 280 KiB still queued (most queued: 280 KiB)
+2.1 s: closed, write deadline, 67 KiB still queued (most queued: 256 KiB)
+2.1 s: closed, write deadline, 304 KiB still queued (most queued: 304 KiB)
 3.1 s: closed, idle (most queued: 0 KiB)
 connections left: 0
 \end{minted}
 \end{listing}
 
-All 20\,000 honest answers were correct, and the slowest took 28~ms, while the hostile clients were removed one by one (Listing~\ref{lst:ch5-clients-output}). The false length was refused at once, before any memory was allocated for it. The byte-by-byte client had sent three bytes when its second was over. The two bad readers held at most 280~KiB. The limit is 320~KiB, the high-water mark plus one answer, because the check comes after an answer is queued. The most that all clients together can make this server queue is therefore known in advance: 320~KiB times \texttt{MAX\_CONNECTIONS}, or 320~MB. If that is too much, one of the three numbers must go down.
+All 20\,000 honest answers were correct, and the slowest took 42~ms, while the hostile clients were removed one by one (Listing~\ref{lst:ch5-clients-output}). The false length was refused at once, before any memory was allocated for it. The byte-by-byte client had sent three bytes when its second was over. The two bad readers held at most 304~KiB. The limit is 320~KiB, the high-water mark plus one answer, because the check comes after an answer is queued. The most that all clients together can make this server queue is therefore known in advance: 320~KiB times \texttt{MAX\_CONNECTIONS}, or about 330~MB. If that is too much, one of the three numbers must go down.
 
 \section{Keeping Work off the Loop}
 \label{sec:ch5-offload}
@@ -1364,7 +1365,9 @@ public class LoginServer implements Runnable {
                 request(key, password);
             }
         } catch (IOException e) {
-            close(key);
+            if (key.channel() != listener) {     // never close the listener
+                close(key);
+            }
         }
     }
 
@@ -1474,13 +1477,13 @@ public class LoginServer implements Runnable {
 \caption{Output of LoginServer (Java 25.0.5.1, macOS, bcprov-jdk18on 1.87)}
 \label{lst:ch5-login-output}
 \begin{minted}[linenos=false]{text}
-no logins             ping median   0.20 ms, p99   3.34 ms, max   5.30 ms;   0 logins
-checked on the loop   ping median  56.46 ms, p99  62.26 ms, max  62.26 ms; 104 logins
-checked by 2 workers  ping median   0.17 ms, p99   0.38 ms, max   4.69 ms; 190 logins
+no logins             ping median   0.24 ms, p99   2.98 ms, max   4.41 ms;   0 logins
+checked on the loop   ping median  64.22 ms, p99  78.64 ms, max  78.64 ms;  90 logins
+checked by 2 workers  ping median   0.20 ms, p99   3.74 ms, max  11.19 ms; 141 logins
 \end{minted}
 \end{listing}
 
-With four clients logging in, the median ping rose from 0.20~ms to 56~ms when the loop did the checking, and stayed at 0.17~ms when the workers did (Listing~\ref{lst:ch5-login-output}). Each ping had to wait for the logins that were ready before it; in other runs of the same program the median was as high as 118~ms. The number of logins almost doubled too, from 104 to 190, because two threads worked on them. The largest values vary from run to run, even without logins.
+With four clients logging in, the median ping rose from 0.24~ms to 64~ms when the loop did the checking, and stayed at 0.20~ms when the workers did (Listing~\ref{lst:ch5-login-output}). Each ping had to wait for the logins that were ready before it; in other runs of the same program the median was as high as 118~ms. The number of logins rose too, from 90 to 141, because two threads worked on them. The largest values vary from run to run, even without logins.
 
 The hand-over has four rules, all visible in the code:
 \begin{itemize}
@@ -1660,7 +1663,7 @@ gathering write  200,000 frames of 4 + 1024 bytes:  855 ms
 \end{minted}
 \end{listing}
 
-Two writes took almost twice as long as one (Listing~\ref{lst:ch5-gather-output}). Copying both parts into one buffer was as fast as the gathering write, at this size: copying one kibibyte costs far less than a system call. The advantage of gathering is that no copy and no extra buffer are needed, which counts when the body is large or is shared, for example one message sent to a thousand clients, each through its own \texttt{duplicate()}.
+Two writes took almost twice as long as one (Listing~\ref{lst:ch5-gather-output}). Copying both parts into one buffer was as fast as the gathering write, at this size: copying one kibibyte costs far less than a system call. The advantage of gathering is that no copy and no extra buffer are needed, which counts when the body is large or is shared. An example is one message sent to a thousand clients, each through its own \texttt{duplicate()}.
 
 A gathering write can also be partial. The loop in the listing handles that: each call goes on from the positions of the buffers, wherever the last one stopped (Figure~\ref{fig:ch5-gather}, bottom). One call also takes only a limited number of buffers. Of 3000 buffers it wrote 1024, the system's \texttt{IOV\_MAX}. Scattering reads are used less. They fit messages with a header of fixed size, but like any read they may stop in the middle of the header, so they do not replace a decoder.
 
@@ -1802,7 +1805,7 @@ public class AsyncEcho {
             ch.read(ByteBuffer.allocate(8));     // nothing will arrive
             ch.read(ByteBuffer.allocate(8));
         } catch (ReadPendingException e) {
-            System.out.println("two reads at once: " + e);
+            System.out.println("second read: " + e);
         }
         Thread.sleep(100);
         group.shutdownNow();
@@ -1823,8 +1826,8 @@ client: three
 read: InterruptedByTimeoutException
 next read: Reading not allowed due to timeout or cancellation
 silent client: read -1
-pool-1-thread-1: read -1
-two reads at once: java.nio.channels.ReadPendingException
+pool-1-thread-2: read -1
+second read: java.nio.channels.ReadPendingException
 accept: AsynchronousCloseException
 group terminated: true
 \end{minted}
@@ -1846,6 +1849,13 @@ On Windows, completion is what the kernel itself offers (I/O completion ports). 
 
 An event loop resists some attacks better than a thread per connection: an idle or slow client costs a few kilobytes and no thread. Slowloris, which keeps many connections open with unfinished requests (CVE-2007-6750 describes it for Apache~httpd), exhausts the threads of a thread-based server long before it troubles a loop. But the loop is a single point of failure. Table~\ref{tab:ch5-attacks} lists what can go wrong; most entries are bugs that an attacker can trigger on purpose.
 
+Some of the entries need a comment:
+\begin{itemize}
+    \item \textbf{Fairness.} The servers of this chapter call \texttt{read} once per round, not until it returns 0. With level triggering nothing is lost, since the rest is reported again, and one client that sends at full speed cannot keep the loop to itself. Section~\ref{sec:ch8-loop} measures the difference.
+    \item \textbf{No descriptors.} When the limit is reached, \texttt{accept} throws an exception and does not say which connection it concerns. A test on macOS with a limit of 200 descriptors showed one failed \texttt{accept}, after which the listener was no longer ready: the waiting connection was gone. The \texttt{accept(2)} page of Linux lists the same error (\texttt{EMFILE}). If the connection stays in the queue there, a level-triggered listener is reported again and again, and the loop spins until a descriptor is free. The safe design is the one of \texttt{FrameServer}: count the connections and refuse them well below the limit.
+    \item \textbf{A spinning selector that is not your fault.} Early versions of Java on Linux had a bug in which \texttt{select} returned at once with nothing selected, again and again. Netty still carries the remedy in its \texttt{NioEventLoop}: after 512 such returns in a row, it opens a new selector and moves all channels to it. On a current \gls{jdk}, look for the reason in your own loop first.
+\end{itemize}
+
 \begin{table}[H]
 \caption{Attacks on event loops, classic bugs, and their defences}
 \label{tab:ch5-attacks}
@@ -1864,13 +1874,6 @@ No descriptors & \texttt{accept} fails with ``Too many open files'' & Limit conn
 Mixed-up buffers & A buffer is reused or changed while a write or a worker still uses it & One owner per buffer; copy what leaves the loop \\ \hline
 \end{tabular}
 \end{table}
-
-Some of these need a comment:
-\begin{itemize}
-    \item \textbf{Fairness.} The servers of this chapter call \texttt{read} once per round, not until it returns 0. With level triggering nothing is lost, since the rest is reported again, and one client that sends at full speed cannot keep the loop to itself. Section~\ref{sec:ch8-loop} measures the difference.
-    \item \textbf{No descriptors.} When the limit is reached, \texttt{accept} throws an exception and does not say which connection it concerns. A test on macOS with a limit of 200 descriptors showed one failed \texttt{accept}, after which the listener was no longer ready: the waiting connection was gone. The \texttt{accept(2)} page of Linux lists the same error (\texttt{EMFILE}). If the connection stays in the queue there, a level-triggered listener is reported again and again, and the loop spins until a descriptor is free. The safe design is the one of \texttt{FrameServer}: count the connections and refuse them well below the limit.
-    \item \textbf{A spinning selector that is not your fault.} Early versions of Java on Linux had a bug in which \texttt{select} returned at once with nothing selected, again and again. Netty still carries the remedy in its \texttt{NioEventLoop}: after 512 such returns in a row, it opens a new selector and moves all channels to it. On a current \gls{jdk}, look for the reason in your own loop first.
-\end{itemize}
 
 As in Chapter~\ref{sec:ch4-buffers}, nothing here protects the content. A \texttt{SocketChannel} carries plain bytes; encrypting them in an event loop means keeping the state of the encryption per connection as well, partial records included. For \gls{tls} that is the task of \texttt{SSLEngine} (\vthree{tls}).
 
@@ -2008,7 +2011,7 @@ Listing~\ref{lst:ch5-order-output} shows why this error is easy to make and hard
 
 Without a \texttt{ByteBuffer}, \texttt{Pack} from \gls{bc} has a method for each order, and \texttt{Integer.reverseBytes} converts a number that was read the wrong way round. \texttt{ByteOrder.nativeOrder} is for data that stays on one machine, never for a protocol: the same program would then write different bytes on different processors.
 
-Little-endian is not wrong in itself, and cryptography uses it often. ChaCha20 (\gls{rfc}~8439), X25519 (\gls{rfc}~7748) and Argon2 (\gls{rfc}~9106), which Section~\ref{sec:ch5-offload} used, all define their numbers in little-endian order. A protocol can therefore have big-endian lengths around little-endian cryptography. The rules are simple: a specification names the order of every number, a new protocol uses big-endian unless there is a reason against it, and the code sets the order explicitly when it is not the default. Chapter~\ref{sec:ch10-interop} returns to this with peers in other languages.
+Little-endian is not wrong in itself, and cryptography uses it often. ChaCha20 (\gls{rfc}~8439), X25519 (\gls{rfc}~7748) and Argon2 (\gls{rfc}~9106), which Section~\ref{sec:ch5-offload} used, all define their numbers in little-endian order. A protocol can therefore have big-endian lengths around little-endian cryptography. The rules are simple. A specification names the order of every number. A new protocol uses big-endian unless there is a reason against it. And the code sets the order explicitly when it is not the default. Chapter~\ref{sec:ch10-interop} returns to this with peers in other languages.
 
 \section{Selectors or Sockets with Virtual Threads?}
 \label{sec:ch5-versus}
@@ -2017,7 +2020,7 @@ A selector was once the only way to serve many thousands of connections in Java.
 
 \subsection{Where the Event Loop Went}
 
-Virtual threads do not remove the event loop; they move it into the \gls{jdk} (Figure~\ref{fig:ch5-versus}). When a virtual thread reads from a socket that has no data, the \gls{jdk} registers the descriptor with a \emph{poller}, and the virtual thread leaves its \textbf{carrier}, the platform thread that was running it. The carrier runs other virtual threads. When data arrives, the poller makes the thread runnable again. A thread dump of a program with one blocked virtual thread shows it on this Mac: two platform threads, \texttt{Read-Poller} and \texttt{Write-Poller}, both inside \texttt{sun.nio.ch.KQueue.poll}, the same kernel mechanism that the selector uses. What differs is who keeps the state of the connection: your objects in one case, the stack of the thread in the other.
+Virtual threads do not remove the event loop; they move it into the \gls{jdk} (Figure~\ref{fig:ch5-versus}). When a virtual thread reads from a socket that has no data, the \gls{jdk} registers the descriptor with a \emph{poller}. The virtual thread leaves its \textbf{carrier}, the platform thread that was running it. The carrier runs other virtual threads. When data arrives, the poller makes the thread runnable again. A thread dump of a program with one blocked virtual thread shows it on this Mac: two platform threads, \texttt{Read-Poller} and \texttt{Write-Poller}, both inside \texttt{sun.nio.ch.KQueue.poll}, the same kernel mechanism that the selector uses. What differs is who keeps the state of the connection: your objects in one case, the stack of the thread in the other.
 
 \begin{figure}[H]
 \caption{Two servers on the same kernel mechanism; blue is your code, orange is the JDK}
@@ -2213,7 +2216,7 @@ connections left: 0
 \end{minted}
 \end{listing}
 
-It answers the honest clients correctly and closes the same five hostile ones for the same reasons (Listing~\ref{lst:ch5-vt-output}). Without comments, blank lines and \texttt{main}, it has 117 lines, and \texttt{FrameServer} has 180. The slowest answer says nothing here: over four runs of each server it varied from 26 to 53~ms with the selector and from 24 to 90~ms with virtual threads. Chapter~\ref{sec:ch7-scale} measures the two properly. Table~\ref{tab:ch5-versus} compares how each solves the same problems.
+It answers the honest clients correctly and closes the same five hostile ones for the same reasons (Listing~\ref{lst:ch5-vt-output}). Without comments, blank lines and \texttt{main}, it has 118 lines, and \texttt{FrameServer} has 181. The slowest answer says nothing here: over four runs of each server it varied from 26 to 53~ms with the selector and from 24 to 90~ms with virtual threads. Chapter~\ref{sec:ch7-scale} measures the two properly. Table~\ref{tab:ch5-versus} compares how each solves the same problems.
 
 \begin{table}[H]
 \caption{The same problems in FrameServer and in VirtualFrameServer}
@@ -2266,8 +2269,8 @@ Several answers in progress & Yes, up to the high-water mark & No; a second thre
 \Needspace{5\baselineskip}
 \textbf{Cons of sockets with virtual threads:}
 \begin{itemize}
-    \item Waiting for two things at once, for example to read and write independently, needs a second thread for the connection, and then coordination.
-    \item A write has no timeout. The deadline needs an alarm from outside, as in \texttt{answer}, and it can only close the socket.
+    \item Waiting for two things at the same time, for example to read and write independently, needs a second thread for the connection, and then coordination.
+    \item A write has no timeout. The deadline needs an alarm from outside, as in \texttt{answer}, and it costs the connection.
     \item Shared state needs locks or atomic variables again.
     \item Long computations still do harm. Virtual threads are not interrupted to give others a turn (\gls{jep}~444), and by default there are as many carriers as processor cores. In a test on this 8-core Mac, eight virtual threads that computed for 500~ms delayed the start of a ninth by almost the same 500~ms. Argon2id therefore needs a limit here too, such as a \texttt{Semaphore} or the bounded pool of Listing~\ref{lst:ch5-login}.
     \item Interrupting a virtual thread that is blocked on a plain \texttt{Socket} closes the socket, as it does for channels (Section~\ref{sec:ch5-channels}); a test ended with \texttt{SocketException: Closed by interrupt}. Cancelling a task therefore costs the connection.
@@ -2284,7 +2287,7 @@ The two can be mixed. A \texttt{SocketChannel} in blocking mode works on a virtu
 
 \begin{itemize}
     \item \textbf{Start with blocking code and virtual threads.} Since Java~21 (\gls{jep}~444), the \gls{jdk} runs the event loop for you, and the state stays on the stack (Section~\ref{sec:ch5-versus}). Chapter~\ref{sec:ch7-scale} measures the two designs against each other.
-    \item \textbf{Use a selector} when one thread must watch several things at the same time, when memory per connection must be very small, when deadlines apply to many connects together, or when a library such as Netty already provides the loop. For a production server, prefer such a library to a loop of your own.
+    \item \textbf{Use a selector} when one thread must watch several things at the same time, when memory per connection must be very small, or when deadlines apply to many connects together. A library such as Netty may also bring the loop with it. For a production server, prefer such a library to a loop of your own.
     \item \textbf{Avoid asynchronous channels} in new code, unless an existing design is built on completion handlers.
     \item \textbf{Use \texttt{select(Consumer)}}, not the selected-key set.
     \item \textbf{One thread per selector.} Other threads use a queue and \texttt{wakeup}.
@@ -2307,7 +2310,7 @@ The two can be mixed. A \texttt{SocketChannel} in blocking mode works on a virtu
     \item On macOS a selector is a \texttt{kqueue} and a pipe, on Linux an \texttt{epoll} instance and an \texttt{eventfd}. Idle connections cost no processor time.
     \item \texttt{OP\_WRITE} is requested only while data is left that did not fit.
     \item A server keeps the state of each connection in the key's attachment: a decoder, an output queue with water marks, and deadlines that a sweep compares with the clock.
-    \item Slow work on the loop delays every client: Argon2id raised the median ping from 0.20~ms to 56~ms. With two workers, a queue and \texttt{wakeup} it stayed at 0.17~ms.
+    \item Slow work on the loop delays every client: Argon2id raised the median ping from 0.24~ms to 64~ms. With two workers, a queue and \texttt{wakeup} it stayed at 0.20~ms.
     \item A gathering write sends several buffers with one system call, at most 1024 of them here, and can be partial.
     \item Asynchronous channels report completion instead of readiness. After a timeout, the channel can no longer be read.
     \item Network byte order is big-endian. A length read in the wrong order is a valid but wrong number, often huge or negative. The order belongs to the buffer object, and \texttt{duplicate}, \texttt{slice} and \texttt{asReadOnlyBuffer} reset it to big-endian.

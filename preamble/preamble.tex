@@ -112,6 +112,13 @@
 \newcommand{\ecnbrace}[3]{\draw[decorate,decoration={brace,mirror,amplitude=3pt}] (0.35+1.1*#1,-5.65) -- (0.35+1.1*#2+1.1,-5.65) node[midway,below=5pt,font=\scriptsize,align=center] {#3};}
 
 \usepackage{needspace}
+% \captionof sets \parskip to 0 for the rest of the document when it is used outside a
+% float, so the space between paragraphs disappeared after every long listing.
+\newlength{\savedparskip}
+\newcommand{\spacedcaptionof}[2]{\setlength{\savedparskip}{\parskip}%
+  \plaincaptionof{#1}{#2}\setlength{\parskip}{\savedparskip}}
+% The caption package defines \captionof only at the start of the document.
+\AtBeginDocument{\let\plaincaptionof\captionof \let\captionof\spacedcaptionof}
 % Maths environments and symbols (pmatrix, rotation arrows)
 \usepackage{amsmath,amssymb}
 

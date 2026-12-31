@@ -13,7 +13,7 @@
 
 The chapters so far built single connections well. A program that serves many clients, or that calls a server many times, has another problem: threads, connections and buffers cost something to create, and there is not an unlimited number of them. A \textbf{pool} answers both. It keeps expensive things for the next user, and it is a limit: when everything is in use, the next user has to wait or is refused. The second purpose is the more important one, and it is the one that is forgotten.
 
-Every pool in this chapter exists in two versions. In the \textbf{blocking} (synchronous) one, whoever has to wait is a thread that stands still. In the \textbf{asynchronous} one, nobody stands still: a \texttt{CompletableFuture} waits in a queue, and is completed when its turn comes. Both speak the same protocol, so that they can be mixed and compared.
+The server and the connection pool of this chapter exist in two versions. In the \textbf{blocking} (synchronous) one, whoever has to wait is a thread that stands still. In the \textbf{asynchronous} one, nobody stands still: a \texttt{CompletableFuture} waits in a queue, and is completed when its turn comes. Both speak the same protocol, so that they can be mixed and compared.
 
 The chapter covers:
 \begin{itemize}
@@ -34,7 +34,7 @@ The programs are in package \texttt{com.net.ch6} and use only the loopback inter
 
 \subsection{Frames with a Request Number}
 
-A frame has a 4-byte length, a 4-byte request number, a type and a payload (Listing~\ref{lst:ch6-frame}). The answer carries the number of its request. A blocking client that sends one request at a time does not seem to need it, but Section~\ref{sec:ch6-syncpool} shows that even there it prevents a serious error, and an asynchronous client cannot work without it.
+A frame has a 4-byte length, a 4-byte request number, a type and a payload (Listing~\ref{lst:ch6-frame}). The answer carries the number of its request. A blocking client that sends one request at a time does not seem to need it. But Section~\ref{sec:ch6-syncpool} shows that even there it prevents a serious error, and an asynchronous client cannot work without it.
 
 Figure~\ref{fig:ch6-frame} shows both directions. The length does not count its own four bytes, and all numbers are big-endian (Section~\ref{sec:ch5-order}). The smallest frame has an empty payload and is nine bytes long, with a length of 5.
 
@@ -201,7 +201,7 @@ Figure~\ref{fig:ch6-session} shows a whole connection. The server speaks first. 
 \caption{A session with an asynchronous server that has two workers and no queue; the bold numbers are the request numbers}
 \label{fig:ch6-session}
 \centering
-\begin{tikzpicture}[font=\scriptsize]
+\begin{tikzpicture}[font=\scriptsize,y=0.87cm]
   \node[dfn,minimum width=2.6cm] at (0,0.9) {client};
   \node[dout,minimum width=2.6cm] at (7,0.9) {server};
   \foreach \x in {0,7} \draw[gray] (\x,0.5) -- (\x,-7.05);
@@ -233,7 +233,7 @@ Figure~\ref{fig:ch6-session} shows a whole connection. The server speaks first. 
 \end{tikzpicture}
 \end{figure}
 
-\texttt{BUSY} can come in two places. Here it answers a single request, and the connection goes on. A blocking server that has no thread for a new connection sends it \emph{instead of the challenge}, with the number 0, and closes.
+\texttt{BUSY} can come in two places. Here it answers a single request, and the connection goes on. A server that has no place for a new connection sends it \emph{instead of the challenge}, with the number 0, and closes.
 
 \subsection{A Login that Costs Something}
 \label{sec:ch6-login}
@@ -304,7 +304,7 @@ final class Login {
 }
 \end{minted}
 
-The \gls{jdk} has Ed25519 as well, since Java~15, through \texttt{Signature.getInstance("Ed25519")}. The classes of \gls{bc} are used because they take the public key as the raw 32 bytes that travel in the frame; with the \gls{jdk} these must first be turned into a curve point and an \texttt{EdECPublicKeySpec}. The \emph{context} (Ed25519ctx, \gls{rfc}~8032) ties the signature to this protocol, so that it is worth nothing in another one that uses the same key.
+The \gls{jdk} has Ed25519 as well, since Java~15, through \texttt{Signature.getInstance("Ed25519")}. The classes of \gls{bc} are used because they take the public key as the raw 32 bytes that travel in the frame. With the \gls{jdk} these must first be turned into a curve point and an \texttt{EdECPublicKeySpec}. The \emph{context} (Ed25519ctx, \gls{rfc}~8032) ties the signature to this protocol, so that it is worth nothing in another one that uses the same key.
 
 This login proves who opened the connection, and nothing more. The frames after it are neither encrypted nor authenticated, and an attacker in the middle can pass challenge and answer along and then take over the connection. Chapter~\ref{sec:ch12-sec} binds a login to a protected channel.
 
@@ -490,7 +490,9 @@ public class SyncServer {
 }
 \end{minted}
 
-Listing~\ref{lst:ch6-designs} runs it with six executors: one that serves the client in the accepting thread (\emph{iterative}), a new platform thread for each connection, a pool of eight threads with a queue and one without, and virtual threads without and with a limit.
+To stay short, this server leaves out two deadlines. \texttt{setSoTimeout} limits each single \texttt{read}. With an idle limit of 600~ms, a client that sends one byte every 400~ms is never idle, and it keeps its thread. And a client that does not read its answers can hold the thread in \texttt{write}. \texttt{VirtualFrameServer} (Listing~\ref{lst:ch5-vt}) shows both deadlines. Add them to every server that strangers can reach.
+
+Listing~\ref{lst:ch6-designs} runs the server with six executors. The first serves the client in the accepting thread (\emph{iterative}), and the second starts a new platform thread for each connection. Then come a pool of eight threads with a queue and one without. The last two use virtual threads, without and with a limit.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{Six designs, one server}
@@ -627,7 +629,7 @@ Iterative & one client & Tools, tests \\ \hline
 Platform thread per connection & memory for stacks; no limit of its own & A small, known number of clients \\ \hline
 Pool of platform threads & size of the pool & Older Java versions; short connections \\ \hline
 Virtual thread per connection & what you add: a semaphore & The default for blocking code since Java~21 \\ \hline
-Event loops and workers & requests in progress, not connections & Many mostly idle connections; many calls at once \\ \hline
+Event loops and workers & requests in progress, not connections & Many mostly idle connections; many calls at the same time \\ \hline
 \end{tabular}
 \end{table}
 
@@ -772,8 +774,8 @@ public class PoolGrowth {
 }
 \end{minted}
 
-\begin{listing}[H]
-\caption{Output of PoolGrowth (Java 25.0.5.1, macOS)}
+\Needspace{12\baselineskip}
+\captionof{listing}{Output of PoolGrowth (Java 25.0.5.1, macOS)}
 \label{lst:ch6-growth-output}
 \begin{minted}[linenos=false]{text}
 core 2, maximum 4, queue of 3
@@ -803,7 +805,6 @@ a task needs its own pool: waits for a task that waits for its thread
 the next task finds the user alice
 a task that threw: FAILED, and nothing was printed
 \end{minted}
-\end{listing}
 
 With a queue of three, tasks 3 to 5 waited while two more threads would have been allowed (Listing~\ref{lst:ch6-growth-output}). With an unlimited queue, the pool \emph{never} grew beyond its core size, and the maximum of 4 meant nothing. \texttt{Executors.newFixedThreadPool} and \texttt{newSingleThreadExecutor} have such an unlimited queue. That is convenient in a test; in a server it moves the overload into memory. Construct the \texttt{ThreadPoolExecutor} yourself, with a bounded queue.
 
@@ -1032,7 +1033,7 @@ final class SyncConnection implements Closeable {
 }
 \end{minted}
 
-This is stricter than it looks, and it has to be. Suppose a call ends with a read timeout. The server is only slow; its answer is still on the way. If the connection went back into the pool, the next borrower would send a request and read the \emph{previous} answer, which may belong to another user, and from then on every answer would be one too late (Figure~\ref{fig:ch6-late}). Nothing would look wrong to the program. After a timeout, a connection without request numbers must be closed. With numbers the error is at least detected.
+This is stricter than it looks, and it has to be. Suppose a call ends with a read timeout. The server is only slow; its answer is still on the way. If the connection went back into the pool, the next borrower would send a request and read the \emph{previous} answer, which may belong to another user. From then on, every answer would be one too late (Figure~\ref{fig:ch6-late}). Nothing would look wrong to the program. After a timeout, a connection without request numbers must be closed. With numbers the error is at least detected.
 
 \begin{figure}[H]
 \caption{What happens if a connection goes back into the pool after a timeout, without request numbers}
@@ -1075,7 +1076,7 @@ A pool must decide when to lend, when to wait, and above all when to throw a con
   \draw[->,thick] (i) -- node[above,align=center] {borrowed after\\a long rest} (p);
   \draw[->,thick] (p.north) -- ++(0,0.8) -| node[above,pos=0.25] {answered} (l.north);
   \draw[->] (o) -- node[right] {refused} (o |- c.north);
-  \draw[->] (l) -- node[right] {broken, or too old} (l |- c.north);
+  \draw[->] (l) -- node[right] {broken} (l |- c.north);
   \draw[->] (i) -- node[right] {idle too long, or too old} (i |- c.north);
   \draw[->] (p) -- node[right] {no answer} (p |- c.north);
 \end{tikzpicture}
@@ -1411,7 +1412,7 @@ The third borrower of Listing~\ref{lst:ch6-syncpooldemo} got an exception after 
 
 The middle of the output is the most common problem with pools in practice. The server closes connections that are idle for 600~ms. The pool does not know that, lends one, and the call fails. There are two remedies: test before lending, which costs a round trip, or \emph{give up idle connections earlier than anybody else on the path does}. Table~\ref{tab:ch6-settings} explains the settings.
 
-Two of them deserve more words. The \textbf{maximum size} follows from Little's law: the average number of calls in progress is the rate of the calls times their duration. At 500 calls per second of 10~ms each, five connections are busy on average. The \textbf{maximum lifetime} is what makes a pool notice a change of address: a connection that is always in use never asks for the name again (Section~\ref{sec:ch2-addr}). The random part prevents all connections from ending, and being opened again, at the same moment.
+Two of them deserve more words. The \textbf{maximum size} follows from Little's law: the average number of calls in progress is the rate of the calls times their duration. At 500 calls per second of 10~ms each, five connections are busy on average. The \textbf{maximum lifetime} is what makes a pool notice a change of address: a connection that is always in use never asks for the name again (Chapter~\ref{sec:ch2-addr}). The random part prevents all connections from ending, and being opened again, at the same moment.
 
 \begin{table}[H]
 \caption{Settings of a connection pool}
@@ -1834,6 +1835,8 @@ The greatest saving comes from the question \emph{when} a connection needs a buf
 
 The last line of Listing~\ref{lst:ch6-bufferdemo-output} shows what this means for a server. A thousand idle connections need no buffer; one was enough to log them all in, one after the other. With 16~KiB for each, it would be 16~MiB.
 
+This saving makes a new attack possible, however. A client that sends one byte and then nothing holds a whole buffer. A thousand such clients would take all 1000 buffers of a loop, without any login, and nobody else could be served. The server of the next section therefore has two limits. The rest of a frame must arrive within one or two seconds, and there are never more connections than buffers.
+
 \section{An Asynchronous Server}
 \label{sec:ch6-async}
 
@@ -1891,8 +1894,10 @@ final class EventLoop implements Executor {
 
     private record Timer(long at, Runnable task) { }
 
+    static final int BUFFERS = 1_000;
+
     final Selector selector = Selector.open();
-    final BufferPool buffers = new BufferPool(Frame.MAX_SIZE, 1_000);
+    final BufferPool buffers = new BufferPool(Frame.MAX_SIZE, BUFFERS);
     private final Queue<Runnable> tasks = new ConcurrentLinkedQueue<>();
     private final PriorityQueue<Timer> timers =
             new PriorityQueue<>((a, b) -> Long.signum(a.at - b.at));
@@ -1966,7 +1971,7 @@ final class EventLoop implements Executor {
 }
 \end{minted}
 
-Listing~\ref{lst:ch6-frameconn} is a connection that belongs to a loop. It takes a buffer from the pool when bytes arrive and gives it back when no half frame is left. It stops reading if too much output is queued, or if 64 requests of this client are still being worked on. The second limit is needed because requests can now overlap: without it, one client could fill the workers' queue by itself.
+Listing~\ref{lst:ch6-frameconn} is a connection that belongs to a loop. It takes a buffer from the pool when bytes arrive and gives it back when no half frame is left. It stops reading if too much output is queued, or if 64 requests of this client are still being worked on. The second limit is needed because requests can now overlap: without it, one client could fill the workers' queue by itself. The field \texttt{halfSince} remembers since when half a frame has been waiting, and \texttt{late} tells the server when that has lasted for more than a second.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{A non-blocking connection for frames, used by server and client}
@@ -1993,6 +1998,7 @@ final class FrameConnection implements EventLoop.Handler {
 
     static final int HIGH_WATER = 256 * 1024;    // queued output that stops reading
     static final int MAX_BUSY = 64;              // requests without an answer
+    static final long FRAME_NANOS = 1_000_000_000L;   // for the rest of a frame
 
     final EventLoop loop;
     private final SocketChannel channel;
@@ -2000,6 +2006,7 @@ final class FrameConnection implements EventLoop.Handler {
     private final Listener listener;
     private final Deque<ByteBuffer> out = new ArrayDeque<>();
     private ByteBuffer in;                       // null while nothing is half read
+    private long halfSince;                      // 0 when no frame is half read
     private int queued;
     private boolean decoding;
     private boolean ending;                      // close as soon as nothing is open
@@ -2044,6 +2051,7 @@ final class FrameConnection implements EventLoop.Handler {
         in.flip();
         Frame f;
         while (!closed && mayRead() && (f = Frame.decode(in)) != null) {
+            halfSince = 0;                       // this frame is complete
             listener.frame(this, f);
         }
         decoding = false;
@@ -2051,6 +2059,16 @@ final class FrameConnection implements EventLoop.Handler {
             loop.buffers.give(in);               // an idle connection holds none
             in = null;
         }
+        if (in == null || !mayRead()) {
+            halfSince = 0;
+        } else if (halfSince == 0) {
+            halfSince = System.nanoTime();       // the first half has just come
+        }
+    }
+
+    /** Has the rest of a frame been missing for too long? */
+    boolean late() {
+        return halfSince != 0 && System.nanoTime() - halfSince > FRAME_NANOS;
     }
 
     private boolean mayRead() {
@@ -2121,7 +2139,7 @@ final class FrameConnection implements EventLoop.Handler {
 }
 \end{minted}
 
-With these two, the server is short (Listing~\ref{lst:ch6-asyncserver}). Follow one request through it: \texttt{frame} is called in the loop and hands the work to the pool; a worker runs \texttt{Service.answer}, which may block; \texttt{c.loop.execute} brings the answer back into the loop, and only there is the connection touched again. If the pool rejects the task, the client gets \texttt{BUSY} immediately.
+With these two, the server is short (Listing~\ref{lst:ch6-asyncserver}). Follow one request through it. \texttt{frame} is called in the loop and hands the work to the pool. A worker runs \texttt{Service.answer}, which may block. \texttt{c.loop.execute} brings the answer back into the loop, and only there is the connection touched again. If the pool rejects the task, the client gets \texttt{BUSY} immediately. So does a new client when there are already as many connections as buffers. \texttt{check} looks at each connection at least once a second and closes those that are idle, or late with a frame.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{The asynchronous server}
@@ -2147,7 +2165,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 /** Event loops move the bytes, a bounded pool of workers does the blocking work. */
 public class AsyncServer {
 
+    /** A connection needs one buffer at most, so there is always one for it. */
+    static final int MAX_CLIENTS = EventLoop.BUFFERS;
+
     final EventLoop[] loops;
+    final AtomicInteger clients = new AtomicInteger();
     final AtomicInteger accepted = new AtomicInteger();
     final AtomicInteger refused = new AtomicInteger();
     private final ServerSocketChannel listener = ServerSocketChannel.open();
@@ -2182,9 +2204,20 @@ public class AsyncServer {
         public void ready(SelectionKey key) throws IOException {
             SocketChannel ch;
             while ((ch = listener.accept()) != null) {
+                if (clients.incrementAndGet() > MAX_CLIENTS) {
+                    clients.decrementAndGet();
+                    refuse(ch);
+                    continue;
+                }
                 SocketChannel channel = ch;
                 EventLoop loop = loops[accepted.getAndIncrement() % loops.length];
                 loop.execute(() -> new Session(loop, channel));
+            }
+        }
+
+        private void refuse(SocketChannel ch) throws IOException {
+            try (ch) {
+                ch.write(new Frame(0, Frame.BUSY, new byte[0]).encode());
             }
         }
 
@@ -2205,19 +2238,20 @@ public class AsyncServer {
                 FrameConnection c = new FrameConnection(loop, channel, this);
                 open.add(c);
                 c.send(new Frame(0, Frame.CHALLENGE, challenge));
-                loop.after(idleMillis, () -> check(c));
+                loop.after(Math.min(idleMillis, 1_000), () -> check(c));
             } catch (IOException e) {
+                clients.decrementAndGet();
                 System.err.println("connection failed: " + e.getMessage());
             }
         }
 
-        /** Also ends logins and frames that never become complete. */
+        /** Ends idle clients, logins that never come, and frames without an end. */
         private void check(FrameConnection c) {
             long left = idleMillis - (System.nanoTime() - last) / 1_000_000;
-            if (c.busy == 0 && left <= 0) {
-                c.close(new TimeoutException("idle"));
+            if (c.late() || c.busy == 0 && left <= 0) {
+                c.close(new TimeoutException(c.late() ? "half a frame" : "idle"));
             } else if (!c.closed) {
-                c.loop.after(Math.max(left, 100), () -> check(c));
+                c.loop.after(Math.clamp(left, 100, 1_000), () -> check(c));
             }
         }
 
@@ -2255,6 +2289,7 @@ public class AsyncServer {
         @Override
         public void closed(FrameConnection c, Exception why) {
             open.remove(c);
+            clients.decrementAndGet();
         }
     }
 
@@ -2282,7 +2317,7 @@ public class AsyncServer {
 
 \subsection{Overload: What the Queue Decides}
 
-Four workers and requests of 10~ms: such a server can answer at most 400 requests per second, and a little less in practice, because a pause of 10~ms takes about 12 on this system. Listing~\ref{lst:ch6-overload} sends 200 and then 800 per second, once with an unlimited queue in front of the workers and once with 16 places. The time of a request counts from the moment at which it \emph{should} have been sent, so that delays in the test program are not hidden.
+Four workers and requests of 10~ms: such a server can answer at most 400 requests per second. In practice it is a little less, because a pause of 10~ms takes about 12 on this system. Listing~\ref{lst:ch6-overload} sends 200 and then 800 per second, once with an unlimited queue in front of the workers and once with 16 places. The time of a request counts from the moment at which it \emph{should} have been sent, so that delays in the test program are not hidden.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{Load above the capacity, with two queues}
@@ -2365,16 +2400,16 @@ public class Overload {
 \begin{minted}[linenos=false]{text}
 4 workers, 10 ms per request, 2 seconds of load
 queue      requests/s  answered   busy     median       99 %
-unlimited        200       400      0      13 ms      28 ms
-16               200       400      0      13 ms      28 ms
-unlimited        800      1600      0    1452 ms    2888 ms
-16               800       683    917      59 ms      67 ms
+unlimited        200       400      0      13 ms      25 ms
+16               200       400      0      13 ms      25 ms
+unlimited        800      1600      0    1385 ms    2887 ms
+16               800       674    926      60 ms      72 ms
 \end{minted}
 \end{listing}
 
-Below the capacity the queue makes no difference (Listing~\ref{lst:ch6-overload-output}). Above it, the unlimited queue looks better at first, since all 1600 requests were answered. But the median was 1.5~seconds and the slowest took almost three, after only two seconds of load. With longer load the times grow without end. Clients give up, usually try again, and the server spends its time on answers that nobody waits for any more.
+Below the capacity the queue makes no difference (Listing~\ref{lst:ch6-overload-output}). Above it, the unlimited queue looks better at first, since all 1600 requests were answered. But the median was 1.4~seconds and the slowest took almost three, after only two seconds of load. With longer load the times grow without end. Clients give up, usually try again, and the server spends its time on answers that nobody waits for any more.
 
-With 16 places, 683 requests were answered, nearly all within 67~ms, and the other 917 clients knew at once that they had to go elsewhere or come back later. The longest wait can be computed: 16 waiting and 4 running tasks, divided among 4 workers, are five rounds of about 12~ms. \textbf{The length of the queue is a decision about the longest delay}, not about memory. Clients that are told ``busy'' should wait before the next attempt, longer each time and with a random part.
+With 16 places, 674 requests were answered, nearly all within 72~ms. For the other 926 requests, the client knew at once that it had to go elsewhere or come back later. The longest wait can be computed: 16 waiting and 4 running tasks, divided among 4 workers, are five rounds of about 12~ms, plus a little for the way there and back. \textbf{The length of the queue is a decision about the longest delay}, not about memory. Clients that are told ``busy'' should wait before the next attempt, longer each time and with a random part.
 
 \section{An Asynchronous Connection Pool}
 \label{sec:ch6-asyncpool}
@@ -2415,7 +2450,7 @@ Figure~\ref{fig:ch6-future} follows two calls. The caller's thread hands each ca
 \end{figure}
 
 \Needspace{12\baselineskip}
-\captionof{listing}{Many calls at once on one connection}
+\captionof{listing}{Many overlapping calls on one connection}
 \label{lst:ch6-asyncconn}
 \begin{minted}{java}
 package com.net.ch6;
@@ -2430,7 +2465,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeoutException;
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
 
-/** A client connection for many calls at once. Each call returns a future. */
+/** A client connection for overlapping calls. Each call returns a future. */
 final class AsyncConnection implements FrameConnection.Listener {
 
     final EventLoop loop;
@@ -2531,11 +2566,11 @@ final class AsyncConnection implements FrameConnection.Listener {
 }
 \end{minted}
 
-A timeout is less dramatic here than in the blocking version (Figure~\ref{fig:ch6-late}), and the connection stays usable. Only when nothing at all has arrived since a timeout does it count as dead.
+A timeout is less dramatic here than in the blocking version (Figure~\ref{fig:ch6-late}), because a late answer does no harm. If several calls share the connection, it stays usable. Only when nothing at all has arrived since a timeout does it count as dead (the field \texttt{silent}). The pool that follows lends a connection to one call at a time. After a timeout there is usually nothing else that could arrive, so this pool closes the connection, as the blocking one does.
 
 \subsection{The Pool}
 
-Listing~\ref{lst:ch6-asyncpool} has the same tasks as the blocking pool, but none of its tools. There is no semaphore, because nothing may block, and there are no locks, because everything runs in the loop. A borrower who has to wait is a future in the queue \texttt{waiting} (Figure~\ref{fig:ch6-waiting}).
+Listing~\ref{lst:ch6-asyncpool} has the same main tasks as the blocking pool, but none of its tools. There is no semaphore, because nothing may block, and there are no locks, because everything runs in the loop. A borrower who has to wait is a future in the queue \texttt{waiting} (Figure~\ref{fig:ch6-waiting}).
 
 \begin{figure}[H]
 \caption{The same call in both pools, when all connections are lent at first}
@@ -2742,6 +2777,7 @@ Table~\ref{tab:ch6-pools} compares the two. Two differences need care:
     \item \textbf{Giving back.} \texttt{try} with resources does not work, since the block ends long before the answer comes. \texttt{with} takes its place: it lends a connection to a function, and gives it back when the function's future is complete, with or without an error.
     \item \textbf{Borrowers who have gone.} A future can be cancelled, or run into a timeout, just before its connection is ready. \texttt{complete} then returns \texttt{false}. Whoever ignores this result loses a connection each time. \texttt{hand} takes it back.
 \end{itemize}
+To stay short, \texttt{AsyncPool} leaves out three things that \texttt{SyncPool} has. The lifetime has no random part, nobody reports leaks, and \texttt{release} does not notice if a connection is given back twice. Use only \texttt{with}, which gives back exactly once. \texttt{acquire} and \texttt{release} are open here because the next program shows what happens inside.
 
 \begin{table}[H]
 \caption{The blocking and the asynchronous pool}
@@ -2755,7 +2791,7 @@ Limit on waiting & The time; indirectly the threads & The time \emph{and} the le
 Protection of the state & Concurrent collections, a semaphore & One thread: the loop \\ \hline
 Giving back & \texttt{try} with resources & \texttt{with}, or \texttt{whenComplete} \\ \hline
 Server has closed an idle connection & Noticed by a ping, or by a failed call & Noticed at once: the selector reports the end of the stream \\ \hline
-After a timeout & Close the connection & Go on; the late answer is dropped \\ \hline
+After a timeout & Close the connection & Close it too, unless something has arrived since \\ \hline
 Errors & Exceptions at the place of the call & In the future; lost if nobody looks \\ \hline
 \end{tabular}
 \end{table}
@@ -2870,19 +2906,19 @@ public class AsyncPoolDemo {
 \caption{Output of AsyncPoolDemo (Java 25.0.5.1, macOS)}
 \label{lst:ch6-asyncpooldemo-output}
 \begin{minted}[linenos=false]{text}
-400 calls started after 3 ms, answered after 673 ms, 8 connections
+400 calls started after 6 ms, answered after 676 ms, 8 connections
 after the server closed them: answered, 9 opened
   borrower 2: CancellationException
   borrower 3: got a connection
   borrower 4: too many are waiting
 answers on one connection: fast slow
 thenApply runs in      client-loop
-thenApplyAsync runs in pool-1-thread-17
+thenApplyAsync runs in pool-1-thread-22
 waiting in a callback: TimeoutException
 \end{minted}
 \end{listing}
 
-In Listing~\ref{lst:ch6-asyncpooldemo}, all 400 calls were started within 3~ms by a single thread, and eight connections worked them off in 673~ms (Listing~\ref{lst:ch6-asyncpooldemo-output}). After the server had closed the idle connections, the next call simply opened a new one; no ping was needed. In the small pool, the second borrower had given up, so the connection went to the third, and the fourth found the queue full.
+In Listing~\ref{lst:ch6-asyncpooldemo}, all 400 calls were started within 6~ms by a single thread, and eight connections worked them off in 676~ms (Listing~\ref{lst:ch6-asyncpooldemo-output}). After the server had closed the idle connections, the next call simply opened a new one; no ping was needed. In the small pool, the second borrower had given up, so the connection went to the third, and the fourth found the queue full.
 
 \subsection{Which Thread Runs the Callback?}
 \label{sec:ch6-callbacks}
@@ -3039,20 +3075,21 @@ public class Clients {
 \label{lst:ch6-clients-output}
 \begin{minted}[linenos=false]{text}
                           4000 x 0 ms   1000 x 10 ms  connections
-1 new connection               495 ms         209 ms         5000
-2 blocking pool of 8           158 ms        1595 ms            8
-3 async pool of 8               89 ms        1596 ms            8
-4 one connection                47 ms         194 ms            1
+1 new connection               535 ms         231 ms         5000
+2 blocking pool of 8           212 ms        1569 ms            8
+3 async pool of 8               93 ms        1621 ms            8
+4 one connection                81 ms         190 ms            1
 \end{minted}
 \end{listing}
 
+\Needspace{4\baselineskip}
 Listing~\ref{lst:ch6-clients-output} has two columns with two different messages:
 \begin{itemize}
-    \item \textbf{When the server answers at once, the cost of the connection counts.} A pool was three to five times as fast as a new connection with login for each call, on the loopback interface, where a handshake costs almost nothing. Over a real network each new connection adds at least two round trips.
-    \item \textbf{When the server needs time, the number of calls in progress counts.} With 10~ms per call, both pools were \emph{slower} than new connections, because eight connections carry only eight calls at a time, while 64 were allowed to run. By Little's law, 1000 calls of about 12.7~ms on eight connections take 1.6 seconds, and that is what both pools needed. The style of the pool made no difference.
+    \item \textbf{When the server answers at once, the cost of the connection counts.} The pools were 2.5 and almost 6 times as fast as a new connection with login for each call. And this was the loopback interface, where a handshake costs almost nothing. Over a real network each new connection adds three round trips here: the \gls{tcp} handshake, the challenge, and the login.
+    \item \textbf{When the server needs time, the number of calls in progress counts.} With 10~ms per call, both pools were \emph{slower} than new connections. Eight connections carry only eight calls at a time, while 64 were allowed to run. By Little's law, 1000 calls of about 12.7~ms on eight connections take 1.6 seconds, and that is what both pools needed. The style of the pool made no difference.
 \end{itemize}
 
-So the limit of a pool must fit the duration of the calls, and a pool that is too small is a brake that is hard to find: the server is idle, the network is idle, and the calls are slow. Measure the time that borrowers spend waiting.
+So the limit of a pool must fit the duration of the calls. A pool that is too small is a brake that is hard to find: the server is idle, the network is idle, and the calls are slow. Measure the time that borrowers spend waiting.
 
 The asynchronous versions had an advantage for very short calls, but no program was made faster by being asynchronous when the server was the limit. The blocking pool ran on virtual threads here, and its code is the one that can be read from top to bottom. The reasons for the asynchronous style are those of Section~\ref{sec:ch5-versus}: many calls together, multiplexing, and an existing program that is asynchronous already. In that case use it throughout. One blocking call in a chain of futures stops the loop.
 
@@ -3174,11 +3211,11 @@ public class GracefulStop {
 \caption{Output of GracefulStop (Java 25.0.5.1, macOS)}
 \label{lst:ch6-graceful-output}
 \begin{minted}[linenos=false]{text}
-blocking server  stopped after 1017 ms, connections cut: 1
+blocking server  stopped after 1007 ms, connections cut: 1
   50 answered, 1 failed; idle client alive: false; new client: ConnectException
-async server     stopped after 1012 ms, connections cut: 1
+async server     stopped after 1003 ms, connections cut: 1
   50 answered, 1 failed; idle client alive: false; new client: ConnectException
-without waiting  stopped after    7 ms, connections cut: 51
+without waiting  stopped after    0 ms, connections cut: 51
   0 answered, 51 failed; idle client alive: false; new client: ConnectException
 \end{minted}
 \end{listing}
@@ -3194,10 +3231,6 @@ A small gap remains. A request that arrives while the server closes the connecti
 
 Pools share things between users, and that is where their security problems come from. Table~\ref{tab:ch6-attacks} lists them.
 
-\textbf{Identity} is the subtle one among them. After the login, everything on a connection is done in the name of that user, and the server has no way to notice that a request belongs to somebody else. \texttt{SyncPoolDemo} therefore has one pool for each user. If there are too many users for that, the pool logs in as the \emph{application}, and each request says for whom it is made. The server must then trust the application to say the truth, and the application's key can act for everybody.
-
-The limits must also fit \emph{together}. A server with 1000 connections of 64 requests each could have 64\,000 requests in progress; here the queue of the workers sets the limit long before that. The buffers have a limit per loop. Write down the product of all limits, and check that the memory is enough for it.
-
 \begin{table}[H]
 \caption{Attacks and errors around pools}
 \label{tab:ch6-attacks}
@@ -3206,21 +3239,28 @@ The limits must also fit \emph{together}. A server with 1000 connections of 64 r
 \hline
 \textbf{Problem} & \textbf{How it works} & \textbf{Defence} \\ \hline\hline
 Exhausted pool & Slow or idle clients hold all threads or connections (CWE-770) & Time limits for idle, borrowing and answering; limits per client \\ \hline
+Half frames & Many clients send one byte each, and each holds a buffer before any login & A deadline for the rest of a frame; no more connections than buffers \\ \hline
 Endless queue & Requests come faster than they are answered & Bounded queues; answer \texttt{BUSY} \\ \hline
 Wrong identity & A connection logged in as Alice is lent for Bob's request (CWE-488) & One pool per identity, or a protocol that names the user in each request \\ \hline
 Wrong answer & A connection is used again after a timeout & Close it, or use request numbers \\ \hline
 Old content & A buffer or a \texttt{ThreadLocal} still holds data of the last user (CWE-226) & Overwrite and remove before giving back \\ \hline
 Left-over state & An open transaction or a changed setting stays on the connection & Reset on return; close if in doubt \\ \hline
-Wave of logins & After a failure, all clients connect at once, and the server verifies signatures only & Random pauses; a limit on logins in progress \\ \hline
+Wave of logins & After a failure, all clients connect at the same moment, and the server verifies signatures only & Random pauses; a limit on logins in progress \\ \hline
 \end{tabular}
 \end{table}
+
+\textbf{Identity} is the subtle one among them. After the login, everything on a connection is done in the name of that user, and the server has no way to notice that a request belongs to somebody else. \texttt{SyncPoolDemo} therefore has one pool for each user. If there are too many users for that, the pool logs in as the \emph{application}, and each request says for whom it is made. The server must then trust the application to say the truth, and the application's key can act for everybody.
+
+The limits must also fit \emph{together}. A server with 1000 connections of 64 requests each could have 64\,000 requests in progress; here the queue of the workers sets the limit long before that. The buffers cannot run out, because there are never more connections than buffers. Write down the product of all limits, and check that the memory is enough for it.
+
+\textbf{Half frames} are the cheapest attack on a server with a buffer pool. We tried it with 1000 clients that sent a single byte each. An earlier version of \texttt{AsyncServer} had neither a deadline for a frame nor a limit on connections, and it failed at once. A client that had logged in before lost its connection, and a new one was turned away. With the two limits, the same attack changed little. The client that was logged in was served all the time. A new one got \texttt{BUSY}, and two seconds later it could log in, because the half frames had been closed. An attacker can of course come back again and again. Against that, limit the connections per address (Chapter~\ref{sec:ch12-sec}).
 
 \section{Choosing}
 \label{sec:ch6-choosing}
 
 \begin{itemize}
     \item \textbf{Blocking server:} one virtual thread per connection, with a \texttt{Semaphore} for the number of connections and an idle limit.
-    \item \textbf{Asynchronous server:} one event loop per core or two, and a bounded pool of workers. Prefer a library such as Netty.
+    \item \textbf{Asynchronous server:} one event loop for each core, or for every two cores, and a bounded pool of workers. Prefer a library such as Netty.
     \item \textbf{Platform thread pools} are for computing: about as many threads as cores, a bounded queue, \texttt{AbortPolicy}, and an answer that says ``busy''.
     \item \textbf{Do not pool virtual threads.} Limit the scarce resource instead.
     \item \textbf{Pool connections} when the login or the handshake costs more than the call. For databases use a proven pool such as HikariCP, and for your own protocols Apache Commons Pool or Netty's \texttt{FixedChannelPool}.
@@ -3241,7 +3281,7 @@ Wave of logins & After a failure, all clients connect at once, and the server ve
     \item A connection that failed in the middle of a call must never return to the pool.
     \item A connection pool waits with a limit, drops connections that are idle or old, tests after a rest, and reports leaks.
     \item Direct buffers from a pool cost nanoseconds instead of microseconds, but they keep old content.
-    \item The length of a queue decides the longest delay. A bounded queue kept the answers below 70~ms where an unlimited one reached three seconds.
+    \item The length of a queue decides the longest delay. A bounded queue kept 99~\% of the answers below 75~ms, where an unlimited one reached almost three seconds.
     \item In the asynchronous pool futures wait instead of threads. Their number needs a limit, and a connection for a cancelled future must be taken back.
     \item \texttt{thenApply} runs in the event loop. Waiting there for the same loop never ends.
     \item With slow calls, the number of calls in progress decides the speed, not the style of the client. One connection with request numbers did the work of 64.
