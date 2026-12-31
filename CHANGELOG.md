@@ -4,6 +4,10 @@ Every commit adds one entry here, newest first: a heading with the subject of th
 
 ## 2026-12-31
 
+### Link to the code of the programs in the Introduction
+
+- The Introduction and the README now say where the programs of the notes are, and how they are arranged.
+
 ### Give two-digit numbers room in the table of contents
 
 - In the PDF, the numbers of chapters 10-12 and of sections such as 10.10 no longer touch their titles.

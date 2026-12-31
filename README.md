@@ -14,6 +14,10 @@ The newest version: [**PDF**](https://github.com/bytemania/java-network-programm
 
 The PDF has the best layout. The EPUB is the right file for phones, tablets and e-readers. The MOBI is only for old Kindles.
 
+## Code
+
+The programs printed in the notes are in a separate project, [java_network_programming](https://github.com/bytemania/java_network_programming): one Gradle module for each chapter, under the MIT licence.
+
 ## Requirements
 
 - A recent TeX distribution ([TeX Live](https://tug.org/texlive/) or [MacTeX](https://tug.org/mactex/)), with `latexmk`, `makeglossaries` and `latexminted`.

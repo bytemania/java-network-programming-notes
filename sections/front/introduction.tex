@@ -28,8 +28,14 @@ The volume has twelve chapters and four appendices. All of them are written, but
     \item \textbf{Appendices}: the installation, a small \gls{http} server, thread dumps, and Java Flight Recorder.
 \end{itemize}
 
-\section*{The Source of the Notes}
-The \LaTeX{} sources of this volume, with the diagrams, are published here:
+\section*{The Source Code and the Source of the Notes}
+The programs printed in this volume are published in a separate project, which you can build and run with Gradle:
+\begin{center}
+    \href{https://github.com/bytemania/java_network_programming}{\texttt{https://github.com/bytemania/java\_network\_programming}}
+\end{center}
+It has one module for each chapter and one for the appendices. The programs of Chapter~\ref{sec:ch1-net} are in the package \texttt{com.net.ch1}, those of Chapter~\ref{sec:ch2-addr} in \texttt{com.net.ch2}, and so on. Some programs differ a little from the printed ones, for example because they also start without arguments, and the project adds tests. The code has its own licence, MIT.
+
+The \LaTeX{} sources of this volume, with the diagrams, are here, and so are the newest PDF, EPUB and MOBI versions:
 \begin{center}
     \href{https://github.com/bytemania/java-network-programming-notes}{\texttt{https://github.com/bytemania/java-network-programming-notes}}
 \end{center}
