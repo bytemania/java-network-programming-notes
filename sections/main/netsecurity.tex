@@ -1,2 +1,3791 @@
 \chapter{Network Security with Bouncy Castle}
 \label{sec:ch12-sec}
+
+% ---- Styles for the diagrams of this chapter ----
+\tikzset{
+  dbox/.style={draw,rounded corners=2pt,minimum height=0.75cm,minimum width=1.9cm,align=center,font=\small},
+  ddata/.style={dbox,fill=green!15},
+  dkey/.style={dbox,fill=yellow!30},
+  dfn/.style={dbox,fill=blue!15,thick},
+  dout/.style={dbox,fill=orange!20},
+  dgray/.style={dbox,fill=gray!15},
+}
+
+You send a postcard. Everybody who carries it can read it, can write something else on it, or can throw it away. You will not notice. All programs of this book have sent postcards until now.
+
+In this last chapter we put the message into an envelope that nobody else can open, and whose seal breaks when somebody touches it. We build it by hand, one small piece after the other, and attack each piece. In the end, a tea shop and its customer Anna talk through a \emph{secure channel}, and they send a file through it.
+
+\textbf{Do not use this channel in a real program.} Use \gls{tls} (\vthree{tls}). Building it is the best way to understand what \gls{tls} does, and why each part of it is there.
+
+The chapter covers:
+\begin{itemize}
+    \item three attackers (Section~\ref{sec:ch12-attackers}), and what they learn even from encrypted traffic (Section~\ref{sec:ch12-leaks});
+    \item limits against clients that want to exhaust a server (Section~\ref{sec:ch12-limits});
+    \item frames that are encrypted, numbered and checked (Section~\ref{sec:ch12-frames});
+    \item how two strangers get the same secret key (Section~\ref{sec:ch12-kex}), and how they know who has it (Section~\ref{sec:ch12-identity});
+    \item the whole channel on the wire, with eight tests against it (Section~\ref{sec:ch12-wire});
+    \item a safe file transfer (Section~\ref{sec:ch12-file});
+    \item keys that a quantum computer cannot break (Section~\ref{sec:ch12-pq});
+    \item how to check such code (Section~\ref{sec:ch12-check}), and why it is still not \gls{tls} (Section~\ref{sec:ch12-nottls}).
+\end{itemize}
+
+The programs are in package \texttt{com.net.ch12} and use only the loopback interface. We take the \gls{jdk} first, and \gls{bc} (\texttt{bcprov-jdk18on} 1.87) where it adds something. The names of the algorithms are explained in Volume~1. Here we need only what they do.
+
+\section{Three Attackers}
+\label{sec:ch12-attackers}
+
+Chapter~\ref{sec:ch1-net} listed the attackers of a network program. Figure~\ref{fig:ch12-attackers} shows them again, with the tool that stops each of them.
+
+\begin{figure}[H]
+\caption{Three attackers, and what stops each of them}
+\label{fig:ch12-attackers}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=base,font=\small\bfseries] at (1.50,1.00) {the listener};
+  \node[dfn,minimum height=.6cm,minimum width=1.5cm] at (0.00,0.20) {anna};
+  \node[dkey,minimum height=.6cm,minimum width=1.5cm] at (3.00,0.20) {shop};
+  \draw[<->,thick] (0.75,0.20) -- (2.25,0.20);
+  \draw[<-,thick,red!70!black] (1.50,-0.75) -- (1.50,0.12);
+  \node[align=center,text=red!70!black] at (1.50,-1.15) {reads everything};
+  \node[text=green!45!black] at (1.50,-1.95) {\textbf{encryption}};
+  \node[anchor=base,font=\small\bfseries] at (6.30,1.00) {the changer};
+  \node[dfn,minimum height=.6cm,minimum width=1.5cm] at (4.80,0.20) {anna};
+  \node[dkey,minimum height=.6cm,minimum width=1.5cm] at (7.80,0.20) {shop};
+  \draw[<->,thick] (5.55,0.20) -- (7.05,0.20);
+  \draw[->,thick,red!70!black] (6.30,-0.75) -- (6.30,0.12);
+  \node[align=center,text=red!70!black] at (6.30,-1.15) {changes, repeats, removes,\\pretends to be the shop};
+  \node[text=green!45!black] at (6.30,-1.95) {\textbf{authentication}};
+  \node[anchor=base,font=\small\bfseries] at (11.10,1.00) {the exhauster};
+  \node[dfn,minimum height=.6cm,minimum width=1.5cm] at (9.60,0.20) {anna};
+  \node[dkey,minimum height=.6cm,minimum width=1.5cm] at (12.60,0.20) {shop};
+  \draw[<->,thick] (10.35,0.20) -- (11.85,0.20);
+  \draw[->,thick,red!70!black] (11.10,-0.75) -- (11.10,0.12);
+  \node[align=center,text=red!70!black] at (11.10,-1.15) {opens connections\\and never finishes};
+  \node[text=green!45!black] at (11.10,-1.95) {\textbf{limits}};
+\end{tikzpicture}
+\end{figure}
+
+No tool stops all three. Encryption hides the text, but a changed text can still arrive. Authentication finds the change, but an attacker with ten thousand open connections does not need to change anything. Figure~\ref{fig:ch12-plan} shows what stops them, in the order in which a connection meets it.
+
+\begin{figure}[H]
+\caption{A connection passes these stations, one after the other}
+\label{fig:ch12-plan}
+\centering
+\begin{tikzpicture}[font=\scriptsize,font=\scriptsize]
+  \node[dout,minimum width=2.2cm] at (0.00,0.00) {limits};
+  \node[] at (0.00,-0.62) {Section~\ref{sec:ch12-limits}};
+  \node[dfn,minimum width=2.2cm] at (2.80,0.00) {key exchange};
+  \node[] at (2.80,-0.62) {Section~\ref{sec:ch12-kex}};
+  \draw[->,thick] (1.10,0.00) -- (1.70,0.00);
+  \node[dkey,minimum width=2.2cm] at (5.60,0.00) {identity};
+  \node[] at (5.60,-0.62) {Section~\ref{sec:ch12-identity}};
+  \draw[->,thick] (3.90,0.00) -- (4.50,0.00);
+  \node[ddata,minimum width=2.2cm] at (8.40,0.00) {frames};
+  \node[] at (8.40,-0.62) {Section~\ref{sec:ch12-frames}};
+  \draw[->,thick] (6.70,0.00) -- (7.30,0.00);
+  \node[dgray,minimum width=2.2cm] at (11.20,0.00) {messages, files};
+  \node[] at (11.20,-0.62) {Section~\ref{sec:ch12-file}};
+  \draw[->,thick] (9.50,0.00) -- (10.10,0.00);
+\end{tikzpicture}
+\end{figure}
+
+One attacker is missing here: somebody who controls the computer of Anna or of the shop. A channel protects only the way between them.
+
+\section{What Encryption Does Not Hide}
+\label{sec:ch12-leaks}
+
+Before we build an envelope, we look at a closed one from the outside. It still has a size, a stamp and an address.
+
+\subsection{The Length}
+
+The shop has a page for each tea, and it encrypts each answer. Listing~\ref{lst:ch12-lengthleak} takes the place of a listener who cannot open the frames, but who has asked the shop for each page before and wrote down the lengths. The class \texttt{FrameCipher} encrypts; Section~\ref{sec:ch12-frames} explains it.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Which page did the customer read?}
+\label{lst:ch12-lengthleak}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.SecureRandom;
+import java.util.Arrays;
+import java.util.Map;
+import java.util.TreeMap;
+
+/** The answers are encrypted. The observer sees only how long they are. */
+public class LengthLeak {
+
+    static final Map<String, String> PAGES = new TreeMap<>(Map.of(
+            "Assam", "Assam, 3.20. Strong and dark, from the north-east of India.",
+            "Darjeeling", "Darjeeling, 4.50. Light and fine.",
+            "Earl Grey", "Earl Grey, 3.80. Black tea with bergamot oil.",
+            "Sleep well", "Sleep well, 5.10. For people who cannot sleep at night."
+                    + " Ask your doctor first."));
+
+    public static void main(String[] args) throws GeneralSecurityException {
+        observe("as it is", 1);
+        observe("padded", 256);
+    }
+
+    static void observe(String title, int block) throws GeneralSecurityException {
+        byte[] secret = new byte[44];
+        new SecureRandom().nextBytes(secret);
+        FrameCipher server = new FrameCipher(secret);
+        Map<Integer, String> table = new TreeMap<>();    // made by asking the shop
+        for (String tea : PAGES.keySet()) {
+            int length = server.seal(page(tea, block)).length;
+            table.merge(length, tea, (a, b) -> a + " or " + b);
+        }
+        System.out.println(title);
+        for (String tea : PAGES.keySet()) {              // now a customer asks
+            int length = server.seal(page(tea, block)).length;
+            System.out.printf("  a frame of %3d bytes: %s%n", length,
+                    table.get(length));
+        }
+    }
+
+    /** Fills the text with zeros up to a multiple of the block size. */
+    static byte[] page(String tea, int block) {
+        byte[] text = PAGES.get(tea).getBytes(StandardCharsets.UTF_8);
+        return Arrays.copyOf(text, (text.length + block - 1) / block * block);
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of LengthLeak (Java 25.0.5.1)}
+\label{lst:ch12-lengthleak-output}
+\begin{minted}[linenos=false]{text}
+as it is
+  a frame of  79 bytes: Assam
+  a frame of  53 bytes: Darjeeling
+  a frame of  65 bytes: Earl Grey
+  a frame of  98 bytes: Sleep well
+padded
+  a frame of 276 bytes: Assam or Darjeeling or Earl Grey or Sleep well
+  a frame of 276 bytes: Assam or Darjeeling or Earl Grey or Sleep well
+  a frame of 276 bytes: Assam or Darjeeling or Earl Grey or Sleep well
+  a frame of 276 bytes: Assam or Darjeeling or Earl Grey or Sleep well
+\end{minted}
+\end{listing}
+
+In the first part, each length belongs to one page. The listener reads nothing, and knows everything. ``Sleep well'' may tell more than the customer wants. The cure is in the method \texttt{page}: it fills each text with zeros, up to the next multiple of 256~bytes. Now all frames have the same length, as Figure~\ref{fig:ch12-lengths} shows.
+
+\begin{figure}[H]
+\caption{Bytes on the wire for each page (measured)}
+\label{fig:ch12-lengths}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east] at (-0.15,0.00) {Assam};
+  \draw[draw,fill=orange!35] (0.00,0.02) rectangle (2.72,0.36);
+  \node[] at (1.36,0.19) {};
+  \node[anchor=west] at (2.82,0.19) {79};
+  \draw[draw,fill=green!30] (0.00,-0.36) rectangle (9.50,-0.02);
+  \node[] at (4.75,-0.19) {};
+  \node[anchor=west] at (9.60,-0.19) {276};
+  \node[anchor=east] at (-0.15,-0.95) {Darjeeling};
+  \draw[draw,fill=orange!35] (0.00,-0.93) rectangle (1.82,-0.59);
+  \node[] at (0.91,-0.76) {};
+  \node[anchor=west] at (1.92,-0.76) {53};
+  \draw[draw,fill=green!30] (0.00,-1.31) rectangle (9.50,-0.97);
+  \node[] at (4.75,-1.14) {};
+  \node[anchor=west] at (9.60,-1.14) {276};
+  \node[anchor=east] at (-0.15,-1.90) {Earl Grey};
+  \draw[draw,fill=orange!35] (0.00,-1.88) rectangle (2.24,-1.54);
+  \node[] at (1.12,-1.71) {};
+  \node[anchor=west] at (2.34,-1.71) {65};
+  \draw[draw,fill=green!30] (0.00,-2.26) rectangle (9.50,-1.92);
+  \node[] at (4.75,-2.09) {};
+  \node[anchor=west] at (9.60,-2.09) {276};
+  \node[anchor=east] at (-0.15,-2.85) {Sleep well};
+  \draw[draw,fill=orange!35] (0.00,-2.83) rectangle (3.37,-2.49);
+  \node[] at (1.69,-2.66) {};
+  \node[anchor=west] at (3.47,-2.66) {98};
+  \draw[draw,fill=green!30] (0.00,-3.21) rectangle (9.50,-2.87);
+  \node[] at (4.75,-3.04) {};
+  \node[anchor=west] at (9.60,-3.04) {276};
+  \draw[draw,fill=orange!35] (6.20,0.42) rectangle (6.50,0.62);
+  \node[anchor=west] at (6.60,0.52) {as it is};
+  \draw[draw,fill=green!30] (8.20,0.42) rectangle (8.50,0.62);
+  \node[anchor=west] at (8.60,0.52) {padded};
+\end{tikzpicture}
+\end{figure}
+
+\emph{Padding} costs bytes: a page of 32~bytes becomes 256. It also needs a rule to find the end of the text; here a page contains no zeros. And it hides only what is equal: with a page of 300~bytes there would be two groups again. Researchers read health and tax data from encrypted web pages in this way (Section~\ref{sec:ch12-reading}).
+
+\subsection{The Time}
+
+The time until the answer can speak too. A login says ``no'' when the user does not exist, and ``no'' when the password is wrong. Both answers have the same bytes. Listing~\ref{lst:ch12-timingleak} measures them. Passwords are stored with Argon2id from \gls{bc}, as in Chapter~\ref{sec:ch5-nio}.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Two answers with the same bytes}
+\label{lst:ch12-timingleak}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import org.bouncycastle.crypto.generators.Argon2BytesGenerator;
+import org.bouncycastle.crypto.params.Argon2Parameters;
+import org.bouncycastle.util.Arrays;
+
+/** Both answers say "no" and have the same length. Only the time is different. */
+public class TimingLeak {
+
+    static final byte[] SALT = "sixteen bytes...".getBytes(StandardCharsets.UTF_8);
+    static final Map<String, byte[]> USERS = Map.of("anna", hash("correct horse"));
+    static final byte[] NOBODY = hash("a password that nobody has");
+
+    public static void main(String[] args) {
+        for (int i = 0; i < 5; i++) {
+            login("anna", "wrong");                      // warm up
+        }
+        for (String user : new String[] {"anna", "bert"}) {
+            System.out.printf("%s: quick no %5.1f ms, slow no %5.1f ms%n", user,
+                    millis(() -> login(user, "wrong")),
+                    millis(() -> loginSameTime(user, "wrong")));
+        }
+    }
+
+    static boolean login(String user, String password) {
+        byte[] expected = USERS.get(user);
+        if (expected == null) {
+            return false;                                // quick: it betrays itself
+        }
+        return Arrays.constantTimeAreEqual(expected, hash(password));
+    }
+
+    static boolean loginSameTime(String user, String password) {
+        byte[] expected = USERS.getOrDefault(user, NOBODY);
+        // The same work for everybody
+        boolean same = Arrays.constantTimeAreEqual(expected, hash(password));
+        return same && USERS.containsKey(user);
+    }
+
+    static byte[] hash(String password) {
+        Argon2BytesGenerator argon = new Argon2BytesGenerator();
+        argon.init(new Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
+                .withSalt(SALT).withMemoryAsKB(19 * 1024).withIterations(2)
+                .withParallelism(1).build());
+        byte[] result = new byte[32];
+        argon.generateBytes(password.getBytes(StandardCharsets.UTF_8), result);
+        return result;
+    }
+
+    static double millis(Runnable work) {
+        long[] times = new long[11];
+        for (int i = 0; i < times.length; i++) {
+            long start = System.nanoTime();
+            work.run();
+            times[i] = System.nanoTime() - start;
+        }
+        java.util.Arrays.sort(times);
+        return times[times.length / 2] / 1e6;            // the median
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of TimingLeak (Java 25.0.5.1, BC 1.87)}
+\label{lst:ch12-timingleak-output}
+\begin{minted}[linenos=false]{text}
+anna: quick no  21.8 ms, slow no  22.8 ms
+bert: quick no   0.0 ms, slow no  21.9 ms
+\end{minted}
+\end{listing}
+
+The method \texttt{login} is quick when it does not know the user, because it has nothing to compare. So an attacker can try a million names, and learns which ones have an account. The method \texttt{loginSameTime} calculates the hash in both cases. Figure~\ref{fig:ch12-timing} compares the two.
+
+\begin{figure}[H]
+\caption{The time until the answer ``no'' (measured)}
+\label{fig:ch12-timing}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=base,font=\small\bfseries] at (2.30,0.85) {quick no};
+  \node[anchor=east] at (-0.15,0.00) {anna};
+  \draw[draw,fill=red!25] (0.00,-0.24) rectangle (4.05,0.24);
+  \node[] at (2.03,0.00) {Argon2id};
+  \node[anchor=west] at (4.15,0.00) {21.8 ms};
+  \node[anchor=east] at (-0.15,-0.80) {bert};
+  \draw[draw,fill=red!25] (0.00,-1.04) rectangle (0.04,-0.56);
+  \node[] at (0.02,-0.80) {};
+  \node[anchor=west] at (0.10,-0.80) {0.0 ms};
+  \node[anchor=base,font=\small\bfseries] at (9.70,0.85) {the same work};
+  \node[anchor=east] at (7.25,0.00) {anna};
+  \draw[draw,fill=green!30] (7.40,-0.24) rectangle (11.64,0.24);
+  \node[] at (9.52,0.00) {Argon2id};
+  \node[anchor=west] at (11.74,0.00) {22.8 ms};
+  \node[anchor=east] at (7.25,-0.80) {bert};
+  \draw[draw,fill=green!30] (7.40,-1.04) rectangle (11.47,-0.56);
+  \node[] at (9.44,-0.80) {Argon2id};
+  \node[anchor=west] at (11.57,-0.80) {21.9 ms};
+  \node[text=red!70!black] at (2.30,-1.50) {``bert does not exist''};
+  \node[text=green!45!black] at (9.70,-1.50) {nothing to see};
+\end{tikzpicture}
+\end{figure}
+
+There is a smaller clock in the comparison itself. \texttt{Arrays.equals} may stop at the first byte that is different, so its time can tell how many bytes were right. \texttt{constantTimeAreEqual} of \gls{bc} always looks at all bytes. In the \gls{jdk}, \texttt{MessageDigest.isEqual} does the same. Use one of them for each secret value that you compare.
+
+\subsection{What Is Left}
+
+Table~\ref{tab:ch12-leaks} lists everything that a listener still sees when all messages are encrypted. A capture (Section~\ref{sec:ch9-capture}) shows all of it.
+
+\begin{table}[H]
+\caption{What an observer of encrypted traffic still knows}
+\label{tab:ch12-leaks}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.1cm}>{\raggedright\arraybackslash}p{4.9cm}>{\raggedright\arraybackslash}p{4.7cm}}
+\hline
+\textbf{Still visible} & \textbf{What it tells} & \textbf{What helps} \\ \hline\hline
+Addresses and ports & who talks to whom, and which service & a relay or a \gls{vpn}; then the relay knows it \\ \hline
+Length of the messages & which page, which file & padding \\ \hline
+Time of each message & when somebody types, how long the server calculates & equal work, sending at fixed times \\ \hline
+Number and direction & a question and an answer, or a download & empty messages in between \\ \hline
+Start and end & how long a visit lasts & one connection for many tasks \\ \hline
+\end{tabular}
+\end{table}
+
+You cannot hide everything, and it would be expensive. Decide which of these facts is a secret in \emph{your} program. For most programs, the length and the time of a login are enough work.
+
+\section{Limits for the Exhauster}
+\label{sec:ch12-limits}
+
+The third attacker needs no key and breaks no cipher. It is enough to open connections and to be slow. Section~\ref{sec:ch3-timeouts} showed from the side of a client why a read timeout does not help: it starts again with each byte. This attack on a server is called \emph{slowloris}, after a small animal that moves slowly. Figure~\ref{fig:ch12-slow} shows it, together with the defence: a second clock, which does not start again.
+
+\begin{figure}[H]
+\caption{A slow attacker against two clocks}
+\label{fig:ch12-slow}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[->,thick] (0.00,0.00) -- (11.60,0.00);
+  \node[anchor=east] at (11.60,-0.25) {time};
+  \draw[->,thick,red!70!black] (0.20,0.62) -- (0.20,0.05);
+  \node[] at (0.20,0.80) {\texttt{x}};
+  \draw[->,thick,red!70!black] (1.22,0.62) -- (1.22,0.05);
+  \node[] at (1.22,0.80) {\texttt{x}};
+  \draw[->,thick,red!70!black] (2.24,0.62) -- (2.24,0.05);
+  \node[] at (2.24,0.80) {\texttt{x}};
+  \draw[->,thick,red!70!black] (3.26,0.62) -- (3.26,0.05);
+  \node[] at (3.26,0.80) {\texttt{x}};
+  \draw[->,thick,red!70!black] (4.28,0.62) -- (4.28,0.05);
+  \node[] at (4.28,0.80) {\texttt{x}};
+  \draw[->,thick,red!70!black] (5.30,0.62) -- (5.30,0.05);
+  \node[] at (5.30,0.80) {\texttt{x}};
+  \draw[->,thick,red!70!black] (6.32,0.62) -- (6.32,0.05);
+  \node[] at (6.32,0.80) {\texttt{x}};
+  \node[anchor=west,text=red!70!black] at (7.60,0.72) {one byte every 0.6 s};
+  \draw[draw,fill=gray!20] (0.20,-0.75) rectangle (1.17,-0.50);
+  \draw[draw,fill=gray!20] (1.22,-0.75) rectangle (2.19,-0.50);
+  \draw[draw,fill=gray!20] (2.24,-0.75) rectangle (3.21,-0.50);
+  \draw[draw,fill=gray!20] (3.26,-0.75) rectangle (4.23,-0.50);
+  \draw[draw,fill=gray!20] (4.28,-0.75) rectangle (5.25,-0.50);
+  \draw[draw,fill=gray!20] (5.30,-0.75) rectangle (6.27,-0.50);
+  \node[anchor=east] at (-0.10,-0.62) {read timeout, 1 s};
+  \node[anchor=west] at (6.50,-0.62) {starts again with each byte, and never ends};
+  \draw[draw,fill=green!30] (0.20,-1.45) rectangle (1.90,-1.20);
+  \node[anchor=east] at (-0.10,-1.32) {alarm, 1 s};
+  \draw[very thick,red!70!black] (1.97,-1.45) -- (2.23,-1.19);
+  \draw[very thick,red!70!black] (1.97,-1.19) -- (2.23,-1.45);
+  \node[anchor=west,text=green!45!black] at (2.40,-1.32) {the server closes the connection};
+\end{tikzpicture}
+\end{figure}
+
+Listing~\ref{lst:ch12-guarded} is a server with both clocks, and with a limited number of places.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A server with places and an alarm clock}
+\label{lst:ch12-guarded}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+
+/** Has a limited number of places, and an alarm clock for each connection. */
+final class GuardedServer implements AutoCloseable {
+
+    static final int REQUEST = 10;
+
+    final ServerSocket listener =
+            new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+    private final ScheduledExecutorService clock =
+            Executors.newSingleThreadScheduledExecutor();
+    private final Semaphore places;
+    private final int alarmMillis;
+
+    GuardedServer(int places, int alarmMillis) throws IOException {
+        this.places = new Semaphore(places);
+        this.alarmMillis = alarmMillis;
+        Thread.ofVirtual().start(this::accept);
+    }
+
+    private void accept() {
+        try {
+            while (true) {
+                Socket s = listener.accept();
+                if (places.tryAcquire()) {
+                    Thread.ofVirtual().start(() -> serve(s));
+                } else {
+                    s.close();                           // full: say so at once
+                }
+            }
+        } catch (IOException e) {
+            // closed
+        }
+    }
+
+    private void serve(Socket s) {
+        ScheduledFuture<?> alarm = clock.schedule(() -> close(s), alarmMillis,
+                TimeUnit.MILLISECONDS);
+        try (s) {
+            s.setSoTimeout(1_000);                       // for one read
+            if (s.getInputStream().readNBytes(REQUEST).length == REQUEST) {
+                alarm.cancel(false);                     // the request is complete
+                s.getOutputStream().write('!');
+            }
+        } catch (IOException e) {
+            // too slow, or gone
+        } finally {
+            alarm.cancel(false);
+            places.release();
+        }
+    }
+
+    static void close(Socket s) {
+        try {
+            s.close();                                   // wakes up the reader
+        } catch (IOException e) {
+            // it is gone either way
+        }
+    }
+
+    @Override
+    public void close() throws IOException {
+        listener.close();
+        clock.shutdownNow();
+    }
+}
+\end{minted}
+
+Figure~\ref{fig:ch12-guard} shows the way of a connection through this server.
+
+\begin{figure}[H]
+\caption{The two limits of \texttt{GuardedServer}}
+\label{fig:ch12-guard}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn,] at (0.00,0.00) {accept};
+  \node[dkey,] at (4.20,0.00) {a place free?};
+  \node[ddata,] at (8.60,0.00) {serve};
+  \node[dout,] at (4.20,-1.60) {close at once};
+  \node[dgray,] at (8.60,-1.60) {alarm clock};
+  \draw[->,thick] (0.98,0.00) -- (3.10,0.00);
+  \draw[->,thick] (5.30,0.00) -- (7.62,0.00);
+  \node[] at (6.40,0.20) {yes};
+  \draw[->,thick] (4.20,-0.40) -- (4.20,-1.20);
+  \node[anchor=east] at (4.00,-0.80) {no};
+  \draw[->,thick,red!70!black] (8.60,-1.20) -- (8.60,-0.40);
+  \node[anchor=west,text=red!70!black] at (8.75,-0.80) {time is over: close};
+  \node[anchor=west,align=left,text=green!45!black] at (9.75,0.00) {request complete:\\stop the alarm};
+\end{tikzpicture}
+\end{figure}
+
+\begin{enumerate}
+    \item \texttt{accept} asks for a place with \texttt{tryAcquire}. If all places are taken, it closes the new connection at once. It never waits.
+    \item \texttt{serve} sets the alarm before it reads the first byte. When the time is over, \texttt{close} runs in the thread of the clock, and the waiting \texttt{read} ends with an exception.
+    \item When the request is complete, the alarm is cancelled. The \texttt{finally} block gives the place back in every case.
+\end{enumerate}
+
+In Listing~\ref{lst:ch12-slowattack}, an attacker takes all 20~places and sends one byte every 0.6~seconds. After that, an honest customer asks again and again.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Twenty slow connections and one honest customer}
+\label{lst:ch12-slowattack}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.Socket;
+import java.util.ArrayList;
+import java.util.List;
+
+/** Twenty connections send one byte from time to time, and take all the places. */
+public class SlowAttack {
+
+    static final int PLACES = 20;
+
+    public static void main(String[] args) throws Exception {
+        run("only a read timeout", 3_600_000);
+        run("an alarm after 1 second", 1_000);
+    }
+
+    static void run(String title, int alarmMillis) throws Exception {
+        try (GuardedServer server = new GuardedServer(PLACES, alarmMillis)) {
+            int port = server.listener.getLocalPort();
+            List<Socket> attackers = new ArrayList<>();
+            for (int i = 0; i < PLACES; i++) {
+                attackers.add(new Socket(InetAddress.getLoopbackAddress(), port));
+            }
+            Thread drip = Thread.ofVirtual().start(() -> drip(attackers));
+            Thread.sleep(200);
+            long start = System.nanoTime();
+            String result = "never, in 4 seconds";
+            for (int i = 0; i < 40; i++) {               // an honest customer
+                if (ask(port)) {
+                    long millis = (System.nanoTime() - start) / 1_000_000;
+                    result = "after " + millis + " ms";
+                    break;
+                }
+                Thread.sleep(100);
+            }
+            System.out.println(title + ": the customer is served " + result);
+            drip.interrupt();
+            attackers.forEach(GuardedServer::close);
+        }
+    }
+
+    /** Never fast enough to finish, and never slow enough for the read timeout. */
+    static void drip(List<Socket> sockets) {
+        try {
+            for (int i = 0; i < GuardedServer.REQUEST - 1; i++) {
+                for (Socket s : sockets) {
+                    try {
+                        s.getOutputStream().write('x');
+                    } catch (IOException e) {
+                        // thrown out by the server
+                    }
+                }
+                Thread.sleep(600);
+            }
+        } catch (InterruptedException e) {
+            // the test is over
+        }
+    }
+
+    static boolean ask(int port) {
+        try (Socket s = new Socket(InetAddress.getLoopbackAddress(), port)) {
+            s.setSoTimeout(1_000);
+            s.getOutputStream().write(new byte[GuardedServer.REQUEST]);
+            return s.getInputStream().read() == '!';
+        } catch (IOException e) {
+            return false;
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of SlowAttack (Java 25.0.5.1)}
+\label{lst:ch12-slowattack-output}
+\begin{minted}[linenos=false]{text}
+only a read timeout: the customer is served never, in 4 seconds
+an alarm after 1 second: the customer is served after 885 ms
+\end{minted}
+\end{listing}
+
+Without the alarm, twenty connections that send almost nothing close the shop. With it, the attackers are out after one second, and the customer is served. The attacker can come back, of course. So each address or each customer also needs its own limit; Section~\ref{sec:ch8-server} builds it.
+
+Table~\ref{tab:ch12-limits} collects the limits that a server needs. They must hold together, for the whole connection: a maximum for one frame does not help if a client may send a million of them.
+
+\begin{table}[H]
+\caption{The limits of a hardened server}
+\label{tab:ch12-limits}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{4.0cm}>{\raggedright\arraybackslash}p{5.2cm}>{\raggedright\arraybackslash}p{3.4cm}}
+\hline
+\textbf{Limit} & \textbf{Against} & \textbf{Where} \\ \hline\hline
+Connections in total & no descriptors, no memory & \texttt{GuardedServer} \\ \hline
+Connections for each address or customer & one client with all the places & Section~\ref{sec:ch8-server} \\ \hline
+Time until the login is complete & slow strangers & \texttt{GuardedServer} \\ \hline
+Time for one message & slow customers & Sections~\ref{sec:ch3-timeouts}, \ref{sec:ch5-nio} \\ \hline
+Size of a message, before memory is reserved & a length of 2~GB & \texttt{Frames} (Listing~\ref{lst:ch12-frames}) \\ \hline
+Messages for each second & many small questions & Section~\ref{sec:ch8-rate} \\ \hline
+Time without a message, and lifetime & forgotten connections, old keys & Sections~\ref{sec:ch3-heartbeat}, \ref{sec:ch6-syncpool} \\ \hline
+Waiting data for a client that does not read & full memory & Sections~\ref{sec:ch4-backpressure}, \ref{sec:ch5-nio} \\ \hline
+\end{tabular}
+\end{table}
+
+The limit until the login is the most important one, and it should be the strictest. Before the login, the server works for a stranger. A few seconds and a few kilobytes are enough for honest clients.
+
+\section{Protected Frames}
+\label{sec:ch12-frames}
+
+Now we build the envelope. For this section, both sides already have a secret of 44~bytes. Section~\ref{sec:ch12-kex} explains where it comes from.
+
+\subsection{A Frame with a Seal}
+
+We use \emph{authenticated encryption}, in short \gls{aead}. It does two things in one step: it encrypts the text, and it calculates a \emph{tag} of 16~bytes. Only somebody with the key can calculate the right tag. If one bit of the message is different, the tag does not fit, and the receiver gets no text at all. We take ChaCha20-Poly1305 (\gls{rfc}~8439). AES-GCM works in the same way.
+
+Figure~\ref{fig:ch12-frame} shows a frame. As in Chapter~\ref{sec:ch4-buffers}, it starts with its length.
+
+\begin{figure}[H]
+\caption{One frame of 24 bytes, before and after \texttt{seal}}
+\label{fig:ch12-frame}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[fill=blue!15] (0.00,-0.29) rectangle (0.62,0.29);
+  \node[] at (0.31,0.00) {\texttt{00}};
+  \draw[fill=blue!15] (0.62,-0.29) rectangle (1.24,0.29);
+  \node[] at (0.93,0.00) {\texttt{00}};
+  \draw[fill=blue!15] (1.24,-0.29) rectangle (1.86,0.29);
+  \node[] at (1.55,0.00) {\texttt{00}};
+  \draw[fill=blue!15] (1.86,-0.29) rectangle (2.48,0.29);
+  \node[] at (2.17,0.00) {\texttt{14}};
+  \draw[fill=yellow!40] (2.48,-0.29) rectangle (3.10,0.29);
+  \node[] at (2.79,0.00) {\texttt{01}};
+  \draw[fill=green!20] (3.10,-0.29) rectangle (3.72,0.29);
+  \node[] at (3.41,0.00) {\texttt{o}};
+  \draw[fill=green!20] (3.72,-0.29) rectangle (4.34,0.29);
+  \node[] at (4.03,0.00) {\texttt{n}};
+  \draw[fill=green!20] (4.34,-0.29) rectangle (4.96,0.29);
+  \node[] at (4.65,0.00) {\texttt{e}};
+  \node[anchor=east] at (-0.15,0.00) {before};
+  \node[anchor=east] at (-0.15,-1.90) {on the wire};
+  \draw[fill=blue!15] (0.00,-2.19) rectangle (0.62,-1.61);
+  \node[] at (0.31,-1.90) {\texttt{00}};
+  \draw[fill=blue!15] (0.62,-2.19) rectangle (1.24,-1.61);
+  \node[] at (0.93,-1.90) {\texttt{00}};
+  \draw[fill=blue!15] (1.24,-2.19) rectangle (1.86,-1.61);
+  \node[] at (1.55,-1.90) {\texttt{00}};
+  \draw[fill=blue!15] (1.86,-2.19) rectangle (2.48,-1.61);
+  \node[] at (2.17,-1.90) {\texttt{14}};
+  \draw[fill=gray!30] (2.48,-2.19) rectangle (3.10,-1.61);
+  \node[] at (2.79,-1.90) {\texttt{44}};
+  \draw[fill=gray!30] (3.10,-2.19) rectangle (3.72,-1.61);
+  \node[] at (3.41,-1.90) {\texttt{06}};
+  \draw[fill=gray!30] (3.72,-2.19) rectangle (4.34,-1.61);
+  \node[] at (4.03,-1.90) {\texttt{dd}};
+  \draw[fill=gray!30] (4.34,-2.19) rectangle (4.96,-1.61);
+  \node[] at (4.65,-1.90) {\texttt{89}};
+  \draw[fill=red!15] (4.96,-2.19) rectangle (5.58,-1.61);
+  \node[] at (5.27,-1.90) {\texttt{a5}};
+  \draw[fill=red!15] (5.58,-2.19) rectangle (6.20,-1.61);
+  \node[] at (5.89,-1.90) {\texttt{43}};
+  \draw[fill=red!15] (6.20,-2.19) rectangle (6.82,-1.61);
+  \node[] at (6.51,-1.90) {\texttt{19}};
+  \draw[fill=red!15] (6.82,-2.19) rectangle (7.44,-1.61);
+  \node[] at (7.13,-1.90) {\texttt{59}};
+  \draw[fill=red!15] (7.44,-2.19) rectangle (8.06,-1.61);
+  \node[] at (7.75,-1.90) {\texttt{da}};
+  \draw[fill=red!15] (8.06,-2.19) rectangle (8.68,-1.61);
+  \node[] at (8.37,-1.90) {\texttt{c2}};
+  \draw[fill=red!15] (8.68,-2.19) rectangle (9.30,-1.61);
+  \node[] at (8.99,-1.90) {\texttt{93}};
+  \draw[fill=red!15] (9.30,-2.19) rectangle (9.92,-1.61);
+  \node[] at (9.61,-1.90) {\texttt{1a}};
+  \draw[fill=red!15] (9.92,-2.19) rectangle (12.32,-1.61);
+  \node[] at (11.12,-1.90) {8 more bytes};
+  \draw[->,thick] (1.24,-0.35) -- (1.24,-1.55);
+  \node[anchor=east] at (1.10,-0.95) {readable, but checked};
+  \draw[->,thick] (3.72,-0.35) -- (3.72,-1.55);
+  \node[anchor=west] at (3.85,-0.95) {encrypted};
+  \draw[decorate,decoration={brace},] (2.48,0.35) -- node[above=3pt,align=center] {type and data} (4.96,0.35);
+  \draw[decorate,decoration={brace},] (0.00,0.35) -- node[above=3pt,align=center] {length} (2.42,0.35);
+  \draw[decorate,decoration={brace,mirror},] (0.00,-2.25) -- node[below=3pt,align=center] {4 bytes} (2.42,-2.25);
+  \draw[decorate,decoration={brace,mirror},] (2.52,-2.25) -- node[below=3pt,align=center] {as long as before} (4.92,-2.25);
+  \draw[decorate,decoration={brace,mirror},] (5.00,-2.25) -- node[below=3pt,align=center] {tag, 16 bytes: proves length, data, key and number} (12.32,-2.25);
+\end{tikzpicture}
+\end{figure}
+
+The length must stay readable, because the receiver must know how many bytes to read. But it is included in the tag as \emph{additional data}. So everybody can read it, and nobody can change it.
+
+An \gls{aead} needs a third value besides key and text: a \emph{nonce}, a number used once. We do not send it. Both sides count the frames, and mix the count with a secret start value (Figure~\ref{fig:ch12-nonce}). \gls{tls}~1.3 does exactly the same (\gls{rfc}~9846, Section~5.3).
+
+\begin{figure}[H]
+\caption{The nonce of 12 bytes is never sent: both sides count}
+\label{fig:ch12-nonce}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east] at (-0.15,0.00) {secret start value};
+  \draw[fill=yellow!30] (0.00,-0.25) rectangle (0.60,0.25);
+  \node[] at (0.30,0.00) {\texttt{s}};
+  \draw[fill=yellow!30] (0.60,-0.25) rectangle (1.20,0.25);
+  \node[] at (0.90,0.00) {\texttt{s}};
+  \draw[fill=yellow!30] (1.20,-0.25) rectangle (1.80,0.25);
+  \node[] at (1.50,0.00) {\texttt{s}};
+  \draw[fill=yellow!30] (1.80,-0.25) rectangle (2.40,0.25);
+  \node[] at (2.10,0.00) {\texttt{s}};
+  \draw[fill=yellow!30] (2.40,-0.25) rectangle (3.00,0.25);
+  \node[] at (2.70,0.00) {\texttt{s}};
+  \draw[fill=yellow!30] (3.00,-0.25) rectangle (3.60,0.25);
+  \node[] at (3.30,0.00) {\texttt{s}};
+  \draw[fill=yellow!30] (3.60,-0.25) rectangle (4.20,0.25);
+  \node[] at (3.90,0.00) {\texttt{s}};
+  \draw[fill=yellow!30] (4.20,-0.25) rectangle (4.80,0.25);
+  \node[] at (4.50,0.00) {\texttt{s}};
+  \draw[fill=yellow!30] (4.80,-0.25) rectangle (5.40,0.25);
+  \node[] at (5.10,0.00) {\texttt{s}};
+  \draw[fill=yellow!30] (5.40,-0.25) rectangle (6.00,0.25);
+  \node[] at (5.70,0.00) {\texttt{s}};
+  \draw[fill=yellow!30] (6.00,-0.25) rectangle (6.60,0.25);
+  \node[] at (6.30,0.00) {\texttt{s}};
+  \draw[fill=yellow!30] (6.60,-0.25) rectangle (7.20,0.25);
+  \node[] at (6.90,0.00) {\texttt{s}};
+  \node[anchor=east] at (-0.15,-0.80) {number of the frame};
+  \draw[fill=white] (0.00,-1.05) rectangle (0.60,-0.55);
+  \node[] at (0.30,-0.80) {\texttt{0}};
+  \draw[fill=white] (0.60,-1.05) rectangle (1.20,-0.55);
+  \node[] at (0.90,-0.80) {\texttt{0}};
+  \draw[fill=white] (1.20,-1.05) rectangle (1.80,-0.55);
+  \node[] at (1.50,-0.80) {\texttt{0}};
+  \draw[fill=white] (1.80,-1.05) rectangle (2.40,-0.55);
+  \node[] at (2.10,-0.80) {\texttt{0}};
+  \draw[fill=blue!15] (2.40,-1.05) rectangle (3.00,-0.55);
+  \node[] at (2.70,-0.80) {\texttt{00}};
+  \draw[fill=blue!15] (3.00,-1.05) rectangle (3.60,-0.55);
+  \node[] at (3.30,-0.80) {\texttt{00}};
+  \draw[fill=blue!15] (3.60,-1.05) rectangle (4.20,-0.55);
+  \node[] at (3.90,-0.80) {\texttt{00}};
+  \draw[fill=blue!15] (4.20,-1.05) rectangle (4.80,-0.55);
+  \node[] at (4.50,-0.80) {\texttt{00}};
+  \draw[fill=blue!15] (4.80,-1.05) rectangle (5.40,-0.55);
+  \node[] at (5.10,-0.80) {\texttt{00}};
+  \draw[fill=blue!15] (5.40,-1.05) rectangle (6.00,-0.55);
+  \node[] at (5.70,-0.80) {\texttt{00}};
+  \draw[fill=blue!15] (6.00,-1.05) rectangle (6.60,-0.55);
+  \node[] at (6.30,-0.80) {\texttt{00}};
+  \draw[fill=blue!15] (6.60,-1.05) rectangle (7.20,-0.55);
+  \node[] at (6.90,-0.80) {\texttt{02}};
+  \node[anchor=east] at (-0.15,-1.60) {nonce};
+  \draw[fill=yellow!30] (0.00,-1.85) rectangle (0.60,-1.35);
+  \node[] at (0.30,-1.60) {\texttt{s}};
+  \draw[fill=yellow!30] (0.60,-1.85) rectangle (1.20,-1.35);
+  \node[] at (0.90,-1.60) {\texttt{s}};
+  \draw[fill=yellow!30] (1.20,-1.85) rectangle (1.80,-1.35);
+  \node[] at (1.50,-1.60) {\texttt{s}};
+  \draw[fill=yellow!30] (1.80,-1.85) rectangle (2.40,-1.35);
+  \node[] at (2.10,-1.60) {\texttt{s}};
+  \draw[fill=green!20] (2.40,-1.85) rectangle (3.00,-1.35);
+  \node[] at (2.70,-1.60) {\texttt{n}};
+  \draw[fill=green!20] (3.00,-1.85) rectangle (3.60,-1.35);
+  \node[] at (3.30,-1.60) {\texttt{n}};
+  \draw[fill=green!20] (3.60,-1.85) rectangle (4.20,-1.35);
+  \node[] at (3.90,-1.60) {\texttt{n}};
+  \draw[fill=green!20] (4.20,-1.85) rectangle (4.80,-1.35);
+  \node[] at (4.50,-1.60) {\texttt{n}};
+  \draw[fill=green!20] (4.80,-1.85) rectangle (5.40,-1.35);
+  \node[] at (5.10,-1.60) {\texttt{n}};
+  \draw[fill=green!20] (5.40,-1.85) rectangle (6.00,-1.35);
+  \node[] at (5.70,-1.60) {\texttt{n}};
+  \draw[fill=green!20] (6.00,-1.85) rectangle (6.60,-1.35);
+  \node[] at (6.30,-1.60) {\texttt{n}};
+  \draw[fill=green!20] (6.60,-1.85) rectangle (7.20,-1.35);
+  \node[] at (6.90,-1.60) {\texttt{n}};
+  \node[anchor=west] at (7.45,-0.40) {XOR};
+  \node[anchor=west] at (7.45,-1.20) {=};
+  \draw[gray] (-2.60,-1.20) -- (7.30,-1.20);
+  \draw[decorate,decoration={brace,mirror},] (0.00,-1.95) -- node[below=3pt,align=center] {4 bytes stay} (2.38,-1.95);
+  \draw[decorate,decoration={brace,mirror},] (2.42,-1.95) -- node[below=3pt,align=center] {8 bytes are different for each frame} (7.20,-1.95);
+\end{tikzpicture}
+\end{figure}
+
+Listing~\ref{lst:ch12-framecipher} is the whole class.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Seals and opens the frames of one direction}
+\label{lst:ch12-framecipher}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.nio.ByteBuffer;
+import java.security.GeneralSecurityException;
+import java.util.Arrays;
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+
+/** Protects the frames of one direction. Frame: length (4), ciphertext, tag (16). */
+final class FrameCipher {
+
+    static final int HEAD = 4, TAG = 16, MAX = 16 * 1024 + 1 + TAG;
+
+    private final Cipher cipher = Cipher.getInstance("ChaCha20-Poly1305");
+    private final SecretKeySpec key;
+    private final byte[] iv;
+    private long counter;                            // the number of the next frame
+
+    /** 44 secret bytes: 32 for the key, and 12 for the nonces. */
+    FrameCipher(byte[] secret) throws GeneralSecurityException {
+        key = new SecretKeySpec(secret, 0, 32, "ChaCha20");
+        iv = Arrays.copyOfRange(secret, 32, 44);
+    }
+
+    byte[] seal(byte[] plain) throws GeneralSecurityException {
+        byte[] head = ByteBuffer.allocate(HEAD).putInt(plain.length + TAG).array();
+        start(Cipher.ENCRYPT_MODE, head);
+        byte[] frame = Arrays.copyOf(head, HEAD + plain.length + TAG);
+        cipher.doFinal(plain, 0, plain.length, frame, HEAD);
+        return frame;
+    }
+
+    /** Throws AEADBadTagException if one bit is wrong. */
+    byte[] open(byte[] frame) throws GeneralSecurityException {
+        start(Cipher.DECRYPT_MODE, Arrays.copyOf(frame, HEAD));
+        return cipher.doFinal(frame, HEAD, frame.length - HEAD);
+    }
+
+    private void start(int mode, byte[] head) throws GeneralSecurityException {
+        ByteBuffer nonce = ByteBuffer.wrap(iv.clone());
+        nonce.putLong(4, nonce.getLong(4) ^ counter);
+        counter++;
+        cipher.init(mode, key, new IvParameterSpec(nonce.array()));
+        cipher.updateAAD(head);                      // readable, but protected
+    }
+}
+\end{minted}
+
+How it works:
+\begin{enumerate}
+    \item The constructor cuts the secret into a key (32~bytes) and the start value \texttt{iv} (12~bytes).
+    \item \texttt{start} makes the nonce for the next frame, counts, and gives the length to the cipher as additional data.
+    \item \texttt{seal} writes the length, and then the encrypted text and the tag.
+    \item \texttt{open} calculates the tag again. If it is wrong, \texttt{doFinal} throws \texttt{AEADBadTagException} and returns nothing.
+\end{enumerate}
+
+One object works for \emph{one direction}. If both directions shared a key and a counter, the first frame of each side would have the same nonce. The next program shows what happens then.
+
+\subsection{Never the Same Nonce Twice}
+
+ChaCha20 makes a long line of bytes from key and nonce, the \emph{key stream}, and mixes the text with it by XOR. The same key and the same nonce give the same key stream. Figure~\ref{fig:ch12-reuse} shows why this is a disaster.
+
+\begin{figure}[H]
+\caption{One nonce for two texts: XOR removes the key stream}
+\label{fig:ch12-reuse}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[ddata,minimum width=2.4cm] at (0.00,0.00) {price list};
+  \node[dout,minimum width=2.4cm] at (0.00,-1.60) {secret PIN};
+  \node[dkey,] at (3.90,-0.80) {the same\\key stream};
+  \node[dgray,minimum width=2.4cm] at (7.80,0.00) {frame 1};
+  \node[dgray,minimum width=2.4cm] at (7.80,-1.60) {frame 2};
+  \draw[->,thick] (1.20,0.00) -- (6.60,0.00);
+  \draw[->,thick] (1.20,-1.60) -- (6.60,-1.60);
+  \draw[->,thick] (3.90,-0.42) -- (3.90,-0.05);
+  \draw[->,thick] (3.90,-1.18) -- (3.90,-1.55);
+  \node[dbox,fill=red!15] at (11.60,-0.80) {XOR of both:\\the key is gone};
+  \draw[->,thick] (9.00,0.00) -- (10.40,-0.55);
+  \draw[->,thick] (9.00,-1.60) -- (10.40,-1.05);
+\end{tikzpicture}
+\end{figure}
+
+In Listing~\ref{lst:ch12-noncereuse}, a program stores its key in a file. After a restart it reads the key again, and its counter starts at zero.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The same key after a restart}
+\label{lst:ch12-noncereuse}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.SecureRandom;
+
+/** The program starts again with the same key, and counts from zero again. */
+public class NonceReuse {
+
+    public static void main(String[] args) throws GeneralSecurityException {
+        byte[] secret = new byte[44];
+        new SecureRandom().nextBytes(secret);
+        FrameCipher before = new FrameCipher(secret);
+        FrameCipher after = new FrameCipher(secret);     // the restart
+        byte[] first = before.seal(bytes("price list of today: 3.20"));
+        byte[] second = after.seal(bytes("the secret PIN is 4711..."));
+
+        // The attacker has both frames and the public price list, but no key.
+        byte[] known = bytes("price list of today: 3.20");
+        byte[] found = new byte[known.length];
+        for (int i = 0; i < found.length; i++) {
+            found[i] = (byte) (first[FrameCipher.HEAD + i]
+                    ^ second[FrameCipher.HEAD + i] ^ known[i]);
+        }
+        System.out.println("found: " + new String(found, StandardCharsets.UTF_8));
+    }
+
+    static byte[] bytes(String text) {
+        return text.getBytes(StandardCharsets.UTF_8);
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of NonceReuse (Java 25.0.5.1)}
+\label{lst:ch12-noncereuse-output}
+\begin{minted}[linenos=false]{text}
+found: the secret PIN is 4711...
+\end{minted}
+\end{listing}
+
+The attacker never had the key, but knew one text, and got the other one for free. It is even worse: a repeated nonce also makes it possible to calculate false tags. The rule that follows is simple: \textbf{a new connection gets new keys}, always. Then the counter may start at zero.
+
+The \gls{jdk} helps a little. The same \texttt{Cipher} object refuses the same key and nonce twice for encryption. It cannot see a second object, as here, or a second program.
+
+\subsection{Attacks on the Order}
+
+The tag protects one frame. But an attacker can also take complete, correct frames and send them twice, in another order, or not at all. Listing~\ref{lst:ch12-frameattacks} tries it.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Seven ways to deliver three frames}
+\label{lst:ch12-frameattacks}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.SecureRandom;
+import java.util.List;
+
+/** An attacker changes the frames. What does the receiver notice? */
+public class FrameAttacks {
+
+    public static void main(String[] args) throws GeneralSecurityException {
+        byte[] secret = new byte[44];
+        new SecureRandom().nextBytes(secret);
+        FrameCipher sender = new FrameCipher(secret);
+        byte[] a = sender.seal(bytes("one tea"));
+        byte[] b = sender.seal(bytes("two teas"));
+        byte[] c = sender.seal(bytes("end"));
+        byte[] bit = a.clone();
+        bit[6] ^= 1;
+        byte[] length = a.clone();
+        length[3] ^= 1;
+
+        receive("untouched", secret, List.of(a, b, c));
+        receive("one bit changed", secret, List.of(bit, b, c));
+        receive("length changed", secret, List.of(length, b, c));
+        receive("sent twice", secret, List.of(a, a, b, c));
+        receive("exchanged", secret, List.of(b, a, c));
+        receive("one removed", secret, List.of(a, c));
+        receive("end cut off", secret, List.of(a, b));
+    }
+
+    static void receive(String name, byte[] secret, List<byte[]> frames)
+            throws GeneralSecurityException {
+        FrameCipher receiver = new FrameCipher(secret);
+        StringBuilder result = new StringBuilder();
+        for (byte[] frame : frames) {
+            try {
+                String text = new String(receiver.open(frame),
+                        StandardCharsets.UTF_8);
+                result.append('[').append(text).append("] ");
+            } catch (GeneralSecurityException e) {
+                result.append(e.getClass().getSimpleName());
+                break;                                   // never go on after this
+            }
+        }
+        System.out.printf("%-16s %s%n", name, result);
+    }
+
+    static byte[] bytes(String text) {
+        return text.getBytes(StandardCharsets.UTF_8);
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of FrameAttacks (Java 25.0.5.1)}
+\label{lst:ch12-frameattacks-output}
+\begin{minted}[linenos=false]{text}
+untouched        [one tea] [two teas] [end] 
+one bit changed  AEADBadTagException
+length changed   AEADBadTagException
+sent twice       [one tea] AEADBadTagException
+exchanged        AEADBadTagException
+one removed      [one tea] AEADBadTagException
+end cut off      [one tea] [two teas] 
+\end{minted}
+\end{listing}
+
+The counter solves almost all of this without one extra byte on the wire. If a frame was sealed as number~1 and is opened as number~2, the nonces are different, and the tag does not fit (Figure~\ref{fig:ch12-counting}).
+
+\begin{figure}[H]
+\caption{The number inside the nonce betrays each change of the order}
+\label{fig:ch12-counting}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east] at (-1.20,0.00) {untouched};
+  \node[ddata,minimum height=.5cm,minimum width=1.7cm,] at (0.00,0.00) {one tea};
+  \node[font=\tiny] at (0.00,-0.40) {sealed 1, opened 1};
+  \node[ddata,minimum height=.5cm,minimum width=1.7cm,] at (2.60,0.00) {two teas};
+  \node[font=\tiny] at (2.60,-0.40) {sealed 2, opened 2};
+  \node[ddata,minimum height=.5cm,minimum width=1.7cm,] at (5.20,0.00) {end};
+  \node[font=\tiny] at (5.20,-0.40) {sealed 3, opened 3};
+  \node[anchor=east] at (-1.20,-1.05) {sent twice};
+  \node[ddata,minimum height=.5cm,minimum width=1.7cm,] at (0.00,-1.05) {one tea};
+  \node[font=\tiny] at (0.00,-1.45) {sealed 1, opened 1};
+  \node[dbox,minimum height=.5cm,minimum width=1.7cm,fill=red!20] at (2.60,-1.05) {one tea};
+  \node[font=\tiny,text=red!70!black] at (2.60,-1.45) {sealed 1, opened 2};
+  \node[dbox,minimum height=.5cm,minimum width=1.7cm,fill=gray!10,text=gray] at (5.20,-1.05) {two teas};
+  \node[font=\tiny] at (5.20,-1.45) {not read};
+  \node[dbox,minimum height=.5cm,minimum width=1.7cm,fill=gray!10,text=gray] at (7.80,-1.05) {end};
+  \node[font=\tiny] at (7.80,-1.45) {not read};
+  \node[anchor=east] at (-1.20,-2.10) {one removed};
+  \node[ddata,minimum height=.5cm,minimum width=1.7cm,] at (0.00,-2.10) {one tea};
+  \node[font=\tiny] at (0.00,-2.50) {sealed 1, opened 1};
+  \node[dbox,minimum height=.5cm,minimum width=1.7cm,fill=red!20] at (2.60,-2.10) {end};
+  \node[font=\tiny,text=red!70!black] at (2.60,-2.50) {sealed 3, opened 2};
+  \node[anchor=east] at (-1.20,-3.15) {end cut off};
+  \node[ddata,minimum height=.5cm,minimum width=1.7cm,] at (0.00,-3.15) {one tea};
+  \node[font=\tiny] at (0.00,-3.55) {sealed 1, opened 1};
+  \node[ddata,minimum height=.5cm,minimum width=1.7cm,] at (2.60,-3.15) {two teas};
+  \node[font=\tiny] at (2.60,-3.55) {sealed 2, opened 2};
+  \node[anchor=west,text=red!70!black] at (3.90,-3.15) {every tag is right, but the end is missing};
+\end{tikzpicture}
+\end{figure}
+
+Look at the last line of the output. When the end is cut off, \emph{nothing is wrong}. Each frame was correct, and there are just fewer of them. Imagine ``pay 320~cents'' and then ``no, cancel it'', and the second message is missing. The receiver can notice this only if the sender says clearly ``that was the last one''. So our channel will have a special frame for the end.
+
+Three rules for the receiver:
+\begin{itemize}
+    \item After one bad tag, \textbf{close the connection}. Never skip a frame and go on.
+    \item Do nothing with the text before \texttt{open} has returned.
+    \item Do not tell the other side what was wrong. ``Bad message'' is enough.
+\end{itemize}
+
+The counter has 64~bits, and ChaCha20-Poly1305 has no practical limit before that. AES-GCM has one: \gls{tls} allows about 24~million full records for one key (\gls{rfc}~9846, Section~5.5), about 390~GB. After that, new keys are needed.
+
+\section{A Key for Two Strangers}
+\label{sec:ch12-kex}
+
+Where do the 44~secret bytes come from? They cannot be sent over the network, because the listener would read them.
+
+\subsection{X25519 and HKDF}
+
+A \emph{key exchange} solves this puzzle. Each side makes a pair of keys and sends only the public one. From the own private key and the other public key, both calculate the same number (Figure~\ref{fig:ch12-dh}). A listener has both public keys, and cannot calculate it.
+
+\begin{figure}[H]
+\caption{X25519: two public keys cross, and the secret stays at home}
+\label{fig:ch12-dh}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn] at (0,0) {anna};
+  \node[dkey] at (8.60,0) {shop};
+  \draw[gray] (0.00,-0.40) -- (0.00,-3.40);
+  \draw[gray] (8.60,-0.40) -- (8.60,-3.40);
+  \node[anchor=east,text=blue!70!black] at (-0.20,-0.75) {private key $a$};
+  \node[anchor=west,text=blue!70!black] at (8.80,-0.75) {private key $b$};
+  \draw[->,thick] (0,-1.20) -- node[above] {public key $A$, 32 bytes} (8.60,-1.20);
+  \draw[<-,thick] (0,-1.95) -- node[above] {public key $B$, 32 bytes} (8.60,-1.95);
+  \node[anchor=east,align=right] at (-0.20,-2.75) {$a$ and $B$\\give the secret};
+  \node[anchor=west,align=left] at (8.80,-2.75) {$b$ and $A$\\give the secret};
+  \node[text=green!45!black] at (4.30,-2.75) {\textbf{the same 32 bytes}, which were never sent};
+\end{tikzpicture}
+\end{figure}
+
+Listing~\ref{lst:ch12-firstkey} does this with X25519 (\gls{rfc}~7748) in the \gls{jdk}. The shared number is not yet a good key, because its bits are not evenly random. \gls{hkdf} (\gls{rfc}~5869) turns it into as many good key bytes as we need. The \gls{jdk} has the class \texttt{KDF} for it since Java~25.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Two public keys and one secret}
+\label{lst:ch12-firstkey}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.security.GeneralSecurityException;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.PublicKey;
+import java.util.HexFormat;
+import javax.crypto.KDF;
+import javax.crypto.KeyAgreement;
+import javax.crypto.spec.HKDFParameterSpec;
+
+/** Two sides send a public key each, and then have the same secret. */
+public class FirstKey {
+
+    public static void main(String[] args) throws GeneralSecurityException {
+        KeyPair anna = newPair();
+        KeyPair shop = newPair();
+        // Only the two public keys travel over the network.
+        byte[] atAnna = secret(anna, shop.getPublic());
+        byte[] atShop = secret(shop, anna.getPublic());
+        System.out.println("anna: " + HexFormat.of().formatHex(atAnna, 0, 16));
+        System.out.println("shop: " + HexFormat.of().formatHex(atShop, 0, 16));
+    }
+
+    static KeyPair newPair() throws GeneralSecurityException {
+        return KeyPairGenerator.getInstance("X25519").generateKeyPair();
+    }
+
+    /** 44 bytes for a FrameCipher. */
+    static byte[] secret(KeyPair mine, PublicKey other)
+            throws GeneralSecurityException {
+        KeyAgreement agreement = KeyAgreement.getInstance("X25519");
+        agreement.init(mine.getPrivate());
+        agreement.doPhase(other, true);
+        KDF hkdf = KDF.getInstance("HKDF-SHA256");
+        return hkdf.deriveData(HKDFParameterSpec.ofExtract()
+                .addIKM(agreement.generateSecret())
+                .thenExpand("first key".getBytes(), 44));
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of FirstKey (Java 25.0.5.1)}
+\label{lst:ch12-firstkey-output}
+\begin{minted}[linenos=false]{text}
+anna: 7ddce3ada16c2dedd71a50a3e5f369a5
+shop: 7ddce3ada16c2dedd71a50a3e5f369a5
+\end{minted}
+\end{listing}
+
+Both sides make new pairs for each connection and throw them away afterwards. Such keys are called \emph{ephemeral}. This is the new key for each connection that the last section asked for.
+
+\subsection{The Man in the Middle}
+
+Anna has a secret with somebody. But with whom? A public key is only 32~bytes. It has no name on it. In Listing~\ref{lst:ch12-mitm}, Mallory sits on the wire and gives each side a public key of her own.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Mallory between Anna and the shop}
+\label{lst:ch12-mitm}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.KeyPair;
+import java.util.HexFormat;
+
+/** Mallory gives each side a key of her own, and sits between two safe channels. */
+public class ManInTheMiddle {
+
+    public static void main(String[] args) throws GeneralSecurityException {
+        KeyPair anna = FirstKey.newPair();
+        KeyPair shop = FirstKey.newPair();
+        KeyPair mallory = FirstKey.newPair();
+
+        // Both sides receive Mallory's public key, and cannot see the difference.
+        byte[] atAnna = FirstKey.secret(anna, mallory.getPublic());
+        byte[] atShop = FirstKey.secret(shop, mallory.getPublic());
+        byte[] frame = new FrameCipher(atAnna).seal(bytes("send it to Mill Road 1"));
+
+        byte[] toAnna = FirstKey.secret(mallory, anna.getPublic());
+        byte[] toShop = FirstKey.secret(mallory, shop.getPublic());
+        String read = text(new FrameCipher(toAnna).open(frame));
+        System.out.println("mallory reads: " + read);
+        byte[] changed = new FrameCipher(toShop).seal(
+                bytes(read.replace("Mill Road 1", "Dark Lane 9")));
+
+        String arrived = text(new FrameCipher(atShop).open(changed));
+        System.out.println("shop receives: " + arrived);
+        HexFormat hex = HexFormat.of();
+        System.out.println("key at anna:   " + hex.formatHex(atAnna, 0, 8));
+        System.out.println("key at shop:   " + hex.formatHex(atShop, 0, 8));
+    }
+
+    static byte[] bytes(String text) {
+        return text.getBytes(StandardCharsets.UTF_8);
+    }
+
+    static String text(byte[] bytes) {
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of ManInTheMiddle (Java 25.0.5.1)}
+\label{lst:ch12-mitm-output}
+\begin{minted}[linenos=false]{text}
+mallory reads: send it to Mill Road 1
+shop receives: send it to Dark Lane 9
+key at anna:   c1dd2d751751fdb4
+key at shop:   ba66ec818e234d56
+\end{minted}
+\end{listing}
+
+There are now two safe channels, and Mallory is the end of both (Figure~\ref{fig:ch12-mitm}). Each tag is correct. The tea goes to Dark Lane~9.
+
+\begin{figure}[H]
+\caption{Mallory has a safe channel with each side}
+\label{fig:ch12-mitm}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn,] at (0.00,0.00) {anna};
+  \node[dbox,fill=red!20] at (6.00,0.00) {mallory};
+  \node[dkey,] at (12.00,0.00) {shop};
+  \draw[->,thick] (0.98,0.12) -- (5.02,0.12);
+  \node[] at (3.00,0.32) {\texttt{send it to Mill Road 1}};
+  \draw[->,thick] (6.98,0.12) -- (11.02,0.12);
+  \node[] at (9.00,0.32) {\texttt{send it to Dark Lane 9}};
+  \node[] at (3.00,-0.25) {key \texttt{c1dd2d75\ldots}};
+  \node[] at (9.00,-0.25) {key \texttt{ba66ec81\ldots}};
+  \draw[decorate,decoration={brace},] (1.00,0.60) -- node[above=3pt,align=center] {safe channel 1} (5.00,0.60);
+  \draw[decorate,decoration={brace},] (7.00,0.60) -- node[above=3pt,align=center] {safe channel 2} (11.00,0.60);
+  \node[text=red!70!black] at (6.00,-0.75) {reads and changes everything};
+\end{tikzpicture}
+\end{figure}
+
+\textbf{Encryption without knowing the partner protects only against listeners.} But Mallory leaves one trace: the keys at Anna and at the shop are different. If the two could compare them in a safe way, the attack would be over. Section~\ref{sec:ch12-identity} does exactly that.
+
+\subsection{Where Random Numbers Come From}
+
+A private key is a random number. If somebody can guess it, everything above is worthless. Computers make such numbers with a machine called \gls{drbg}, and Figure~\ref{fig:ch12-drbg} shows how it works.
+
+\begin{figure}[H]
+\caption{A deterministic random bit generator: only the seed is random}
+\label{fig:ch12-drbg}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dout,minimum width=2.8cm] at (0.00,0.00) {entropy of the\\operating system};
+  \node[dkey,minimum width=2.8cm] at (5.00,0.00) {state\\(key and value)};
+  \node[ddata,minimum width=2.8cm] at (10.20,0.00) {output:\\keys, nonces};
+  \draw[->,thick] (1.40,0.00) -- (3.60,0.00);
+  \node[] at (2.50,0.20) {seed};
+  \draw[->,thick] (6.40,0.00) -- (8.80,0.00);
+  \node[] at (7.60,0.20) {HMAC};
+  \draw[->,thick] (5.6,-.4) .. controls (6.6,-1.15) and (3.4,-1.15) .. (4.4,-.4);
+  \node[] at (5.00,-1.20) {changes after each use};
+\end{tikzpicture}
+\end{figure}
+
+The machine itself is not random at all. The same seed gives the same numbers. Listing~\ref{lst:ch12-random} shows this with HMAC-DRBG of NIST SP~800-90A, which \gls{bc} lets us build with our own seed.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The same machine with a bad seed and with a good one}
+\label{lst:ch12-random}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.util.HexFormat;
+import org.bouncycastle.crypto.digests.SHA256Digest;
+import org.bouncycastle.crypto.macs.HMac;
+import org.bouncycastle.crypto.prng.EntropySource;
+import org.bouncycastle.crypto.prng.EntropySourceProvider;
+import org.bouncycastle.crypto.prng.SP800SecureRandomBuilder;
+
+/** A generator is a machine: the same seed gives the same "random" keys. */
+public class RandomNumbers {
+
+    public static void main(String[] args) {
+        EntropySourceProvider bad = bits -> new FixedEntropy(bits);
+        show("fixed seed", new SP800SecureRandomBuilder(bad));
+        show("fixed seed", new SP800SecureRandomBuilder(bad));
+        show("real seed", new SP800SecureRandomBuilder());
+        show("real seed", new SP800SecureRandomBuilder());
+    }
+
+    static void show(String name, SP800SecureRandomBuilder builder) {
+        SecureRandom random = builder
+                .setPersonalizationString("tea shop".getBytes(StandardCharsets.UTF_8))
+                .buildHMAC(new HMac(new SHA256Digest()), null, false);
+        byte[] key = new byte[16];
+        random.nextBytes(key);
+        System.out.println(name + ": " + HexFormat.of().formatHex(key));
+    }
+
+    /** Good for a test that must be repeated. In a real program, a disaster. */
+    record FixedEntropy(int entropySize) implements EntropySource {
+
+        @Override
+        public byte[] getEntropy() {
+            return new byte[(entropySize + 7) / 8];
+        }
+
+        @Override
+        public boolean isPredictionResistant() {
+            return false;
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of RandomNumbers (Java 25.0.5.1, BC 1.87)}
+\label{lst:ch12-random-output}
+\begin{minted}[linenos=false]{text}
+fixed seed: 4ae8e7573b4a20eb3e28f68d30cba971
+fixed seed: 4ae8e7573b4a20eb3e28f68d30cba971
+real seed: acd5041c53f4e96b5ec42ebe428bb359
+real seed: 89b349933ad3c8d79401e07d3ced0131
+\end{minted}
+\end{listing}
+
+The two lines with the fixed seed are equal, and they are equal on your computer too. This is useful in a test, and a disaster in a program. The lines look perfectly random in both cases: \emph{you cannot see a bad seed in the output}.
+
+In a normal program, write \texttt{new SecureRandom()} and nothing else. It takes its seed from the operating system. Build your own generator only if a rule demands a certain one, and then always with the default source of entropy. Never use \texttt{Random}, and never call \texttt{setSeed} with the time.
+
+\section{Who Is There?}
+\label{sec:ch12-identity}
+
+Anna knows the public \emph{signature} key of the shop from before, for example because it is a part of her program. A key that is fixed in this way is called a \emph{pinned key}. The shop also knows the key of Anna. With these keys, they can prove that nobody sits in the middle.
+
+\subsection{The Plan}
+
+Figure~\ref{fig:ch12-handshake} shows the whole conversation. The part before the messages is called the \emph{handshake}.
+
+\begin{figure}[H]
+\caption{The whole session of \texttt{ChannelDemo}, with the number of bytes of each frame}
+\label{fig:ch12-handshake}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn] at (0,0) {anna};
+  \node[dkey] at (8.60,0) {shop};
+  \draw[gray] (0.00,-0.40) -- (0.00,-6.70);
+  \draw[gray] (8.60,-0.40) -- (8.60,-6.70);
+  \draw[->,thick] (0,-0.95) -- node[above] {\textbf{hello}: offers for \texttt{hybrid} and \texttt{x25519} (1274 bytes)} (8.60,-0.95);
+  \draw[<-,thick] (0,-1.65) -- node[above] {\textbf{hello}: reply for \texttt{hybrid} (1136 bytes)} (8.60,-1.65);
+  \node[fill=yellow!25,draw,rounded corners=2pt] at (4.30,-2.20) {both have the secret, the hash of the two hellos, and the keys};
+  \draw[fill=green!10,draw=none] (0.15,-6.55) rectangle (8.45,-2.60);
+  \draw[<-,thick] (0,-3.15) -- node[above] {signature of the shop (85)} (8.60,-3.15);
+  \node[anchor=east,align=right] at (-0.20,-3.15) {checks it with\\the pinned key};
+  \draw[->,thick] (0,-3.85) -- node[above] {name \texttt{anna} (25), signature of anna (85)} (8.60,-3.85);
+  \node[anchor=west,align=left] at (8.80,-3.85) {checks it with\\the key of anna};
+  \draw[->,thick] (0,-4.55) -- node[above] {\texttt{one} (24), \texttt{two} (24), \texttt{three} (26), end (21)} (8.60,-4.55);
+  \draw[<-,thick] (0,-5.45) -- node[above] {\texttt{thank you} (30), end (21)} (8.60,-5.45);
+  \node[text=green!45!black] at (4.30,-6.25) {encrypted, numbered and checked};
+  \node[anchor=west] at (8.80,-1.30) {in the open};
+\end{tikzpicture}
+\end{figure}
+
+The important idea is in the yellow line. Both sides calculate a hash of the two hellos, exactly as they saw them on the wire. This hash of the whole conversation is called the \emph{transcript}. It is used twice:
+\begin{itemize}
+    \item It goes into the keys. If the two sides saw different hellos, they get different keys.
+    \item Each side signs it. A signature says: ``I am the shop, and \emph{I saw this conversation}.''
+\end{itemize}
+
+With Mallory in the middle, Anna and the shop see different public keys, so they have different transcripts. Mallory cannot sign Anna's transcript with the key of the shop. That is the safe comparison that we needed.
+
+The signatures travel inside the channel. This gives us one more proof. A frame that can be opened was made by somebody who has the new keys. This is called \emph{key confirmation}.
+
+\subsection{The Parts}
+
+A key exchange has three steps: the client makes an offer, the server answers it, and the client finishes. Listing~\ref{lst:ch12-kexinterface} is an interface for that. The name \texttt{hybrid} belongs to Section~\ref{sec:ch12-pq}. Until then, it is just a second and stronger exchange.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The three steps of a key exchange}
+\label{lst:ch12-kexinterface}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.security.GeneralSecurityException;
+
+/** One offer, one reply, and then both sides have the same secret. Use it once. */
+interface KeyExchange {
+
+    /** The client makes a key pair and sends the public key. */
+    byte[] offer() throws GeneralSecurityException;
+
+    /** The server answers an offer, and has the secret. */
+    Answer accept(byte[] offer) throws GeneralSecurityException;
+
+    /** The client reads the reply, and has the secret too. */
+    byte[] finish(byte[] reply) throws GeneralSecurityException;
+
+    record Answer(byte[] reply, byte[] secret) { }
+
+    static KeyExchange of(String name) throws GeneralSecurityException {
+        return switch (name) {
+            case "x25519" -> new X25519Exchange();
+            case "hybrid" -> new HybridExchange(new MlKemExchange(),
+                    new X25519Exchange());
+            default -> throw new GeneralSecurityException("unknown exchange " + name);
+        };
+    }
+}
+\end{minted}
+
+Listing~\ref{lst:ch12-x25519} is X25519 for this interface. Both sides do the same work, so \texttt{accept} calls \texttt{finish}.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{X25519 with the JDK}
+\label{lst:ch12-x25519}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.security.GeneralSecurityException;
+import java.security.InvalidKeyException;
+import java.security.KeyFactory;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.Arrays;
+import java.util.HexFormat;
+import javax.crypto.KeyAgreement;
+
+/** X25519 with the JDK. A public key on the wire is 32 bytes (RFC 7748). */
+final class X25519Exchange implements KeyExchange {
+
+    /** The JDK wants these 12 bytes of DER in front of the key (RFC 8410). */
+    private static final String DER = "302a300506032b656e032100";
+
+    private final KeyPair pair =
+            KeyPairGenerator.getInstance("X25519").generateKeyPair();
+
+    X25519Exchange() throws GeneralSecurityException {
+    }
+
+    @Override
+    public byte[] offer() {
+        byte[] der = pair.getPublic().getEncoded();
+        return Arrays.copyOfRange(der, der.length - 32, der.length);
+    }
+
+    @Override
+    public Answer accept(byte[] offer) throws GeneralSecurityException {
+        return new Answer(offer(), finish(offer));       // both sides do the same
+    }
+
+    @Override
+    public byte[] finish(byte[] reply) throws GeneralSecurityException {
+        if (reply.length != 32) {
+            throw new InvalidKeyException("not an X25519 key");
+        }
+        byte[] der = HexFormat.of().parseHex(DER + HexFormat.of().formatHex(reply));
+        KeyAgreement agreement = KeyAgreement.getInstance("X25519");
+        agreement.init(pair.getPrivate());
+        agreement.doPhase(KeyFactory.getInstance("X25519")
+                .generatePublic(new X509EncodedKeySpec(der)), true);
+        return agreement.generateSecret();
+    }
+}
+\end{minted}
+
+The \gls{jdk} wants a public key in its \texttt{DER} form, but on the wire we need only the 32~bytes of the key itself. So we add the twelve bytes in front, which are always the same. The \gls{jdk} also checks the key. For 32~zero bytes, it throws \texttt{InvalidKeyException} (``Point has small order''). Without this check, an attacker could force a secret that is known to everybody.
+
+Listing~\ref{lst:ch12-identity} is a name with a key pair for signatures. These keys live for years. The word for the role, \texttt{server} or \texttt{client}, is signed too. So nobody can send Anna her own signature back.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A name that can sign}
+\label{lst:ch12-identity}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.PublicKey;
+import java.security.Signature;
+
+/** A name and a key pair for signatures, kept for years. */
+record Identity(String name, KeyPair keys) {
+
+    /** The algorithm is Ed25519 or ML-DSA-65. */
+    static Identity create(String name, String algorithm)
+            throws GeneralSecurityException {
+        return new Identity(name,
+                KeyPairGenerator.getInstance(algorithm).generateKeyPair());
+    }
+
+    byte[] sign(String role, byte[] hash) throws GeneralSecurityException {
+        Signature signature = Signature.getInstance(keys.getPrivate().getAlgorithm());
+        signature.initSign(keys.getPrivate());
+        signature.update(role.getBytes(StandardCharsets.UTF_8));
+        signature.update(hash);
+        return signature.sign();
+    }
+
+    static void check(PublicKey key, String role, byte[] hash, byte[] signed)
+            throws GeneralSecurityException {
+        Signature signature = Signature.getInstance(key.getAlgorithm());
+        signature.initVerify(key);
+        signature.update(role.getBytes(StandardCharsets.UTF_8));
+        signature.update(hash);
+        if (!signature.verify(signed)) {
+            throw new GeneralSecurityException("not the expected partner");
+        }
+    }
+}
+\end{minted}
+
+Listing~\ref{lst:ch12-frames} reads frames from a stream. It checks the length \emph{before} it reserves memory.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Frames on a stream}
+\label{lst:ch12-frames}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.net.ProtocolException;
+import java.nio.ByteBuffer;
+
+/** Every message on the wire: a length (4 bytes), and then that many bytes. */
+final class Frames {
+
+    private Frames() {
+    }
+
+    static byte[] wrap(byte[] body) {
+        return ByteBuffer.allocate(4 + body.length).putInt(body.length)
+                .put(body).array();
+    }
+
+    /** Returns the length and the body together, as they came. */
+    static byte[] read(DataInputStream in) throws IOException {
+        int length = in.readInt();
+        if (length < 0 || length > FrameCipher.MAX) {
+            throw new ProtocolException("a frame of " + length + " bytes");
+        }
+        byte[] frame = new byte[4 + length];
+        ByteBuffer.wrap(frame).putInt(length);
+        in.readFully(frame, 4, length);
+        return frame;
+    }
+}
+\end{minted}
+
+The first message of each side is a \texttt{Hello} (Listing~\ref{lst:ch12-hello}): a version, and a list of names with their bytes.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The first message of each side}
+\label{lst:ch12-hello}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.net.ProtocolException;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/** The first message of each side: names of key exchanges, and their bytes. */
+record Hello(Map<String, byte[]> parts) {
+
+    static final int VERSION = 1;
+
+    byte[] toFrame() throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bytes);
+        out.writeByte(VERSION);
+        out.writeByte(parts.size());
+        for (Map.Entry<String, byte[]> part : parts.entrySet()) {
+            out.writeUTF(part.getKey());
+            out.writeShort(part.getValue().length);
+            out.write(part.getValue());
+        }
+        return Frames.wrap(bytes.toByteArray());
+    }
+
+    static Hello parse(byte[] frame) throws IOException {
+        DataInputStream in = new DataInputStream(
+                new ByteArrayInputStream(frame, 4, frame.length - 4));
+        if (in.readUnsignedByte() != VERSION) {
+            throw new ProtocolException("unknown version");
+        }
+        Map<String, byte[]> parts = new LinkedHashMap<>();
+        for (int left = in.readUnsignedByte(); left > 0; left--) {
+            String name = in.readUTF();
+            byte[] value = new byte[in.readUnsignedShort()];
+            in.readFully(value);
+            parts.put(name, value);
+        }
+        return new Hello(parts);
+    }
+}
+\end{minted}
+
+The client puts an offer for \emph{each} exchange that it knows into its hello, and the server chooses one. This costs some bytes, but no second round. Figure~\ref{fig:ch12-hello} shows the first bytes of a real one.
+
+\begin{figure}[H]
+\caption{The first bytes of the client, from the recorded run}
+\label{fig:ch12-hello}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[fill=blue!15] (0.00,-0.29) rectangle (0.68,0.29);
+  \node[] at (0.34,0.00) {\texttt{00}};
+  \draw[fill=blue!15] (0.68,-0.29) rectangle (1.36,0.29);
+  \node[] at (1.02,0.00) {\texttt{00}};
+  \draw[fill=blue!15] (1.36,-0.29) rectangle (2.04,0.29);
+  \node[] at (1.70,0.00) {\texttt{04}};
+  \draw[fill=blue!15] (2.04,-0.29) rectangle (2.72,0.29);
+  \node[] at (2.38,0.00) {\texttt{f6}};
+  \draw[fill=yellow!40] (2.72,-0.29) rectangle (3.40,0.29);
+  \node[] at (3.06,0.00) {\texttt{01}};
+  \draw[fill=orange!25] (3.40,-0.29) rectangle (4.08,0.29);
+  \node[] at (3.74,0.00) {\texttt{02}};
+  \draw[fill=gray!20] (4.08,-0.29) rectangle (4.76,0.29);
+  \node[] at (4.42,0.00) {\texttt{00}};
+  \draw[fill=gray!20] (4.76,-0.29) rectangle (5.44,0.29);
+  \node[] at (5.10,0.00) {\texttt{06}};
+  \draw[fill=green!20] (5.44,-0.29) rectangle (6.12,0.29);
+  \node[] at (5.78,0.00) {\texttt{68}};
+  \draw[fill=green!20] (6.12,-0.29) rectangle (6.80,0.29);
+  \node[] at (6.46,0.00) {\texttt{79}};
+  \draw[fill=green!20] (6.80,-0.29) rectangle (7.48,0.29);
+  \node[] at (7.14,0.00) {\texttt{62}};
+  \draw[fill=green!20] (7.48,-0.29) rectangle (8.16,0.29);
+  \node[] at (7.82,0.00) {\texttt{72}};
+  \draw[fill=green!20] (8.16,-0.29) rectangle (8.84,0.29);
+  \node[] at (8.50,0.00) {\texttt{69}};
+  \draw[fill=green!20] (8.84,-0.29) rectangle (9.52,0.29);
+  \node[] at (9.18,0.00) {\texttt{64}};
+  \draw[fill=gray!20] (9.52,-0.29) rectangle (10.20,0.29);
+  \node[] at (9.86,0.00) {\texttt{04}};
+  \draw[fill=gray!20] (10.20,-0.29) rectangle (10.88,0.29);
+  \node[] at (10.54,0.00) {\texttt{c0}};
+  \draw[decorate,decoration={brace,mirror},] (0.00,-0.35) -- node[below=3pt,align=center] {length\\1270} (2.68,-0.35);
+  \draw[decorate,decoration={brace,mirror},] (2.76,-0.35) -- node[below=3pt,align=center] {version} (3.36,-0.35);
+  \draw[decorate,decoration={brace,mirror},] (4.12,-0.35) -- node[below=3pt,align=center] {length 6} (5.40,-0.35);
+  \draw[decorate,decoration={brace,mirror},] (5.48,-0.35) -- node[below=3pt,align=center] {\texttt{hybrid}} (9.48,-0.35);
+  \draw[decorate,decoration={brace,mirror},] (9.56,-0.35) -- node[below=3pt,align=center] {length 1216} (10.84,-0.35);
+  \draw[decorate,decoration={brace},] (3.44,0.35) -- node[above=3pt,align=center] {2 offers} (4.04,0.35);
+  \draw[fill=green!12] (0.00,-2.35) rectangle (7.40,-1.80);
+  \node[] at (3.70,-2.07) {1216 bytes: the offer for \texttt{hybrid}};
+  \draw[fill=orange!15] (7.40,-2.35) rectangle (10.88,-1.80);
+  \node[] at (9.14,-2.07) {\texttt{x25519} and its 32 bytes};
+  \node[anchor=east] at (-0.10,-2.07) {then};
+\end{tikzpicture}
+\end{figure}
+
+Now both sides have the secret and the two hellos. Listing~\ref{lst:ch12-keyschedule} makes the keys.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{From the secret to the keys}
+\label{lst:ch12-keyschedule}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.util.Arrays;
+import javax.crypto.KDF;
+import javax.crypto.spec.HKDFParameterSpec;
+
+/** From the shared secret, and all that was said in the open, to the keys. */
+record KeySchedule(byte[] hash, byte[] toServer, byte[] toClient) {
+
+    static KeySchedule of(byte[] secret, byte[] firstHello, byte[] secondHello)
+            throws GeneralSecurityException {
+        MessageDigest sha = MessageDigest.getInstance("SHA-256");
+        sha.update(firstHello);
+        byte[] hash = sha.digest(secondHello);
+        byte[] label = "tea channel 1 ".getBytes(StandardCharsets.UTF_8);
+        byte[] both = KDF.getInstance("HKDF-SHA256").deriveData(
+                HKDFParameterSpec.ofExtract().addIKM(secret)
+                        .thenExpand(HybridExchange.join(label, hash), 88));
+        return new KeySchedule(hash, Arrays.copyOf(both, 44),
+                Arrays.copyOfRange(both, 44, 88));
+    }
+}
+\end{minted}
+
+The hash goes into \gls{hkdf} together with a label. The label contains the name and the version of our protocol, so these keys can never be equal to keys of another program. The result is 88~bytes, and each direction gets half of them (Figure~\ref{fig:ch12-schedule}).
+
+\begin{figure}[H]
+\caption{From one secret to 88 bytes: a key and a start value for each direction}
+\label{fig:ch12-schedule}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dkey,minimum width=2.6cm] at (0.00,0.00) {secret of the\\key exchange};
+  \node[dgray,minimum width=2.6cm] at (0.00,-1.50) {SHA-256 of\\both hellos};
+  \node[dfn,] at (4.00,-0.75) {HKDF};
+  \draw[->,thick] (1.30,0.00) -- (3.02,-0.55);
+  \draw[->,thick] (1.30,-1.50) -- (3.02,-0.95);
+  \draw[->,thick] (4.98,-0.55) -- (6.60,0.15);
+  \node[ddata,minimum width=2.6cm] at (7.90,0.15) {key, 32 bytes};
+  \node[ddata,minimum width=3.3cm] at (10.85,0.15) {start value, 12 bytes};
+  \node[] at (9.40,0.70) {anna $\rightarrow$ shop};
+  \draw[->,thick] (4.98,-0.95) -- (6.60,-1.65);
+  \node[dout,minimum width=2.6cm] at (7.90,-1.65) {key, 32 bytes};
+  \node[dout,minimum width=3.3cm] at (10.85,-1.65) {start value, 12 bytes};
+  \node[] at (9.40,-2.20) {shop $\rightarrow$ anna};
+\end{tikzpicture}
+\end{figure}
+
+\subsection{The Channel}
+
+Listing~\ref{lst:ch12-channel} is what the programs will use in the end: \texttt{send}, \texttt{receive} and \texttt{end}.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Messages that are encrypted and checked}
+\label{lst:ch12-channel}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.net.ProtocolException;
+import java.net.Socket;
+import java.security.GeneralSecurityException;
+import java.util.Arrays;
+
+/** A socket whose messages are encrypted and checked. For one thread per side. */
+final class Channel implements AutoCloseable {
+
+    static final int MAX = 16 * 1024;
+    private static final byte DATA = 1, END = 2;
+
+    private final Socket socket;
+    private final DataInputStream in;
+    private final FrameCipher sender, receiver;
+
+    Channel(Socket socket, DataInputStream in, FrameCipher sender,
+            FrameCipher receiver) {
+        this.socket = socket;
+        this.in = in;
+        this.sender = sender;
+        this.receiver = receiver;
+    }
+
+    void send(byte[] data) throws IOException, GeneralSecurityException {
+        if (data.length > MAX) {
+            throw new IllegalArgumentException("too long for one frame");
+        }
+        write(DATA, data);
+    }
+
+    /** Says "that was all". Without it, the other side reports a cut connection. */
+    void end() throws IOException, GeneralSecurityException {
+        write(END, new byte[0]);
+    }
+
+    /** Returns null after the end. EOFException: somebody cut the connection. */
+    byte[] receive() throws IOException, GeneralSecurityException {
+        byte[] plain = receiver.open(Frames.read(in));
+        if (plain.length > 0 && plain[0] == DATA) {
+            return Arrays.copyOfRange(plain, 1, plain.length);
+        } else if (plain.length == 1 && plain[0] == END) {
+            return null;
+        }
+        throw new ProtocolException("unknown type of frame");
+    }
+
+    private void write(byte type, byte[] data)
+            throws IOException, GeneralSecurityException {
+        byte[] plain = new byte[1 + data.length];
+        plain[0] = type;
+        System.arraycopy(data, 0, plain, 1, data.length);
+        socket.getOutputStream().write(sender.seal(plain));
+    }
+
+    @Override
+    public void close() throws IOException {
+        socket.close();
+    }
+}
+\end{minted}
+
+The first byte of each text is its type, data or end. It is encrypted, so a listener does not see it. The difference between \texttt{end} and \texttt{close} is important. \texttt{close} only closes the socket. If a program fails in the middle, \texttt{close} runs, but \texttt{end} does not, and the other side gets an \texttt{EOFException} instead of the \texttt{null} for a good end.
+
+\subsection{The Handshake}
+
+Listing~\ref{lst:ch12-handshake} puts the parts together. Read it next to Figure~\ref{fig:ch12-handshake}.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Both sides of the handshake}
+\label{lst:ch12-handshake}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.io.BufferedInputStream;
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.PublicKey;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/** Two hellos, and then a signature from each side inside the new channel. */
+final class Handshake {
+
+    private Handshake() {
+    }
+
+    /** The client knows the public key of the server before it connects. */
+    static Channel client(Socket s, List<String> names, Identity me,
+            PublicKey server) throws IOException, GeneralSecurityException {
+        DataInputStream in = start(s);
+        Map<String, KeyExchange> exchanges = new LinkedHashMap<>();
+        Map<String, byte[]> offers = new LinkedHashMap<>();
+        for (String name : names) {
+            exchanges.put(name, KeyExchange.of(name));
+            offers.put(name, exchanges.get(name).offer());
+        }
+        byte[] first = new Hello(offers).toFrame();
+        s.getOutputStream().write(first);
+
+        byte[] second = Frames.read(in);
+        Map<String, byte[]> answer = Hello.parse(second).parts();
+        String chosen = choose(names, answer);
+        byte[] secret = exchanges.get(chosen).finish(answer.get(chosen));
+        KeySchedule keys = KeySchedule.of(secret, first, second);
+        Channel channel = new Channel(s, in, new FrameCipher(keys.toServer()),
+                new FrameCipher(keys.toClient()));
+        Identity.check(server, "server", keys.hash(), next(channel));
+        channel.send(me.name().getBytes(StandardCharsets.UTF_8));
+        channel.send(me.sign("client", keys.hash()));
+        return channel;
+    }
+
+    /** The server knows the public keys of its clients. */
+    static Channel server(Socket s, List<String> names, Identity me,
+            Map<String, PublicKey> clients)
+            throws IOException, GeneralSecurityException {
+        DataInputStream in = start(s);
+        byte[] first = Frames.read(in);
+        Map<String, byte[]> offers = Hello.parse(first).parts();
+        String chosen = choose(names, offers);
+        KeyExchange.Answer answer = KeyExchange.of(chosen).accept(offers.get(chosen));
+        byte[] second = new Hello(Map.of(chosen, answer.reply())).toFrame();
+        s.getOutputStream().write(second);
+
+        KeySchedule keys = KeySchedule.of(answer.secret(), first, second);
+        Channel channel = new Channel(s, in, new FrameCipher(keys.toClient()),
+                new FrameCipher(keys.toServer()));
+        channel.send(me.sign("server", keys.hash()));
+        String client = new String(next(channel), StandardCharsets.UTF_8);
+        byte[] signature = next(channel);
+        if (!clients.containsKey(client)) {
+            throw new GeneralSecurityException("unknown client");
+        }
+        Identity.check(clients.get(client), "client", keys.hash(), signature);
+        return channel;
+    }
+
+    private static DataInputStream start(Socket s) throws IOException {
+        s.setTcpNoDelay(true);
+        s.setSoTimeout(5_000);
+        return new DataInputStream(new BufferedInputStream(s.getInputStream()));
+    }
+
+    /** The first of my names that the other side has too. */
+    private static String choose(List<String> mine, Map<String, byte[]> theirs)
+            throws GeneralSecurityException {
+        return mine.stream().filter(theirs::containsKey).findFirst().orElseThrow(
+                () -> new GeneralSecurityException("no key exchange in common"));
+    }
+
+    private static byte[] next(Channel channel)
+            throws IOException, GeneralSecurityException {
+        byte[] message = channel.receive();
+        if (message == null) {
+            throw new GeneralSecurityException("ended during the handshake");
+        }
+        return message;
+    }
+}
+\end{minted}
+
+Figure~\ref{fig:ch12-components} shows both sides next to each other, with every part that we have built. Time runs from top to bottom, and the small grey numbers are the lines of the listing. The steps are:
+\begin{enumerate}
+    \item Anna makes a key pair for each exchange, and sends the public keys in her hello.
+    \item The shop reads the hello, and chooses the first of its own names that Anna has too.
+    \item It calculates the secret, and sends back a hello with the reply.
+    \item Anna calculates the same secret. She accepts only a name that she has offered herself.
+    \item Each side makes the hash and the two keys, alone. Nothing is sent.
+    \item Each side builds its channel. What one side uses to send, the other uses to receive.
+    \item The shop signs the hash. This is the first encrypted frame.
+    \item Anna checks it with the pinned key. If it is wrong, she stops, and has not told her name.
+    \item Only now she says who she is, and signs the same hash.
+    \item The shop looks up her key, and checks the signature.
+    \item Both programs get a \texttt{Channel}, and can trade.
+\end{enumerate}
+
+Anna's name comes after the shop has proved who it is, and it is encrypted. So a listener does not learn who the customer is, and a false shop does not learn it either.
+
+\begin{figure}[H]
+\caption{All parts of the handshake, on both sides (the bytes are those of \texttt{ChannelDemo})}
+\label{fig:ch12-components}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \fill[green!7] (-.15,-7.58) rectangle (14.65,-14.70);
+  \node[anchor=base,font=\small\bfseries] at (2.45,0.00) {anna, the client};
+  \node[anchor=base,font=\small\bfseries] at (7.25,0.00) {the wire};
+  \node[anchor=base,font=\small\bfseries] at (12.05,0.00) {the shop, the server};
+  \draw[rounded corners=2pt,fill=violet!12] (0.10,-1.68) rectangle (4.80,-0.53);
+  \node[anchor=north west,align=left] at (0.38,-0.56) {\textbf{\texttt{Identity}}\\[1pt]her own signature key,\\and the pinned key of the shop};
+  \draw[rounded corners=2pt,fill=violet!12] (9.70,-1.68) rectangle (14.40,-0.53);
+  \node[anchor=north west,align=left] at (9.98,-0.56) {\textbf{\texttt{Identity}}\\[1pt]its own signature key,\\and the public key of each client};
+  \node[align=center,text=gray!80!black] at (7.25,-1.10) {known before\\the connection};
+  \node[text=red!70!black] at (7.25,-1.97) {\textbf{in the open}};
+  \draw[rounded corners=2pt,fill=blue!12] (0.10,-3.53) rectangle (4.80,-2.38);
+  \node[anchor=north west,align=left] at (0.38,-2.40) {\textbf{\texttt{KeyExchange.offer}}\\[1pt]new key pairs for \texttt{hybrid} and\\\texttt{x25519}; the public keys go out};
+  \node[anchor=north east,font=\tiny,text=gray!80!black] at (4.78,-2.42) {lines 26--31};
+  \node[circle,fill=black!75,text=white,inner sep=0pt,minimum size=.42cm,font=\scriptsize\bfseries] at (0.10,-2.46) {1};
+  \draw[->,very thick,blue!70!black] (4.80,-2.95) -- node[above,text=black] {\texttt{Hello}, 1274 bytes} node[below,text=black] {two offers} (9.70,-2.95);
+  \draw[rounded corners=2pt,fill=blue!12] (9.70,-3.53) rectangle (14.40,-2.38);
+  \node[anchor=north west,align=left] at (9.98,-2.40) {\textbf{\texttt{Hello.parse}}\\[1pt]takes the first of its own names\\that anna has too: \texttt{hybrid}};
+  \node[anchor=north east,font=\tiny,text=gray!80!black] at (14.38,-2.42) {lines 51--53};
+  \node[circle,fill=black!75,text=white,inner sep=0pt,minimum size=.42cm,font=\scriptsize\bfseries] at (9.70,-2.46) {2};
+  \draw[->,thick] (12.05,-3.53) -- (12.05,-4.12);
+  \node[anchor=west,font=\tiny] at (12.13,-3.83) {the offer of anna};
+  \draw[->,thick] (2.45,-3.53) -- (2.45,-4.12);
+  \node[anchor=west,font=\tiny] at (2.53,-3.83) {private keys};
+  \draw[rounded corners=2pt,fill=blue!12] (9.70,-5.28) rectangle (14.40,-4.12);
+  \node[anchor=north west,align=left] at (9.98,-4.16) {\textbf{\texttt{KeyExchange.accept}}\\[1pt]makes the secret, and a reply\\from which anna can find it};
+  \node[anchor=north east,font=\tiny,text=gray!80!black] at (14.38,-4.17) {lines 54--56};
+  \node[circle,fill=black!75,text=white,inner sep=0pt,minimum size=.42cm,font=\scriptsize\bfseries] at (9.70,-4.21) {3};
+  \draw[->,very thick,blue!70!black] (9.70,-4.70) -- node[above,text=black] {\texttt{Hello}, 1136 bytes} node[below,text=black] {one reply} (4.80,-4.70);
+  \draw[rounded corners=2pt,fill=blue!12] (0.10,-5.28) rectangle (4.80,-4.12);
+  \node[anchor=north west,align=left] at (0.38,-4.16) {\textbf{\texttt{KeyExchange.finish}}\\[1pt]private key and reply give\\the same secret};
+  \node[anchor=north east,font=\tiny,text=gray!80!black] at (4.78,-4.17) {lines 33--36};
+  \node[circle,fill=black!75,text=white,inner sep=0pt,minimum size=.42cm,font=\scriptsize\bfseries] at (0.10,-4.21) {4};
+  \draw[->,thick] (2.45,-5.28) -- (2.45,-5.87);
+  \node[anchor=west,font=\tiny] at (2.53,-5.57) {secret, both hellos};
+  \draw[->,thick] (12.05,-5.28) -- (12.05,-5.87);
+  \node[anchor=west,font=\tiny] at (12.13,-5.57) {secret, both hellos};
+  \draw[rounded corners=2pt,fill=yellow!25] (0.10,-7.32) rectangle (4.80,-5.88);
+  \node[anchor=north west,align=left] at (0.38,-5.91) {\textbf{\texttt{KeySchedule.of}}\\[1pt]hash = SHA-256 of both hellos\\HKDF of secret and hash gives\\\texttt{toServer} and \texttt{toClient}};
+  \node[anchor=north east,font=\tiny,text=gray!80!black] at (4.78,-5.92) {line 37};
+  \node[circle,fill=black!75,text=white,inner sep=0pt,minimum size=.42cm,font=\scriptsize\bfseries] at (0.10,-5.96) {5};
+  \draw[rounded corners=2pt,fill=yellow!25] (9.70,-7.32) rectangle (14.40,-5.88);
+  \node[anchor=north west,align=left] at (9.98,-5.91) {\textbf{\texttt{KeySchedule.of}}\\[1pt]hash = SHA-256 of both hellos\\HKDF of secret and hash gives\\\texttt{toServer} and \texttt{toClient}};
+  \node[anchor=north east,font=\tiny,text=gray!80!black] at (14.38,-5.92) {line 58};
+  \node[circle,fill=black!75,text=white,inner sep=0pt,minimum size=.42cm,font=\scriptsize\bfseries] at (9.70,-5.96) {5};
+  \node[align=center] at (7.25,-6.60) {the same hash and\\the same two keys,\\and nothing was sent};
+  \draw[<-,gray] (4.80,-6.60) -- (5.55,-6.60);
+  \draw[->,gray] (8.95,-6.60) -- (9.70,-6.60);
+  \draw[->,thick] (2.45,-7.33) -- (2.45,-7.95);
+  \node[anchor=west,font=\tiny] at (2.53,-7.64) {};
+  \draw[->,thick] (12.05,-7.33) -- (12.05,-7.95);
+  \node[anchor=west,font=\tiny] at (12.13,-7.64) {};
+  \node[text=green!45!black] at (7.25,-7.77) {\textbf{inside the channel}};
+  \draw[rounded corners=2pt,fill=gray!12] (0.10,-9.45) rectangle (4.80,-7.95);
+  \node[anchor=north west,align=left] at (0.38,-7.98) {\textbf{\texttt{new Channel}}\\[1pt]};
+  \node[anchor=north east,font=\tiny,text=gray!80!black] at (4.78,-8.00) {lines 38--39};
+  \node[circle,fill=black!75,text=white,inner sep=0pt,minimum size=.42cm,font=\scriptsize\bfseries] at (0.10,-8.03) {6};
+  \draw[fill=green!25] (0.40,-8.87) rectangle (4.65,-8.49);
+  \node[] at (2.52,-8.68) {sender: \texttt{toServer}};
+  \draw[fill=orange!25] (0.40,-9.27) rectangle (4.65,-8.89);
+  \node[] at (2.52,-9.08) {receiver: \texttt{toClient}};
+  \draw[rounded corners=2pt,fill=gray!12] (9.70,-9.45) rectangle (14.40,-7.95);
+  \node[anchor=north west,align=left] at (9.98,-7.98) {\textbf{\texttt{new Channel}}\\[1pt]};
+  \node[anchor=north east,font=\tiny,text=gray!80!black] at (14.38,-8.00) {lines 59--60};
+  \node[circle,fill=black!75,text=white,inner sep=0pt,minimum size=.42cm,font=\scriptsize\bfseries] at (9.70,-8.03) {6};
+  \draw[fill=green!25] (10.00,-8.87) rectangle (14.25,-8.49);
+  \node[] at (12.12,-8.68) {receiver: \texttt{toServer}};
+  \draw[fill=orange!25] (10.00,-9.27) rectangle (14.25,-8.89);
+  \node[] at (12.12,-9.08) {sender: \texttt{toClient}};
+  \draw[draw=gray,fill=green!25] (4.80,-8.83) rectangle (9.70,-8.53);
+  \node[font=\tiny] at (7.25,-8.68) {key and counter to the shop};
+  \draw[->] (5.00,-8.68) -- (5.40,-8.68);
+  \draw[->] (9.10,-8.68) -- (9.50,-8.68);
+  \draw[draw=gray,fill=orange!25] (4.80,-9.23) rectangle (9.70,-8.93);
+  \node[font=\tiny] at (7.25,-9.08) {key and counter to anna};
+  \draw[<-] (5.00,-9.08) -- (5.40,-9.08);
+  \draw[<-] (9.10,-9.08) -- (9.50,-9.08);
+  \draw[->,thick] (2.45,-9.45) -- (2.45,-10.22);
+  \node[anchor=west,font=\tiny] at (2.53,-9.84) {hash};
+  \draw[->,thick] (12.05,-9.45) -- (12.05,-10.22);
+  \node[anchor=west,font=\tiny] at (12.13,-9.84) {hash};
+  \draw[rounded corners=2pt,fill=violet!12] (9.70,-11.38) rectangle (14.40,-10.23);
+  \node[anchor=north west,align=left] at (9.98,-10.26) {\textbf{\texttt{Identity.sign}}\\[1pt]signs \texttt{server} and the hash\\with the key of the shop};
+  \node[anchor=north east,font=\tiny,text=gray!80!black] at (14.38,-10.28) {line 61};
+  \node[circle,fill=black!75,text=white,inner sep=0pt,minimum size=.42cm,font=\scriptsize\bfseries] at (9.70,-10.31) {7};
+  \draw[->,very thick,orange!85!black] (9.70,-10.80) -- node[above,text=black] {1 frame, 85 bytes} node[below,text=black] {signature of the shop} (4.80,-10.80);
+  \draw[rounded corners=2pt,fill=violet!12] (0.10,-11.38) rectangle (4.80,-10.23);
+  \node[anchor=north west,align=left] at (0.38,-10.26) {\textbf{\texttt{Identity.check}}\\[1pt]with the pinned key and\\her own hash. Wrong? The end.};
+  \node[anchor=north east,font=\tiny,text=gray!80!black] at (4.78,-10.28) {line 40};
+  \node[circle,fill=black!75,text=white,inner sep=0pt,minimum size=.42cm,font=\scriptsize\bfseries] at (0.10,-10.31) {8};
+  \draw[->,thick] (2.45,-11.38) -- (2.45,-11.97);
+  \node[anchor=west,font=\tiny] at (2.53,-11.68) {she knows the shop};
+  \draw[rounded corners=2pt,fill=violet!12] (0.10,-13.12) rectangle (4.80,-11.98);
+  \node[anchor=north west,align=left] at (0.38,-12.01) {\textbf{\texttt{Identity.sign}}\\[1pt]sends her name, then signs\\\texttt{client} and the hash};
+  \node[anchor=north east,font=\tiny,text=gray!80!black] at (4.78,-12.03) {lines 41--42};
+  \node[circle,fill=black!75,text=white,inner sep=0pt,minimum size=.42cm,font=\scriptsize\bfseries] at (0.10,-12.06) {9};
+  \draw[->,very thick,green!45!black] (4.80,-12.55) -- node[above,text=black] {2 frames, 25 and 85 bytes} node[below,text=black] {\texttt{anna}, signature of anna} (9.70,-12.55);
+  \draw[->,thick] (12.05,-11.38) -- (12.05,-11.97);
+  \node[anchor=west,font=\tiny] at (12.13,-11.68) {waits};
+  \draw[rounded corners=2pt,fill=violet!12] (9.70,-13.12) rectangle (14.40,-11.98);
+  \node[anchor=north west,align=left] at (9.98,-12.01) {\textbf{\texttt{Identity.check}}\\[1pt]with the key that it has for\\\texttt{anna}, and its own hash};
+  \node[anchor=north east,font=\tiny,text=gray!80!black] at (14.38,-12.03) {lines 62--67};
+  \node[circle,fill=black!75,text=white,inner sep=0pt,minimum size=.42cm,font=\scriptsize\bfseries] at (9.70,-12.06) {10};
+  \draw[->,thick] (2.45,-13.13) -- (2.45,-13.75);
+  \node[anchor=west,font=\tiny] at (2.53,-13.44) {};
+  \draw[->,thick] (12.05,-13.13) -- (12.05,-13.75);
+  \node[anchor=west,font=\tiny] at (12.13,-13.44) {it knows anna};
+  \draw[rounded corners=2pt,fill=green!20] (0.10,-14.55) rectangle (4.80,-13.75);
+  \node[] at (2.45,-14.15) {\texttt{return channel}};
+  \node[anchor=east,font=\tiny,text=gray!80!black] at (4.78,-14.15) {line 43};
+  \node[circle,fill=black!75,text=white,inner sep=0pt,minimum size=.42cm,font=\scriptsize\bfseries] at (0.10,-13.75) {11};
+  \draw[rounded corners=2pt,fill=green!20] (9.70,-14.55) rectangle (14.40,-13.75);
+  \node[] at (12.05,-14.15) {\texttt{return channel}};
+  \node[anchor=east,font=\tiny,text=gray!80!black] at (14.38,-14.15) {line 68};
+  \node[circle,fill=black!75,text=white,inner sep=0pt,minimum size=.42cm,font=\scriptsize\bfseries] at (9.70,-13.75) {11};
+  \draw[<->,very thick,green!45!black] (4.8,-14.25) -- node[above,text=black] {orders and answers} (9.7,-14.25);
+\end{tikzpicture}
+\end{figure}
+
+One thing is missing on purpose. \texttt{setSoTimeout} is only a read timeout, and we know from Section~\ref{sec:ch12-limits} that this is not enough. A real server sets the alarm clock of \texttt{GuardedServer} before it calls \texttt{Handshake.server}.
+
+Figure~\ref{fig:ch12-pipes} looks into the finished channel, and follows one order and the answer. The frame numbers begin at zero. The order is already number~2, because the name and the signature of Anna were 0 and~1. The answer is number~1, after the signature of the shop. The numbers are never sent: both sides count.
+
+\begin{figure}[H]
+\caption{The finished channel: each direction has its own key and its own counter}
+\label{fig:ch12-pipes}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[rounded corners=3pt,fill=gray!7] (0.00,-3.6) rectangle (4.90,.25);
+  \node[anchor=base,font=\small\bfseries] at (2.45,0.45) {\texttt{Channel} of anna};
+  \draw[rounded corners=3pt,fill=gray!7] (9.60,-3.6) rectangle (14.50,.25);
+  \node[anchor=base,font=\small\bfseries] at (12.05,0.45) {\texttt{Channel} of the shop};
+  \node[draw,rounded corners=2pt,fill=white,minimum width=2.20cm,minimum height=.85cm,align=center] at (1.25,-0.45) {\texttt{send}\\puts 01 in front};
+  \node[draw,rounded corners=2pt,fill=green!25,minimum width=1.70cm,minimum height=.85cm,align=center] at (3.85,-0.45) {sender:\\\texttt{seal}};
+  \node[draw,rounded corners=2pt,fill=green!25,minimum width=1.70cm,minimum height=.85cm,align=center] at (10.65,-0.45) {receiver:\\\texttt{open}};
+  \node[draw,rounded corners=2pt,fill=white,minimum width=2.20cm,minimum height=.85cm,align=center] at (13.25,-0.45) {\texttt{receive}\\takes 01 away};
+  \draw[->,thick] (2.35,-0.45) -- (3.00,-0.45);
+  \draw[->,thick] (11.50,-0.45) -- (12.15,-0.45);
+  \draw[->,very thick,green!45!black] (4.70,-0.45) -- node[above,text=black] {24 bytes} node[below,text=black] {length, encrypted text, tag} (9.80,-0.45);
+  \node[align=center,font=\tiny] at (3.85,-1.17) {key \texttt{toServer}\\frame number 2};
+  \node[align=center,font=\tiny] at (10.65,-1.17) {key \texttt{toServer}\\frame number 2};
+  \node[] at (1.25,-1.12) {``\texttt{one}''};
+  \node[] at (13.25,-1.12) {``\texttt{one}''};
+  \node[draw,rounded corners=2pt,fill=white,minimum width=2.20cm,minimum height=.85cm,align=center] at (13.25,-2.45) {\texttt{send}\\puts 01 in front};
+  \node[draw,rounded corners=2pt,fill=orange!25,minimum width=1.70cm,minimum height=.85cm,align=center] at (10.65,-2.45) {sender:\\\texttt{seal}};
+  \node[draw,rounded corners=2pt,fill=orange!25,minimum width=1.70cm,minimum height=.85cm,align=center] at (3.85,-2.45) {receiver:\\\texttt{open}};
+  \node[draw,rounded corners=2pt,fill=white,minimum width=2.20cm,minimum height=.85cm,align=center] at (1.25,-2.45) {\texttt{receive}\\takes 01 away};
+  \draw[->,thick] (12.15,-2.45) -- (11.50,-2.45);
+  \draw[->,thick] (3.00,-2.45) -- (2.35,-2.45);
+  \draw[->,very thick,orange!85!black] (9.80,-2.45) -- node[above,text=black] {30 bytes} node[below,text=black] {length, encrypted text, tag} (4.70,-2.45);
+  \node[align=center,font=\tiny] at (10.65,-3.17) {key \texttt{toClient}\\frame number 1};
+  \node[align=center,font=\tiny] at (3.85,-3.17) {key \texttt{toClient}\\frame number 1};
+  \node[] at (13.25,-3.12) {``\texttt{thank you}''};
+  \node[] at (1.25,-3.12) {``\texttt{thank you}''};
+\end{tikzpicture}
+\end{figure}
+
+\subsection{Why the Login of Chapter 6 Was Not Enough}
+
+In Section~\ref{sec:ch6-login}, the server sent a random number, and the client signed it. This is a good signature, but it says nothing about the \emph{connection}. Mallory passes the number on to Anna, and passes her signature back (Figure~\ref{fig:ch12-relay}). After that, the open connection belongs to Mallory.
+
+\begin{figure}[H]
+\caption{A signature that somebody passes on}
+\label{fig:ch12-relay}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=base,font=\small\bfseries] at (6.00,0.80) {The login of Chapter~\ref{sec:ch6-cs}};
+  \node[dfn,] at (0.00,0.00) {anna};
+  \node[dbox,fill=red!20] at (6.00,0.00) {mallory};
+  \node[dkey,] at (12.00,0.00) {shop};
+  \draw[->,thick] (0.98,0.00) -- (5.02,0.00);
+  \draw[->,thick] (6.98,0.00) -- (11.02,0.00);
+  \node[] at (3.00,0.18) {signs the challenge};
+  \node[] at (9.00,0.18) {passes it on};
+  \node[] at (12.00,-0.60) {same challenge};
+  \node[text=red!70!black] at (6.00,-0.70) {the login works for Mallory};
+  \node[anchor=base,font=\small\bfseries] at (6.00,-1.55) {The signature of this chapter};
+  \node[dfn,] at (0.00,-2.35) {anna};
+  \node[dbox,fill=red!20] at (6.00,-2.35) {mallory};
+  \node[dkey,] at (12.00,-2.35) {shop};
+  \draw[->,thick] (0.98,-2.35) -- (5.02,-2.35);
+  \draw[->,thick] (6.98,-2.35) -- (11.02,-2.35);
+  \node[] at (3.00,-2.17) {signs hash 1};
+  \node[] at (9.00,-2.17) {passes it on};
+  \node[] at (12.00,-2.95) {expects hash 2};
+  \node[text=green!45!black] at (6.00,-3.05) {the shop says no};
+\end{tikzpicture}
+\end{figure}
+
+In this chapter, Anna signs the transcript. Mallory needs different public keys on her two sides, so there are two transcripts, and a signature for one is worthless for the other. This is called \emph{channel binding}. You can also use it for a login that runs inside a channel: put the hash of the handshake into the text that the user signs.
+
+\subsection{When a Key Is Stolen}
+
+Suppose that somebody steals the signature key of the shop next year. Figure~\ref{fig:ch12-forward} shows what it is good for.
+
+\begin{figure}[H]
+\caption{What a stolen signature key opens, and what it does not}
+\label{fig:ch12-forward}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[->,thick] (0.00,0.00) -- (12.80,0.00);
+  \node[anchor=east] at (12.80,-0.25) {time};
+  \draw[draw,fill=green!20] (0.80,-0.30) rectangle (2.70,0.30);
+  \node[] at (1.75,0.00) {session 1};
+  \node[text=gray] at (2.70,0.55) {keys deleted};
+  \draw[draw,fill=green!20] (3.60,-0.30) rectangle (5.50,0.30);
+  \node[] at (4.55,0.00) {session 2};
+  \node[text=gray] at (5.50,0.55) {keys deleted};
+  \draw[draw,fill=green!20] (6.40,-0.30) rectangle (8.30,0.30);
+  \node[] at (7.35,0.00) {session 3};
+  \node[text=gray] at (8.30,0.55) {keys deleted};
+  \draw[->,very thick,red!70!black] (9.60,0.75) -- (9.60,0.08);
+  \node[text=red!70!black] at (9.60,1.00) {signature key stolen};
+  \draw[decorate,decoration={brace,mirror},draw=green!45!black] (0.80,-0.50) -- node[below=3pt,align=center] {stay secret, even if somebody recorded them} (8.30,-0.50);
+  \draw[decorate,decoration={brace,mirror},draw=red!70!black] (9.60,-0.50) -- node[below=3pt,align=center] {Mallory can pretend to be the shop} (12.60,-0.50);
+\end{tikzpicture}
+\end{figure}
+
+The old sessions stay closed, because the signature key never encrypted anything. It only signed. The keys of the sessions came from ephemeral pairs, which are gone. This property is called \emph{forward secrecy}. In Java, ``gone'' means that no object refers to them any more. The bytes can stay in memory until the garbage collector has used it again.
+
+But from now on, Mallory can pretend to be the shop. So a pinned key must be replaceable. The client keeps \emph{two} pins for some time (Figure~\ref{fig:ch12-pins}). First all clients get the new pin, then the shop changes its key, and at the end the old pin is removed.
+
+\begin{figure}[H]
+\caption{How a pinned key is replaced without a break}
+\label{fig:ch12-pins}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[->,thick] (0.00,-1.90) -- (12.30,-1.90);
+  \node[anchor=east] at (12.30,-2.15) {time};
+  \node[anchor=east] at (-0.15,0.00) {pins in the client};
+  \draw[draw,fill=blue!20] (0.00,-0.24) rectangle (3.60,0.24);
+  \node[] at (1.80,0.00) {old key};
+  \draw[draw,fill=green!25] (3.60,-0.24) rectangle (8.60,0.24);
+  \node[] at (6.10,0.00) {old key \textbf{and} new key};
+  \draw[draw,fill=yellow!40] (8.60,-0.24) rectangle (12.20,0.24);
+  \node[] at (10.40,0.00) {new key};
+  \node[anchor=east] at (-0.15,-1.05) {key of the shop};
+  \draw[draw,fill=blue!20] (0.00,-1.29) rectangle (6.10,-0.81);
+  \node[] at (3.05,-1.05) {old key};
+  \draw[draw,fill=yellow!40] (6.10,-1.29) rectangle (12.20,-0.81);
+  \node[] at (9.15,-1.05) {new key};
+  \draw[dashed,red!70!black] (6.10,0.45) -- (6.10,0.26);
+  \draw[dashed,red!70!black] (6.10,-0.26) -- (6.10,-1.90);
+  \node[text=red!70!black] at (6.10,0.62) {the change};
+\end{tikzpicture}
+\end{figure}
+
+If you cannot deliver a key together with the program, there are two other ways. \emph{Trust on first use}: the client stores the key that it sees at the first connection, and complains when it changes. SSH works like this. Or a third party that both trust signs the keys: that is a certificate, and the subject of Volume~1 and of \vthree{tls}.
+
+\section{The Channel on the Wire}
+\label{sec:ch12-wire}
+
+Now we let the channel run, and sit down on the wire ourselves. \texttt{Wiretap} of Section~\ref{sec:ch9-wire} only looks. Listing~\ref{lst:ch12-attacker} is a relative that can also interfere. It knows our frames, and a \texttt{Rule} decides what happens to each of them.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A proxy with a rule for each frame}
+\label{lst:ch12-attacker}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.List;
+
+/** Sits on the wire. A rule decides what happens to each frame. */
+final class Attacker implements AutoCloseable {
+
+    interface Rule {
+        /** Returns the frames to send on, or null to cut the connection. */
+        List<byte[]> pass(boolean toServer, int number, byte[] frame);
+    }
+
+    final ServerSocket listener =
+            new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+    private final int target;
+    private final Rule rule;
+
+    Attacker(int target, Rule rule) throws IOException {
+        this.target = target;
+        this.rule = rule;
+        Thread.ofVirtual().start(this::accept);
+    }
+
+    private void accept() {
+        try {
+            while (true) {
+                Socket client = listener.accept();
+                Socket server = new Socket(InetAddress.getLoopbackAddress(), target);
+                Thread.ofVirtual().start(() -> pump(client, server, true));
+                Thread.ofVirtual().start(() -> pump(server, client, false));
+            }
+        } catch (IOException e) {
+            // closed
+        }
+    }
+
+    private void pump(Socket from, Socket to, boolean toServer) {
+        try (from; to) {
+            DataInputStream in = new DataInputStream(from.getInputStream());
+            for (int number = 1; true; number++) {
+                List<byte[]> next = rule.pass(toServer, number, Frames.read(in));
+                if (next == null) {
+                    return;
+                }
+                for (byte[] frame : next) {
+                    to.getOutputStream().write(frame);
+                }
+            }
+        } catch (IOException e) {
+            // one side is gone, so the other one goes too
+        }
+    }
+
+    @Override
+    public void close() throws IOException {
+        listener.close();
+    }
+}
+\end{minted}
+
+Listing~\ref{lst:ch12-trade} has both ends: Anna sends three orders, and the shop says thank you. Each method returns one line that tells how it ended.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Three orders and a thank you}
+\label{lst:ch12-trade}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.PublicKey;
+import java.util.List;
+import java.util.Map;
+import java.util.StringJoiner;
+
+/** Both sides of a small trade. Each side says in one line how it ended. */
+final class Trade {
+
+    static final List<String> NAMES = List.of("hybrid", "x25519");
+
+    private Trade() {
+    }
+
+    static String sell(ServerSocket listener, Identity shop, PublicKey anna) {
+        StringJoiner orders = new StringJoiner(", ");
+        try (Socket s = listener.accept();
+                Channel channel = Handshake.server(s, NAMES, shop,
+                        Map.of("anna", anna))) {
+            for (byte[] m = channel.receive(); m != null; m = channel.receive()) {
+                orders.add(new String(m, StandardCharsets.UTF_8));
+            }
+            channel.send("thank you".getBytes(StandardCharsets.UTF_8));
+            channel.end();
+            return orders + ", the end";
+        } catch (IOException | GeneralSecurityException e) {
+            return orders.add(reason(e)).toString();
+        }
+    }
+
+    static String buy(int port, Identity anna, PublicKey shop) {
+        try (Socket s = new Socket(InetAddress.getLoopbackAddress(), port);
+                Channel channel = Handshake.client(s, NAMES, anna, shop)) {
+            for (String order : new String[] {"one", "two", "three"}) {
+                channel.send(order.getBytes(StandardCharsets.UTF_8));
+            }
+            channel.end();
+            return new String(channel.receive(), StandardCharsets.UTF_8);
+        } catch (IOException | GeneralSecurityException e) {
+            return reason(e);
+        }
+    }
+
+    static String reason(Exception e) {
+        return e.getClass() == GeneralSecurityException.class ? e.getMessage()
+                : e.getClass().getSimpleName();
+    }
+}
+\end{minted}
+
+\subsection{Looking}
+
+The first rule changes nothing, and prints the first 16~bytes of each frame (Listing~\ref{lst:ch12-channeldemo}).
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The channel, seen from the wire}
+\label{lst:ch12-channeldemo}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.security.PublicKey;
+import java.util.HexFormat;
+import java.util.List;
+
+/** Three orders through the channel, seen from the wire and from both ends. */
+public class ChannelDemo {
+
+    public static void main(String[] args) throws Exception {
+        Identity shop = Identity.create("shop", "Ed25519");
+        Identity anna = Identity.create("anna", "Ed25519");
+        PublicKey annaKey = anna.keys().getPublic();
+        try (ServerSocket listener = new ServerSocket(0, 50,
+                InetAddress.getLoopbackAddress());
+                Attacker tap = new Attacker(listener.getLocalPort(),
+                        ChannelDemo::print)) {
+            Thread server = Thread.ofVirtual().start(() -> System.out.println(
+                    "the shop got: " + Trade.sell(listener, shop, annaKey)));
+            String answer = Trade.buy(tap.listener.getLocalPort(), anna,
+                    shop.keys().getPublic());
+            server.join();
+            System.out.println("anna got: " + answer);
+        }
+    }
+
+    /** Prints the first 16 bytes, and changes nothing. */
+    static synchronized List<byte[]> print(boolean toServer, int n, byte[] frame) {
+        System.out.printf("%s %d  %4d bytes  %s%n", toServer ? "-->" : "<--", n,
+                frame.length, HexFormat.ofDelimiter(" ")
+                        .formatHex(frame, 0, Math.min(16, frame.length)));
+        return List.of(frame);
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of ChannelDemo (Java 25.0.5.1)}
+\label{lst:ch12-channeldemo-output}
+\begin{minted}[linenos=false]{text}
+--> 1  1274 bytes  00 00 04 f6 01 02 00 06 68 79 62 72 69 64 04 c0
+<-- 1  1136 bytes  00 00 04 6c 01 01 00 06 68 79 62 72 69 64 04 60
+<-- 2    85 bytes  00 00 00 51 0b 2b fa 76 08 a1 aa 6c 81 0e 8c 93
+--> 2    25 bytes  00 00 00 15 d7 f2 82 17 2c a5 32 57 56 6b 22 7a
+--> 3    85 bytes  00 00 00 51 09 a8 b3 f4 ba c0 2a 57 5e c2 76 74
+--> 4    24 bytes  00 00 00 14 44 06 dd 89 a5 43 19 59 da c2 93 1a
+--> 5    24 bytes  00 00 00 14 f0 73 54 8d 63 90 f0 d6 ff 02 08 1a
+--> 6    26 bytes  00 00 00 16 d6 f8 3a 5d fc c6 29 5c 69 ee a5 d6
+--> 7    21 bytes  00 00 00 11 0c 5d 83 a6 16 f1 59 d8 08 03 a8 67
+<-- 3    30 bytes  00 00 00 1a 37 0f 38 8b 7d 58 db 5f 79 6b c3 0e
+<-- 4    21 bytes  00 00 00 11 d5 2a 3c 1b 4c bc 89 f4 a6 e7 75 b3
+the shop got: one, two, three, the end
+anna got: thank you
+\end{minted}
+\end{listing}
+
+The first line in each direction is the hello, which can be read: \texttt{68 79 62 72 69 64} is \texttt{hybrid}. After that, everything behind the length looks random. If you run it again, all these bytes are different, also for the same orders.
+
+And yet we can count. An empty frame has 21~bytes: 4 for the length, 1 for the type, and 16 for the tag. So \texttt{one} and \texttt{two} are 24~bytes long, and \texttt{three} is 26. The length leaks, as Section~\ref{sec:ch12-leaks} said. A channel does not know what is secret about a length. The program must add the padding.
+
+\subsection{Attacking}
+
+Listing~\ref{lst:ch12-channelattacks} runs the same trade eight times. The comment tells which number each frame has.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{One trade without an attack, and seven with one}
+\label{lst:ch12-channelattacks}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+
+/** The same trade again and again, with a different attack each time. */
+public class ChannelAttacks {
+
+    // Frames to the server: 1 hello, 2 name, 3 signature, 4 5 6 orders, 7 the end
+    public static void main(String[] args) throws Exception {
+        Identity shop = Identity.create("shop", "Ed25519");
+        Identity anna = Identity.create("anna", "Ed25519");
+        Identity mallory = Identity.create("shop", "Ed25519");
+        List<byte[]> recorded = new ArrayList<>();
+
+        run("nothing", shop, shop, anna, (up, n, f) -> {
+            if (up) {
+                recorded.add(f);
+            }
+            return List.of(f);
+        });
+        run("change a bit", shop, shop, anna, (up, n, f) -> {
+            f[7] ^= (byte) (up && n == 5 ? 1 : 0);
+            return List.of(f);
+        });
+        run("send it twice", shop, shop, anna,
+                (up, n, f) -> up && n == 5 ? List.of(f, f) : List.of(f));
+        run("leave one out", shop, shop, anna,
+                (up, n, f) -> up && n == 5 ? List.of() : List.of(f));
+        run("cut the end off", shop, shop, anna,
+                (up, n, f) -> up && n == 7 ? null : List.of(f));
+        run("weaker exchange", shop, shop, anna,
+                (up, n, f) -> List.of(up && n == 1 ? withoutHybrid(f) : f));
+        run("a false shop", mallory, shop, anna, (up, n, f) -> List.of(f));
+        replay(shop, anna, recorded);
+    }
+
+    /** The server has one identity. Anna expects the other one. */
+    static void run(String attack, Identity server, Identity expected, Identity anna,
+            Attacker.Rule rule) throws Exception {
+        try (ServerSocket listener = new ServerSocket(0, 50,
+                InetAddress.getLoopbackAddress());
+                Attacker attacker = new Attacker(listener.getLocalPort(), rule)) {
+            CompletableFuture<String> sold = CompletableFuture.supplyAsync(
+                    () -> Trade.sell(listener, server, anna.keys().getPublic()));
+            String bought = Trade.buy(attacker.listener.getLocalPort(), anna,
+                    expected.keys().getPublic());
+            System.out.printf("%-16s shop: %-30s anna: %s%n", attack, sold.get(),
+                    bought);
+        }
+    }
+
+    /** Sends a complete old session to the shop again. */
+    static void replay(Identity shop, Identity anna, List<byte[]> recorded)
+            throws Exception {
+        try (ServerSocket listener = new ServerSocket(0, 50,
+                InetAddress.getLoopbackAddress())) {
+            CompletableFuture<String> sold = CompletableFuture.supplyAsync(
+                    () -> Trade.sell(listener, shop, anna.keys().getPublic()));
+            try (Socket s = new Socket(listener.getInetAddress(),
+                    listener.getLocalPort())) {
+                for (byte[] frame : recorded) {
+                    s.getOutputStream().write(frame);
+                }
+                System.out.printf("%-16s shop: %s%n", "an old session", sold.get());
+            }
+        }
+    }
+
+    static byte[] withoutHybrid(byte[] hello) {
+        try {
+            Map<String, byte[]> parts = Hello.parse(hello).parts();
+            return new Hello(Map.of("x25519", parts.get("x25519"))).toFrame();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of ChannelAttacks (Java 25.0.5.1)}
+\label{lst:ch12-channelattacks-output}
+\begin{minted}[linenos=false]{text}
+nothing          shop: one, two, three, the end       anna: thank you
+change a bit     shop: one, AEADBadTagException       anna: EOFException
+send it twice    shop: one, two, AEADBadTagException  anna: EOFException
+leave one out    shop: one, AEADBadTagException       anna: EOFException
+cut the end off  shop: one, two, three, EOFException  anna: EOFException
+weaker exchange  shop: EOFException                   anna: AEADBadTagException
+a false shop     shop: EOFException                   anna: not the expected partner
+an old session   shop: AEADBadTagException
+\end{minted}
+\end{listing}
+
+Figure~\ref{fig:ch12-attacks} explains the program in its upper part, and the output in its lower part:
+\begin{enumerate}
+    \item \texttt{run} starts the shop, puts the attacker in front of it, and lets Anna buy. Then it prints how the trade ended for each side.
+    \item Each attack is only one small rule. It gets the direction (\texttt{up} means to the shop), the number and the bytes of a frame, and returns the frames to send on.
+    \item ``A false shop'' needs no rule: \texttt{run} starts Mallory's shop, but Anna expects the key of the real one.
+    \item \texttt{replay} needs neither Anna nor the attacker. It sends the frames that the first trade recorded.
+\end{enumerate}
+
+\begin{figure}[H]
+\caption{How \texttt{ChannelAttacks} works, and where each attack ends}
+\label{fig:ch12-attacks}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=base,font=\small\bfseries] at (7.3,3.55) {the program: \texttt{run} starts these three, and prints how it ended};
+  \node[dfn,minimum width=2.7cm,minimum height=1cm] at (1.45,2.50) {\texttt{Trade.buy}\\anna};
+  \node[dbox,fill=red!12,minimum width=4.4cm,minimum height=1cm] at (7.30,2.50) {\texttt{Attacker} asks the \texttt{Rule}\\what to do with each frame};
+  \node[dkey,minimum width=2.7cm,minimum height=1cm] at (13.15,2.50) {\texttt{Trade.sell}\\the shop};
+  \draw[->,thick] (2.80,2.65) -- (5.10,2.65);
+  \draw[->,thick] (5.10,2.30) -- (2.80,2.30);
+  \node[] at (3.95,2.87) {frame \texttt{f}};
+  \node[] at (3.95,2.08) {the answers};
+  \draw[->,thick] (9.50,2.65) -- (11.80,2.65);
+  \draw[->,thick] (11.80,2.30) -- (9.50,2.30);
+  \node[] at (10.65,2.87) {its result};
+  \node[] at (10.65,2.08) {the answers};
+  \node[draw=red!70!black,rounded corners=2pt,align=center,minimum width=3.2cm] at (1.90,1.2) {\texttt{List.of(f)}\\pass it on};
+  \node[draw=red!70!black,rounded corners=2pt,align=center,minimum width=3.2cm] at (5.50,1.2) {\texttt{List.of(f, f)}\\send it twice};
+  \node[draw=red!70!black,rounded corners=2pt,align=center,minimum width=3.2cm] at (9.10,1.2) {\texttt{List.of()}\\leave it out};
+  \node[draw=red!70!black,rounded corners=2pt,align=center,minimum width=3.2cm] at (12.70,1.2) {\texttt{null}\\cut the line};
+  \node[anchor=base,font=\small\bfseries] at (6.60,0.30) {the frames that reach the shop};
+  \node[anchor=base,font=\small\bfseries] at (12.75,0.30) {who notices it, and how};
+  \node[anchor=east] at (2.25,-0.40) {nothing};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (2.86,-0.40) {\vphantom{hg}hello\\[-2pt]{\tiny 1}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (3.86,-0.40) {\vphantom{hg}name\\[-2pt]{\tiny 2}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (4.86,-0.40) {\vphantom{hg}sign.\\[-2pt]{\tiny 3}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (5.86,-0.40) {\vphantom{hg}one\\[-2pt]{\tiny 4}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (6.86,-0.40) {\vphantom{hg}two\\[-2pt]{\tiny 5}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (7.86,-0.40) {\vphantom{hg}three\\[-2pt]{\tiny 6}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (8.86,-0.40) {\vphantom{hg}end\\[-2pt]{\tiny 7}};
+  \node[anchor=west,align=left] at (10.65,-0.40) {nobody: all is well};
+  \node[anchor=east] at (2.25,-1.26) {change a bit};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (2.86,-1.26) {\vphantom{hg}hello\\[-2pt]{\tiny 1}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (3.86,-1.26) {\vphantom{hg}name\\[-2pt]{\tiny 2}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (4.86,-1.26) {\vphantom{hg}sign.\\[-2pt]{\tiny 3}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (5.86,-1.26) {\vphantom{hg}one\\[-2pt]{\tiny 4}};
+  \node[draw,fill=red!30,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (6.86,-1.26) {\vphantom{hg}two\\[-2pt]{\tiny 5}};
+  \node[draw=gray,fill=gray!12,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center,text=gray] at (7.86,-1.26) {\vphantom{hg}three\\[-2pt]{\tiny 6}};
+  \node[draw=gray,fill=gray!12,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center,text=gray] at (8.86,-1.26) {\vphantom{hg}end\\[-2pt]{\tiny 7}};
+  \node[anchor=west,align=left] at (10.65,-1.26) {\textbf{shop}: the tag is wrong};
+  \node[anchor=east] at (2.25,-2.12) {send it twice};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (2.86,-2.12) {\vphantom{hg}hello\\[-2pt]{\tiny 1}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (3.86,-2.12) {\vphantom{hg}name\\[-2pt]{\tiny 2}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (4.86,-2.12) {\vphantom{hg}sign.\\[-2pt]{\tiny 3}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (5.86,-2.12) {\vphantom{hg}one\\[-2pt]{\tiny 4}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (6.86,-2.12) {\vphantom{hg}two\\[-2pt]{\tiny 5}};
+  \node[draw,fill=red!30,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (7.86,-2.12) {\vphantom{hg}two\\[-2pt]{\tiny 5}};
+  \node[draw=gray,fill=gray!12,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center,text=gray] at (8.86,-2.12) {\vphantom{hg}three\\[-2pt]{\tiny 6}};
+  \node[draw=gray,fill=gray!12,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center,text=gray] at (9.86,-2.12) {\vphantom{hg}end\\[-2pt]{\tiny 7}};
+  \node[anchor=west,align=left] at (10.65,-2.12) {\textbf{shop}: 5 opened as 6};
+  \node[anchor=east] at (2.25,-2.98) {leave one out};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (2.86,-2.98) {\vphantom{hg}hello\\[-2pt]{\tiny 1}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (3.86,-2.98) {\vphantom{hg}name\\[-2pt]{\tiny 2}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (4.86,-2.98) {\vphantom{hg}sign.\\[-2pt]{\tiny 3}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (5.86,-2.98) {\vphantom{hg}one\\[-2pt]{\tiny 4}};
+  \node[draw,fill=red!30,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (6.86,-2.98) {\vphantom{hg}three\\[-2pt]{\tiny 6}};
+  \node[draw=gray,fill=gray!12,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center,text=gray] at (7.86,-2.98) {\vphantom{hg}end\\[-2pt]{\tiny 7}};
+  \node[anchor=west,align=left] at (10.65,-2.98) {\textbf{shop}: 6 opened as 5};
+  \node[anchor=east] at (2.25,-3.84) {cut the end off};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (2.86,-3.84) {\vphantom{hg}hello\\[-2pt]{\tiny 1}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (3.86,-3.84) {\vphantom{hg}name\\[-2pt]{\tiny 2}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (4.86,-3.84) {\vphantom{hg}sign.\\[-2pt]{\tiny 3}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (5.86,-3.84) {\vphantom{hg}one\\[-2pt]{\tiny 4}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (6.86,-3.84) {\vphantom{hg}two\\[-2pt]{\tiny 5}};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (7.86,-3.84) {\vphantom{hg}three\\[-2pt]{\tiny 6}};
+  \draw[very thick,red!70!black] (8.54,-4.00) -- (8.86,-3.68);
+  \draw[very thick,red!70!black] (8.54,-3.68) -- (8.86,-4.00);
+  \node[anchor=west,align=left] at (10.65,-3.84) {\textbf{shop}: no end frame};
+  \node[anchor=east] at (2.25,-4.70) {weaker exchange};
+  \node[draw,fill=orange!30,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (2.86,-4.70) {\vphantom{hg}hello\\[-2pt]{\tiny 1}};
+  \draw[<-,thick,blue!70!black] (3.55,-4.70) -- node[above,text=black] {hello and signature come back,} node[below,text=black] {and anna stops} (9.50,-4.70);
+  \node[anchor=west,align=left] at (10.65,-4.70) {\textbf{anna}: other keys, the\\frame cannot be opened};
+  \node[anchor=east] at (2.25,-5.56) {a false shop};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (2.86,-5.56) {\vphantom{hg}hello\\[-2pt]{\tiny 1}};
+  \draw[<-,thick,blue!70!black] (3.55,-5.56) -- node[above,text=black] {hello and signature come back,} node[below,text=black] {and anna stops} (9.50,-5.56);
+  \node[anchor=west,align=left] at (10.65,-5.56) {\textbf{anna}: not signed with\\the pinned key};
+  \node[anchor=east] at (2.25,-6.42) {an old session};
+  \node[draw,fill=green!20,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (2.86,-6.42) {\vphantom{hg}hello\\[-2pt]{\tiny 1}};
+  \node[draw,fill=red!30,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center] at (3.86,-6.42) {\vphantom{hg}name\\[-2pt]{\tiny 2}};
+  \node[draw=gray,fill=gray!12,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center,text=gray] at (4.86,-6.42) {\vphantom{hg}sign.\\[-2pt]{\tiny 3}};
+  \node[draw=gray,fill=gray!12,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center,text=gray] at (5.86,-6.42) {\vphantom{hg}one\\[-2pt]{\tiny 4}};
+  \node[draw=gray,fill=gray!12,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center,text=gray] at (6.86,-6.42) {\vphantom{hg}two\\[-2pt]{\tiny 5}};
+  \node[draw=gray,fill=gray!12,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center,text=gray] at (7.86,-6.42) {\vphantom{hg}three\\[-2pt]{\tiny 6}};
+  \node[draw=gray,fill=gray!12,minimum width=.92cm,minimum height=.62cm,inner sep=1pt,align=center,text=gray] at (8.86,-6.42) {\vphantom{hg}end\\[-2pt]{\tiny 7}};
+  \node[anchor=west,align=left] at (10.65,-6.42) {\textbf{shop}: new keys, the\\frame cannot be opened};
+  \draw[fill=green!20] (2.40,-7.29) rectangle (2.75,-7.03);
+  \node[anchor=west] at (2.82,-7.16) {accepted};
+  \draw[fill=red!30] (4.60,-7.29) rectangle (4.95,-7.03);
+  \node[anchor=west] at (5.02,-7.16) {noticed here};
+  \draw[fill=gray!12] (7.20,-7.29) rectangle (7.55,-7.03);
+  \node[anchor=west] at (7.62,-7.16) {never opened};
+  \draw[fill=orange!30] (9.90,-7.29) rectangle (10.25,-7.03);
+  \node[anchor=west] at (10.32,-7.16) {changed by Mallory};
+\end{tikzpicture}
+\end{figure}
+
+All seven attacks are found. The first four leave a question open: the shop already has the order \texttt{one}, but the trade did not finish. What should it do with it? The channel cannot answer that. It says only that what has arrived is genuine. Chapter~\ref{sec:ch11-rel} has the answer: numbers for the requests, and nothing is done twice. \textbf{You need both}: the channel against attackers, and the numbers against accidents.
+
+Two attacks deserve a closer look. ``Weaker exchange'' is the \emph{downgrade attack} of Section~\ref{sec:ch10-versions}. The defence is the one that we promised there: both sides compare the first messages later, when they are protected. In our channel this happens by itself, because the hellos are a part of the keys (Figure~\ref{fig:ch12-transcript}).
+
+\begin{figure}[H]
+\caption{The keys depend on every byte of the hellos}
+\label{fig:ch12-transcript}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=east] at (-0.10,0.00) {what anna sent};
+  \node[dfn,minimum width=3cm] at (1.80,0.00) {hybrid, x25519};
+  \draw[->,thick] (3.30,0.00) -- (4.70,0.00);
+  \node[dgray,minimum width=2.2cm] at (5.90,0.00) {a hash};
+  \draw[->,thick] (7.00,0.00) -- (8.30,0.00);
+  \node[ddata,minimum width=2.2cm] at (9.40,0.00) {keys};
+  \node[anchor=east] at (-0.10,-1.30) {what the shop received};
+  \node[dkey,minimum width=3cm] at (1.80,-1.30) {x25519};
+  \draw[->,thick] (3.30,-1.30) -- (4.70,-1.30);
+  \node[dgray,minimum width=2.2cm] at (5.90,-1.30) {another hash};
+  \draw[->,thick] (7.00,-1.30) -- (8.30,-1.30);
+  \node[dout,minimum width=2.2cm] at (9.40,-1.30) {other keys};
+  \draw[->,thick,red!70!black] (1.80,-0.40) -- (1.80,-0.90);
+  \node[anchor=west,text=red!70!black] at (2.00,-0.65) {Mallory removes \texttt{hybrid}};
+  \node[text=green!45!black] at (9.40,-0.65) {do not fit together};
+\end{tikzpicture}
+\end{figure}
+
+This is not only theory. In 2023, the \emph{Terrapin} attack (CVE-2023-48795) removed messages from the beginning of SSH connections. Neither side noticed, because the hash did not cover all messages of the handshake, and the counters did not start again when the encryption began.
+
+``An old session'' fails because the shop also gives a fresh key to each conversation. If only the client did that, a recorded session could be played again.
+
+Table~\ref{tab:ch12-attacks} collects the seven attacks, and why each of them fails.
+
+\begin{table}[H]
+\caption{Seven attacks on the channel}
+\label{tab:ch12-attacks}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{5.0cm}>{\raggedright\arraybackslash}p{5.0cm}}
+\hline
+\textbf{Attack} & \textbf{What Mallory does} & \textbf{Why it fails} \\ \hline\hline
+change a bit & turns one bit of the second order & the tag does not fit \\ \hline
+send it twice & repeats the second order & it was sealed as 5, and is opened as 6 \\ \hline
+leave one out & removes the second order & the next frame has the wrong number \\ \hline
+cut the end off & closes before the last frame & there is no end, so \texttt{EOFException} \\ \hline
+weaker exchange & removes \texttt{hybrid} from the hello & the two sides have different transcripts, so different keys \\ \hline
+a false shop & answers with a key of her own & the signature does not fit the pinned key \\ \hline
+an old session & sends all recorded frames again & the shop made a new key pair, so the keys are new \\ \hline
+\end{tabular}
+\end{table}
+
+Heartbeats (Section~\ref{sec:ch3-heartbeat}) need nothing new. Send them through the channel as normal messages, and nobody can answer for a dead server any more.
+
+\section{A File Through the Channel}
+\label{sec:ch12-file}
+
+A file is too big for one frame, so we cut it into pieces of 16~KB. Each piece is a frame with its own tag, and the receiver can write each piece as soon as it has been checked. Figure~\ref{fig:ch12-file} shows the messages.
+
+\begin{figure}[H]
+\caption{A file on its way through the channel}
+\label{fig:ch12-file}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dfn] at (0,0) {shop};
+  \node[dkey] at (7.60,0) {anna};
+  \draw[gray] (0.00,-0.40) -- (0.00,-4.70);
+  \draw[gray] (7.60,-0.40) -- (7.60,-4.70);
+  \draw[->,thick] (0,-0.90) -- node[above] {size: 1\,000\,000} (7.60,-0.90);
+  \draw[->,thick] (0,-1.50) -- node[above] {61 pieces of 16\,384 bytes} (7.60,-1.50);
+  \draw[->,thick] (0,-2.10) -- node[above] {the last piece, 576 bytes} (7.60,-2.10);
+  \draw[->,thick] (0,-2.90) -- node[above] {SHA3-256 of the whole file} (7.60,-2.90);
+  \draw[->,thick] (0,-3.50) -- node[above] {end} (7.60,-3.50);
+  \node[anchor=west] at (7.80,-0.90) {too big? then stop};
+  \node[anchor=west] at (7.80,-1.80) {writes \texttt{price-list.bin.part}};
+  \node[anchor=west] at (7.80,-3.20) {compares hash and end};
+  \node[anchor=west,text=green!45!black] at (7.80,-4.10) {renames it to \texttt{price-list.bin}};
+\end{tikzpicture}
+\end{figure}
+
+The sender (Listing~\ref{lst:ch12-filesender}) also calculates a hash of the whole file. We use SHA3-256 of \gls{bc}. The \gls{jdk} has SHA3-256 in \texttt{MessageDigest} too, with the same result.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The side with the file}
+\label{lst:ch12-filesender}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import org.bouncycastle.crypto.digests.SHA3Digest;
+
+/** The size, the pieces, the SHA3-256 of the whole file, and the end. */
+final class FileSender {
+
+    private FileSender() {
+    }
+
+    static void send(Channel channel, Path file)
+            throws IOException, GeneralSecurityException {
+        SHA3Digest sha = new SHA3Digest(256);
+        channel.send(ByteBuffer.allocate(8).putLong(Files.size(file)).array());
+        try (InputStream in = Files.newInputStream(file)) {
+            byte[] piece = in.readNBytes(Channel.MAX);
+            while (piece.length > 0) {
+                sha.update(piece, 0, piece.length);
+                channel.send(piece);
+                piece = in.readNBytes(Channel.MAX);
+            }
+        }
+        byte[] hash = new byte[32];
+        sha.doFinal(hash, 0);
+        channel.send(hash);
+        channel.end();
+    }
+}
+\end{minted}
+
+If each frame is checked, why do we need this hash? The channel protects the way from \emph{socket to socket}. The hash protects the way from \emph{file to file}. It finds mistakes of our own program: a piece written twice, or a file that somebody changed while it was being read. In Section~\ref{sec:ch11-resume}, where a file arrives over several connections, it is the only thing that checks the whole. Listing~\ref{lst:ch12-filereceiver} is the other side.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The side that wants the file}
+\label{lst:ch12-filereceiver}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.ProtocolException;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.security.GeneralSecurityException;
+import org.bouncycastle.crypto.digests.SHA3Digest;
+import org.bouncycastle.util.Arrays;
+
+/** The file gets its real name only when everything has arrived and is right. */
+final class FileReceiver {
+
+    private FileReceiver() {
+    }
+
+    static void receive(Channel channel, Path file, long limit)
+            throws IOException, GeneralSecurityException {
+        long size = ByteBuffer.wrap(next(channel)).getLong();
+        if (size < 0 || size > limit) {
+            throw new ProtocolException("a file of " + size + " bytes");
+        }
+        Path part = Path.of(file + ".part");
+        SHA3Digest sha = new SHA3Digest(256);
+        try (OutputStream out = Files.newOutputStream(part)) {
+            long left = size;
+            while (left > 0) {
+                byte[] piece = next(channel);
+                left -= piece.length;
+                if (left < 0) {
+                    throw new ProtocolException("more than the announced size");
+                }
+                sha.update(piece, 0, piece.length);
+                out.write(piece);
+            }
+        }
+        byte[] hash = new byte[32];
+        sha.doFinal(hash, 0);
+        if (!Arrays.constantTimeAreEqual(hash, next(channel))
+                || channel.receive() != null) {
+            throw new ProtocolException("this is not the file that was sent");
+        }
+        Files.move(part, file, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    private static byte[] next(Channel channel)
+            throws IOException, GeneralSecurityException {
+        byte[] message = channel.receive();
+        if (message == null) {
+            throw new EOFException("ended too early");
+        }
+        return message;
+    }
+}
+\end{minted}
+
+Three details of the receiver:
+\begin{enumerate}
+    \item It has a limit for the size. Even a friend with the right key can send too much.
+    \item It writes to a file with the ending \texttt{.part}. Only when size, hash and end are right, the file gets its real name, in one step. So other programs never see half a file.
+    \item It chooses the name itself. If you take the name from the sender, somebody will send \texttt{../../.ssh/authorized\_keys}.
+\end{enumerate}
+
+Listing~\ref{lst:ch12-filetransfer} sends the same file twice. The second time, the attacker cuts the line after the 39th frame.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{A good line and a cut one}
+\label{lst:ch12-filetransfer}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+
+/** Sends a file of 1,000,000 bytes twice. The second time, the line is cut. */
+public class FileTransfer {
+
+    public static void main(String[] args) throws Exception {
+        Path folder = Files.createTempDirectory("teashop");
+        Path source = folder.resolve("price-list.bin");
+        byte[] content = new byte[1_000_000];
+        new Random(12).nextBytes(content);
+        Files.write(source, content);
+        Identity shop = Identity.create("shop", "Ed25519");
+        Identity anna = Identity.create("anna", "Ed25519");
+        run("good line", shop, anna, source, folder.resolve("good.bin"), 1_000);
+        run("cut line", shop, anna, source, folder.resolve("cut.bin"), 40);
+    }
+
+    static void run(String name, Identity shop, Identity anna, Path source,
+            Path target, int cutAt) throws Exception {
+        try (ServerSocket listener = new ServerSocket(0, 50,
+                InetAddress.getLoopbackAddress());
+                Attacker line = new Attacker(listener.getLocalPort(),
+                        (up, n, f) -> up || n < cutAt ? List.of(f) : null)) {
+            Thread.ofVirtual().start(() -> serve(listener, shop, anna, source));
+            String result = "complete";
+            try (Socket s = new Socket(InetAddress.getLoopbackAddress(),
+                    line.listener.getLocalPort());
+                    Channel channel = Handshake.client(s, Trade.NAMES, anna,
+                            shop.keys().getPublic())) {
+                FileReceiver.receive(channel, target, 10_000_000);
+            } catch (Exception e) {
+                result = e.getClass().getSimpleName();
+            }
+            Path part = Path.of(target + ".part");
+            System.out.printf("%s: %s, file %s, part %s%n", name, result,
+                    Files.exists(target) ? Files.size(target) + " bytes, equal: "
+                            + (Files.mismatch(source, target) < 0) : "none",
+                    Files.exists(part) ? Files.size(part) + " bytes" : "none");
+        }
+    }
+
+    static void serve(ServerSocket listener, Identity shop, Identity anna,
+            Path file) {
+        try (Socket s = listener.accept();
+                Channel channel = Handshake.server(s, Trade.NAMES, shop,
+                        Map.of("anna", anna.keys().getPublic()))) {
+            FileSender.send(channel, file);
+        } catch (Exception e) {
+            // the receiver reports it
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of FileTransfer (Java 25.0.5.1, BC 1.87)}
+\label{lst:ch12-filetransfer-output}
+\begin{minted}[linenos=false]{text}
+good line: complete, file 1000000 bytes, equal: true, part none
+cut line: EOFException, file none, part 589824 bytes
+\end{minted}
+\end{listing}
+
+After the cut, 589\,824~bytes are there. That is 36~pieces, and each of them is genuine. But there is no file with the real name. The part can be thrown away, or continued as in Section~\ref{sec:ch11-resume}.
+
+\subsection{What It Costs}
+
+Section~\ref{sec:ch4-zerocopy} sent files without touching the bytes. This is over now, because each byte must go through the cipher. Listing~\ref{lst:ch12-channelspeed} compares a plain socket with two channels. The classic one uses \texttt{x25519} and Ed25519. The other one uses the post-quantum algorithms of Section~\ref{sec:ch12-pq}: \texttt{hybrid} for the keys, and \texttt{ML-DSA-65} for the signatures.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{400 MB with and without protection}
+\label{lst:ch12-channelspeed}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.io.InputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.List;
+import java.util.Map;
+
+/** 400 MB over the loopback: without protection, and through two channels. */
+public class ChannelSpeed {
+
+    static final int PIECES = 25_600;                    // of 16 KB each
+
+    public static void main(String[] args) throws Exception {
+        for (int i = 1; i <= 8; i++) {
+            double plain = plain();
+            double classic = channel("x25519", "Ed25519");
+            double quantum = channel("hybrid", "ML-DSA-65");
+            if (i > 5) {                                 // the others: warm-up
+                System.out.printf("plain %4.0f, classic %4.0f, post-quantum %4.0f"
+                        + " MB/s%n", plain, classic, quantum);
+            }
+        }
+    }
+
+    static double plain() throws Exception {
+        try (ServerSocket listener = new ServerSocket(0, 50,
+                InetAddress.getLoopbackAddress())) {
+            Thread.ofPlatform().start(() -> {
+                try (Socket s = listener.accept()) {
+                    byte[] piece = new byte[Channel.MAX];
+                    for (int i = 0; i < PIECES; i++) {
+                        s.getOutputStream().write(piece);
+                    }
+                } catch (Exception e) {
+                    System.out.println(e);
+                }
+            });
+            try (Socket s = new Socket(listener.getInetAddress(),
+                    listener.getLocalPort())) {
+                InputStream in = s.getInputStream();
+                long start = System.nanoTime();
+                byte[] piece = new byte[Channel.MAX];
+                while (in.read(piece) > 0) { }
+                return speed(start);
+            }
+        }
+    }
+
+    static double channel(String exchange, String signature) throws Exception {
+        Identity shop = Identity.create("shop", signature);
+        Identity anna = Identity.create("anna", signature);
+        try (ServerSocket listener = new ServerSocket(0, 50,
+                InetAddress.getLoopbackAddress())) {
+            Thread.ofPlatform().start(() -> {
+                try (Socket s = listener.accept();
+                        Channel out = Handshake.server(s, List.of(exchange), shop,
+                                Map.of("anna", anna.keys().getPublic()))) {
+                    byte[] piece = new byte[Channel.MAX];
+                    for (int i = 0; i < PIECES; i++) {
+                        out.send(piece);
+                    }
+                    out.end();
+                } catch (Exception e) {
+                    System.out.println(e);
+                }
+            });
+            try (Socket s = new Socket(listener.getInetAddress(),
+                    listener.getLocalPort());
+                    Channel in = Handshake.client(s, List.of(exchange), anna,
+                            shop.keys().getPublic())) {
+                long start = System.nanoTime();
+                while (in.receive() != null) { }
+                return speed(start);
+            }
+        }
+    }
+
+    static double speed(long start) {
+        return (double) PIECES * Channel.MAX / (System.nanoTime() - start) * 1e3;
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of ChannelSpeed (Java 25.0.5.1)}
+\label{lst:ch12-channelspeed-output}
+\begin{minted}[linenos=false]{text}
+plain 2775, classic  569, post-quantum  584 MB/s
+plain 3083, classic  585, post-quantum  579 MB/s
+plain 2432, classic  595, post-quantum  595 MB/s
+\end{minted}
+\end{listing}
+
+A channel is about five times slower here than the plain socket (Figure~\ref{fig:ch12-speed}). But the loopback has no real line. A network with 1~Gbit/s carries 125~MB per second, and the channel is more than four times faster than that. For most programs, the network is the limit, not the cipher. Our code also copies each piece several times, and works on one core only. It was written to be read.
+
+\textbf{The two channels are equally fast.} The small differences change from run to run. The new algorithms work only in the handshake: they make the secret and the signatures. After that, both channels encrypt with the same ChaCha20-Poly1305, and its key of 256~bits is long enough against a quantum computer too. The handshake takes a few milliseconds of 0.7~seconds. So for a large file, post-quantum security costs almost no time. It costs bytes at the beginning of each connection. Section~\ref{sec:ch12-pqcost} counts them, and explains why the classic handshake is the slower one here.
+
+\begin{figure}[H]
+\caption{400 MB over the loopback (measured, middle of three runs)}
+\label{fig:ch12-speed}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=base,font=\small\bfseries] at (4.30,0.75) {speed};
+  \node[anchor=east] at (-0.15,0.00) {plain socket};
+  \draw[draw,fill=gray!25] (0.00,-0.22) rectangle (7.96,0.22);
+  \node[] at (3.98,0.00) {};
+  \node[anchor=west] at (8.05,0.00) {2\,775 MB/s};
+  \node[anchor=east] at (-0.15,-0.65) {classic channel};
+  \draw[draw,fill=blue!20] (0.00,-0.87) rectangle (1.68,-0.43);
+  \node[] at (0.84,-0.65) {};
+  \node[anchor=west] at (1.78,-0.65) {585 MB/s};
+  \node[anchor=east] at (-0.15,-1.30) {post-quantum channel};
+  \draw[draw,fill=green!30] (0.00,-1.52) rectangle (1.67,-1.08);
+  \node[] at (0.84,-1.30) {};
+  \node[anchor=west] at (1.77,-1.30) {584 MB/s};
+  \draw[dashed,blue!70!black] (0.36,0.35) -- (0.36,-1.65);
+  \node[text=blue!70!black] at (0.36,-1.85) {a line of 1~Gbit/s};
+  \node[anchor=base,font=\small\bfseries] at (4.30,-2.65) {where the time goes};
+  \node[anchor=east] at (-0.15,-3.30) {classic channel};
+  \draw[draw,fill=blue!20] (0.04,-3.52) rectangle (9.00,-3.08);
+  \node[] at (4.52,-3.30) {25\,600 frames with ChaCha20-Poly1305: 717 ms};
+  \fill[red!70!black] (0,-3.60) rectangle (0.035,-3.00);
+  \node[anchor=east] at (-0.15,-3.95) {post-quantum channel};
+  \draw[draw,fill=green!30] (0.02,-4.17) rectangle (8.99,-3.73);
+  \node[] at (4.51,-3.95) {25\,600 frames with ChaCha20-Poly1305: 718 ms};
+  \fill[red!70!black] (0,-4.25) rectangle (0.016,-3.65);
+  \draw[->,red!70!black] (0.02,-4.70) -- (0.02,-4.30);
+  \node[anchor=west,text=red!70!black] at (0.10,-4.65) {the handshake: 2.8 ms classic, 1.3 ms post-quantum (Listing~\ref{lst:ch12-cost-output})};
+\end{tikzpicture}
+\end{figure}
+
+\section{Post-Quantum Keys}
+\label{sec:ch12-pq}
+
+A large quantum computer could calculate the private key of X25519 from the public one. Nobody has such a computer today. Volume~1 explains the subject. Here we ask only what it means for a channel.
+
+\subsection{Why It Matters Today}
+
+The two parts of our handshake have different problems. For the \emph{signature}, only the moment counts: a computer of the year 2040 cannot pretend to be the shop of today. For the \emph{key exchange}, it is different (Figure~\ref{fig:ch12-record}).
+
+\begin{figure}[H]
+\caption{Record now, decrypt later}
+\label{fig:ch12-record}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \draw[->,thick] (0.00,0.00) -- (12.80,0.00);
+  \node[anchor=east] at (12.80,-0.25) {time};
+  \node[dout,minimum width=3.1cm] at (1.40,0.85) {today: Mallory\\records the session};
+  \draw[gray] (1.40,0.45) -- (1.40,0.05);
+  \node[dgray,minimum width=3.1cm] at (6.20,0.85) {years: she waits};
+  \draw[gray] (6.20,0.45) -- (6.20,0.05);
+  \node[dbox,minimum width=3.1cm,fill=red!20] at (11.00,0.85) {a quantum computer\\finds the X25519 key};
+  \draw[gray] (11.00,0.45) -- (11.00,0.05);
+  \node[anchor=west] at (0.00,-0.85) {only X25519:};
+  \node[anchor=west,text=red!70!black] at (2.60,-0.85) {the old session is open};
+  \node[anchor=west] at (0.00,-1.35) {hybrid:};
+  \node[anchor=west,text=green!45!black] at (2.60,-1.35) {ML-KEM still protects it};
+\end{tikzpicture}
+\end{figure}
+
+The recording is made now, and opened later. Forward secrecy does not help, because the public keys are in the recording. So the key exchange has to change first, if your data must stay secret for many years.
+
+\subsection{ML-KEM}
+
+\gls{mlkem} (FIPS~203) is a key exchange that is believed to resist quantum computers. It works a little differently. Only the client makes a key pair. The server creates a secret, locks it into a box with the public key of the client, and sends the box. This is called a \gls{kem}, and it fits our three steps. The \gls{jdk} has it since Java~24, with the class \texttt{KEM} (Listing~\ref{lst:ch12-mlkem}).
+
+\Needspace{12\baselineskip}
+\captionof{listing}{ML-KEM-768 with the JDK}
+\label{lst:ch12-mlkem}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.security.GeneralSecurityException;
+import java.security.InvalidKeyException;
+import java.security.KeyFactory;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.PublicKey;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.Arrays;
+import java.util.HexFormat;
+import javax.crypto.KEM;
+
+/** ML-KEM-768 with the JDK. The public key has 1184 bytes (FIPS 203). */
+final class MlKemExchange implements KeyExchange {
+
+    private static final String DER = "308204b2300b0609608648016503040402038204a100";
+
+    private KeyPair pair;                                // only the client needs one
+
+    @Override
+    public byte[] offer() throws GeneralSecurityException {
+        pair = KeyPairGenerator.getInstance("ML-KEM-768").generateKeyPair();
+        byte[] der = pair.getPublic().getEncoded();
+        return Arrays.copyOfRange(der, der.length - 1184, der.length);
+    }
+
+    @Override
+    public Answer accept(byte[] offer) throws GeneralSecurityException {
+        if (offer.length != 1184) {
+            throw new InvalidKeyException("not an ML-KEM-768 key");
+        }
+        byte[] der = HexFormat.of().parseHex(DER + HexFormat.of().formatHex(offer));
+        PublicKey key = KeyFactory.getInstance("ML-KEM-768")
+                .generatePublic(new X509EncodedKeySpec(der));
+        KEM.Encapsulated box = KEM.getInstance("ML-KEM-768")
+                .newEncapsulator(key).encapsulate();
+        return new Answer(box.encapsulation(), box.key().getEncoded());
+    }
+
+    @Override
+    public byte[] finish(byte[] reply) throws GeneralSecurityException {
+        return KEM.getInstance("ML-KEM-768").newDecapsulator(pair.getPrivate())
+                .decapsulate(reply).getEncoded();
+    }
+}
+\end{minted}
+
+Listing~\ref{lst:ch12-bcmlkem} does the same with \gls{bc}. Its keys are raw bytes, so no extra bytes are needed.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{ML-KEM-768 with Bouncy Castle}
+\label{lst:ch12-bcmlkem}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.security.SecureRandom;
+import org.bouncycastle.crypto.AsymmetricCipherKeyPair;
+import org.bouncycastle.crypto.SecretWithEncapsulation;
+import org.bouncycastle.crypto.generators.MLKEMKeyPairGenerator;
+import org.bouncycastle.crypto.kems.MLKEMExtractor;
+import org.bouncycastle.crypto.kems.MLKEMGenerator;
+import org.bouncycastle.crypto.params.MLKEMKeyGenerationParameters;
+import org.bouncycastle.crypto.params.MLKEMParameters;
+import org.bouncycastle.crypto.params.MLKEMPrivateKeyParameters;
+import org.bouncycastle.crypto.params.MLKEMPublicKeyParameters;
+
+/** ML-KEM-768 with the lightweight API of Bouncy Castle. */
+final class BcMlKemExchange implements KeyExchange {
+
+    private static final MLKEMParameters SET = MLKEMParameters.ml_kem_768;
+    private final SecureRandom random = new SecureRandom();
+    private MLKEMPrivateKeyParameters key;
+
+    @Override
+    public byte[] offer() {
+        MLKEMKeyPairGenerator generator = new MLKEMKeyPairGenerator();
+        generator.init(new MLKEMKeyGenerationParameters(random, SET));
+        AsymmetricCipherKeyPair pair = generator.generateKeyPair();
+        key = (MLKEMPrivateKeyParameters) pair.getPrivate();
+        return ((MLKEMPublicKeyParameters) pair.getPublic()).getEncoded();
+    }
+
+    @Override
+    public Answer accept(byte[] offer) {
+        SecretWithEncapsulation box = new MLKEMGenerator(random)
+                .generateEncapsulated(new MLKEMPublicKeyParameters(SET, offer));
+        return new Answer(box.getEncapsulation(), box.getSecret());
+    }
+
+    @Override
+    public byte[] finish(byte[] reply) {
+        return new MLKEMExtractor(key).extractSecret(reply);
+    }
+}
+\end{minted}
+
+One surprise: \gls{mlkem} never says that a box is wrong. For a damaged box, \texttt{finish} returns a secret too, but a different one. This is on purpose, because an error message would help an attacker. In our channel, the first frame then cannot be opened.
+
+\subsection{Both Together}
+
+\gls{mlkem} is young. X25519 has been studied for twenty years. If one of them breaks, we want to be safe with the other. So we run both, and put both secrets into \gls{hkdf} (Figure~\ref{fig:ch12-hybrid}). An attacker needs both secrets to calculate the keys.
+
+\begin{figure}[H]
+\caption{Two key exchanges side by side, and both secrets count}
+\label{fig:ch12-hybrid}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[ddata,minimum width=2.4cm] at (0.00,0.00) {ML-KEM-768};
+  \draw[->,thick] (1.20,0.00) -- (5.00,0.00);
+  \node[] at (3.10,0.18) {offer 1184, reply 1088 bytes};
+  \node[ddata,minimum width=2.7cm] at (6.40,0.00) {secret, 32 bytes};
+  \node[dfn,minimum width=2.4cm] at (0.00,-1.30) {X25519};
+  \draw[->,thick] (1.20,-1.30) -- (5.00,-1.30);
+  \node[] at (3.10,-1.12) {offer 32, reply 32 bytes};
+  \node[dfn,minimum width=2.7cm] at (6.40,-1.30) {secret, 32 bytes};
+  \node[dkey,] at (10.60,-0.65) {64 bytes\\for HKDF};
+  \draw[->,thick] (7.76,0.00) -- (9.62,-0.45);
+  \draw[->,thick] (7.76,-1.30) -- (9.62,-0.85);
+\end{tikzpicture}
+\end{figure}
+
+Listing~\ref{lst:ch12-hybrid} has the same interface as its two parts.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Two exchanges that look like one}
+\label{lst:ch12-hybrid}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.security.GeneralSecurityException;
+import java.security.InvalidKeyException;
+import java.util.Arrays;
+
+/** ML-KEM-768 and X25519 together. An attacker must break both of them. */
+record HybridExchange(KeyExchange kem, KeyExchange curve) implements KeyExchange {
+
+    static final int CURVE = 32;                         // the last bytes are X25519
+
+    @Override
+    public byte[] offer() throws GeneralSecurityException {
+        return join(kem.offer(), curve.offer());
+    }
+
+    @Override
+    public Answer accept(byte[] offer) throws GeneralSecurityException {
+        Answer first = kem.accept(head(offer));
+        Answer second = curve.accept(tail(offer));
+        return new Answer(join(first.reply(), second.reply()),
+                join(first.secret(), second.secret()));
+    }
+
+    @Override
+    public byte[] finish(byte[] reply) throws GeneralSecurityException {
+        return join(kem.finish(head(reply)), curve.finish(tail(reply)));
+    }
+
+    static byte[] join(byte[] a, byte[] b) {
+        byte[] both = Arrays.copyOf(a, a.length + b.length);
+        System.arraycopy(b, 0, both, a.length, b.length);
+        return both;
+    }
+
+    static byte[] head(byte[] both) throws InvalidKeyException {
+        if (both.length <= CURVE) {
+            throw new InvalidKeyException("too short");
+        }
+        return Arrays.copyOf(both, both.length - CURVE);
+    }
+
+    static byte[] tail(byte[] both) {
+        return Arrays.copyOfRange(both, both.length - CURVE, both.length);
+    }
+}
+\end{minted}
+
+The code only cuts and joins. The order and the sizes are the same as in \texttt{X25519MLKEM768}, the hybrid exchange of \gls{tls}~1.3 (\gls{rfc}~10024): first \gls{mlkem}, then X25519, with 1216~bytes for the offer and 1120 for the reply. Joining two secrets is safe only because the transcript, with all public keys and the box, goes into the keys too. For a \gls{kem} without a protocol around it, \gls{bc} has X-Wing, which mixes these values by itself.
+
+The \texttt{hybrid} was in our channel from the beginning. All attacks of Section~\ref{sec:ch12-wire} ran against it.
+
+\subsection{Signatures and the Price}
+\label{sec:ch12-pqcost}
+
+For the signatures we need no new code. \texttt{Identity.create("shop", "ML-DSA-65")} is enough, because the \gls{jdk} has \gls{mldsa} (FIPS~204) behind the same class \texttt{Signature}. Listing~\ref{lst:ch12-cost} measures the handshake with three combinations.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Three handshakes and their price}
+\label{lst:ch12-cost}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
+
+/** The same handshake three times: what do the new algorithms cost? */
+public class HandshakeCost {
+
+    static final int ROUNDS = 400;
+
+    public static void main(String[] args) throws Exception {
+        for (int pass = 1; pass <= 4; pass++) {          // three of them: warm-up
+            boolean print = pass == 4;
+            measure(print, "x25519", "Ed25519");
+            measure(print, "hybrid", "Ed25519");
+            measure(print, "hybrid", "ML-DSA-65");
+        }
+    }
+
+    static void measure(boolean print, String exchange, String signature)
+            throws Exception {
+        Identity shop = Identity.create("shop", signature);
+        Identity anna = Identity.create("anna", signature);
+        AtomicLong bytes = new AtomicLong();
+        long[] times = new long[ROUNDS];
+        try (ServerSocket listener = new ServerSocket(0, 50,
+                InetAddress.getLoopbackAddress());
+                Attacker tap = new Attacker(listener.getLocalPort(), (up, n, f) -> {
+                    bytes.addAndGet(f.length);
+                    return List.of(f);
+                })) {
+            Thread.ofPlatform().daemon().start(() -> serve(listener, exchange, shop,
+                    anna));
+            for (int i = 0; i < ROUNDS; i++) {
+                // The first connection is counted, and the others are timed.
+                int port = i == 0 ? tap.listener.getLocalPort()
+                        : listener.getLocalPort();
+                long start = System.nanoTime();
+                try (Socket s = new Socket(InetAddress.getLoopbackAddress(), port);
+                        Channel channel = Handshake.client(s, List.of(exchange), anna,
+                                shop.keys().getPublic())) {
+                    channel.receive();                   // the server has accepted
+                }
+                times[i] = System.nanoTime() - start;
+            }
+        }
+        Arrays.sort(times);
+        if (print) {
+            System.out.printf("%s with %-9s  %6d bytes  %.2f ms%n", exchange,
+                    signature, bytes.get(), times[ROUNDS / 2] / 1e6);
+        }
+    }
+
+    static void serve(ServerSocket listener, String exchange, Identity shop,
+            Identity anna) {
+        while (!listener.isClosed()) {
+            try (Socket s = listener.accept();
+                    Channel channel = Handshake.server(s, List.of(exchange), shop,
+                            Map.of("anna", anna.keys().getPublic()))) {
+                channel.end();
+            } catch (Exception e) {
+                // the listener is closed: the measurement is over
+            }
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of HandshakeCost (Java 25.0.5.1)}
+\label{lst:ch12-cost-output}
+\begin{minted}[linenos=false]{text}
+x25519 with Ed25519       312 bytes  2.81 ms
+hybrid with Ed25519      2584 bytes  2.78 ms
+hybrid with ML-DSA-65    9074 bytes  1.31 ms
+\end{minted}
+\end{listing}
+
+Figure~\ref{fig:ch12-cost} shows bytes and time next to each other.
+
+\begin{figure}[H]
+\caption{The price of a handshake over the loopback (measured)}
+\label{fig:ch12-cost}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=base,font=\small\bfseries] at (2.90,0.70) {bytes on the wire};
+  \node[anchor=base,font=\small\bfseries] at (8.90,0.70) {time};
+  \node[anchor=east] at (-0.15,0.00) {x25519, Ed25519};
+  \draw[draw,fill=blue!20] (0.00,-0.24) rectangle (0.16,0.24);
+  \node[] at (0.08,0.00) {};
+  \node[anchor=west] at (0.26,0.00) {312};
+  \draw[draw,fill=orange!30] (7.30,-0.24) rectangle (10.53,0.24);
+  \node[] at (8.92,0.00) {};
+  \node[anchor=west] at (10.63,0.00) {2.81 ms};
+  \node[anchor=east] at (-0.15,-0.75) {hybrid, Ed25519};
+  \draw[draw,fill=blue!20] (0.00,-0.99) rectangle (1.31,-0.51);
+  \node[] at (0.65,-0.75) {};
+  \node[anchor=west] at (1.41,-0.75) {2584};
+  \draw[draw,fill=orange!30] (7.30,-0.99) rectangle (10.50,-0.51);
+  \node[] at (8.90,-0.75) {};
+  \node[anchor=west] at (10.60,-0.75) {2.78 ms};
+  \node[anchor=east] at (-0.15,-1.50) {hybrid, ML-DSA-65};
+  \draw[draw,fill=blue!20] (0.00,-1.74) rectangle (4.60,-1.26);
+  \node[] at (2.30,-1.50) {};
+  \node[anchor=west] at (4.70,-1.50) {9074};
+  \draw[draw,fill=orange!30] (7.30,-1.74) rectangle (8.81,-1.26);
+  \node[] at (8.05,-1.50) {};
+  \node[anchor=west] at (8.91,-1.50) {1.31 ms};
+\end{tikzpicture}
+\end{figure}
+
+The bytes grow, as expected. The hybrid exchange adds about 2.3~KB, and two signatures of \gls{mldsa} add 6.5~KB more. The offer still fits into one packet of 1460~bytes, but not together with much else.
+
+The time is a surprise. The largest handshake is the \emph{fastest}. Listing~\ref{lst:ch12-sigcost} looks for the reason.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{One signature with each library}
+\label{lst:ch12-sigcost}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.Provider;
+import java.security.Security;
+import java.security.Signature;
+import java.util.Arrays;
+import org.bouncycastle.jce.provider.BouncyCastleProvider;
+
+/** One signature and one check, with the JDK and with Bouncy Castle. */
+public class SignatureCost {
+
+    static final int ROUNDS = 1_200;
+
+    public static void main(String[] args) throws Exception {
+        Provider bc = new BouncyCastleProvider();
+        for (int pass = 1; pass <= 3; pass++) {          // two of them: warm-up
+            boolean print = pass == 3;
+            measure(print, "Ed25519", "JDK", Security.getProvider("SunEC"));
+            measure(print, "Ed25519", "BC", bc);
+            measure(print, "ML-DSA-65", "JDK", Security.getProvider("SUN"));
+            measure(print, "ML-DSA-65", "BC", bc);
+        }
+    }
+
+    static void measure(boolean print, String algorithm, String name,
+            Provider provider) throws Exception {
+        KeyPair keys = KeyPairGenerator.getInstance(algorithm, provider)
+                .generateKeyPair();
+        Signature signature = Signature.getInstance(algorithm, provider);
+        byte[] hash = new byte[32];
+        long[] sign = new long[ROUNDS], check = new long[ROUNDS];
+        for (int i = 0; i < ROUNDS; i++) {
+            long start = System.nanoTime();
+            signature.initSign(keys.getPrivate());
+            signature.update(hash);
+            byte[] signed = signature.sign();
+            long middle = System.nanoTime();
+            signature.initVerify(keys.getPublic());
+            signature.update(hash);
+            if (!signature.verify(signed)) {
+                throw new IllegalStateException("not valid");
+            }
+            sign[i] = middle - start;
+            check[i] = System.nanoTime() - middle;
+        }
+        Arrays.sort(sign);
+        Arrays.sort(check);
+        if (print) {
+            System.out.printf("%-9s with %-3s  sign %.2f ms, check %.2f ms%n",
+                    algorithm, name, sign[ROUNDS / 2] / 1e6, check[ROUNDS / 2] / 1e6);
+        }
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of SignatureCost (Java 25.0.5.1, BC 1.87)}
+\label{lst:ch12-sigcost-output}
+\begin{minted}[linenos=false]{text}
+Ed25519   with JDK  sign 0.45 ms, check 0.46 ms
+Ed25519   with BC   sign 0.02 ms, check 0.05 ms
+ML-DSA-65 with JDK  sign 0.15 ms, check 0.05 ms
+ML-DSA-65 with BC   sign 0.16 ms, check 0.10 ms
+\end{minted}
+\end{listing}
+
+Two bars of Figure~\ref{fig:ch12-sigcost} stand out, and both belong to Ed25519 with the \gls{jdk}.
+
+\begin{figure}[H]
+\caption{The time of one signature and of one check (measured, shorter is better)}
+\label{fig:ch12-sigcost}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[anchor=base,font=\small\bfseries] at (2.30,0.65) {sign};
+  \node[anchor=base,font=\small\bfseries] at (8.70,0.65) {check};
+  \node[anchor=east] at (-0.15,0.00) {Ed25519, JDK};
+  \draw[draw,fill=orange!35] (0.00,-0.20) rectangle (4.50,0.20);
+  \node[] at (2.25,0.00) {};
+  \node[anchor=west] at (4.58,0.00) {0.45 ms};
+  \draw[draw,fill=orange!35] (6.40,-0.20) rectangle (11.00,0.20);
+  \node[] at (8.70,0.00) {};
+  \node[anchor=west] at (11.08,0.00) {0.46 ms};
+  \node[anchor=east] at (-0.15,-0.62) {Ed25519, BC};
+  \draw[draw,fill=green!30] (0.00,-0.82) rectangle (0.20,-0.42);
+  \node[] at (0.10,-0.62) {};
+  \node[anchor=west] at (0.28,-0.62) {0.02 ms};
+  \draw[draw,fill=green!30] (6.40,-0.82) rectangle (6.90,-0.42);
+  \node[] at (6.65,-0.62) {};
+  \node[anchor=west] at (6.98,-0.62) {0.05 ms};
+  \node[anchor=east] at (-0.15,-1.54) {ML-DSA-65, JDK};
+  \draw[draw,fill=orange!35] (0.00,-1.74) rectangle (1.50,-1.34);
+  \node[] at (0.75,-1.54) {};
+  \node[anchor=west] at (1.58,-1.54) {0.15 ms};
+  \draw[draw,fill=orange!35] (6.40,-1.74) rectangle (6.90,-1.34);
+  \node[] at (6.65,-1.54) {};
+  \node[anchor=west] at (6.98,-1.54) {0.05 ms};
+  \node[anchor=east] at (-0.15,-2.16) {ML-DSA-65, BC};
+  \draw[draw,fill=green!30] (0.00,-2.36) rectangle (1.60,-1.96);
+  \node[] at (0.80,-2.16) {};
+  \node[anchor=west] at (1.68,-2.16) {0.16 ms};
+  \draw[draw,fill=green!30] (6.40,-2.36) rectangle (7.40,-1.96);
+  \node[] at (6.90,-2.16) {};
+  \node[anchor=west] at (7.48,-2.16) {0.10 ms};
+  \draw[gray] (0.00,0.35) -- (0.00,-2.51);
+  \draw[gray] (6.40,0.35) -- (6.40,-2.51);
+  \draw[fill=orange!35] (3.20,-2.91) rectangle (3.55,-2.65);
+  \node[anchor=west] at (3.62,-2.78) {the JDK};
+  \draw[fill=green!30] (6.00,-2.91) rectangle (6.35,-2.65);
+  \node[anchor=west] at (6.42,-2.78) {Bouncy Castle};
+\end{tikzpicture}
+\end{figure}
+
+Ed25519 is not a slow algorithm. The version in this \gls{jdk} is slow: \gls{bc} signs about twenty times faster on the same computer. A handshake makes two signatures and checks two, and with the \gls{jdk} that is 1.8 of the 2.8~milliseconds. \gls{mldsa} with the \gls{jdk} needs only 0.4. So if you use Ed25519 often, measure \gls{bc}. And do not decide about speed from the name of an algorithm: \textbf{measure the library that you use}.
+
+\section{Is It Right?}
+\label{sec:ch12-check}
+
+A program that encrypts wrongly looks exactly like one that encrypts well. Both sides use the same wrong code and understand each other. Section~\ref{sec:ch10-testing} showed the same for byte orders. So we need a second opinion. There are three ways to get one.
+
+\textbf{Test vectors.} The standards print examples with all inputs and results. Listing~\ref{lst:ch12-vectors} calculates three of them.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{Three examples from the RFCs}
+\label{lst:ch12-vectors}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.security.GeneralSecurityException;
+import java.util.HexFormat;
+import javax.crypto.Cipher;
+import javax.crypto.KDF;
+import javax.crypto.spec.HKDFParameterSpec;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+import org.bouncycastle.crypto.agreement.X25519Agreement;
+import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
+import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
+
+/** The examples that the RFCs print, calculated again. */
+public class TestVectors {
+
+    public static void main(String[] args) throws GeneralSecurityException {
+        X25519Agreement x = new X25519Agreement();       // RFC 7748, Section 6.1
+        x.init(new X25519PrivateKeyParameters(hex("77076d0a7318a57d3c16c17251b26645"
+                + "df4c2f87ebc0992ab177fba51db92c2a")));
+        byte[] secret = new byte[32];
+        x.calculateAgreement(new X25519PublicKeyParameters(hex(
+                "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")),
+                secret, 0);
+        check("X25519", secret,
+                "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+        byte[] okm = KDF.getInstance("HKDF-SHA256").deriveData(  // RFC 5869, A.1
+                HKDFParameterSpec.ofExtract().addIKM(hex("0b".repeat(22)))
+                        .addSalt(hex("000102030405060708090a0b0c"))
+                        .thenExpand(hex("f0f1f2f3f4f5f6f7f8f9"), 42));
+        check("HKDF", okm, "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56"
+                + "ecc4c5bf34007208d5b887185865");
+        Cipher c = Cipher.getInstance("ChaCha20-Poly1305");      // RFC 8439, 2.8.2
+        c.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(hex("808182838485868788898a8b"
+                + "8c8d8e8f909192939495969798999a9b9c9d9e9f"), "ChaCha20"),
+                new IvParameterSpec(hex("070000004041424344454647")));
+        c.updateAAD(hex("50515253c0c1c2c3c4c5c6c7"));
+        byte[] sealed = c.doFinal(("Ladies and Gentlemen of the class of '99: If I "
+                + "could offer you only one tip for the future, sunscreen would be "
+                + "it.").getBytes());
+        check("Poly1305 tag", java.util.Arrays.copyOfRange(sealed, sealed.length - 16,
+                sealed.length), "1ae10b594f09e26a7e902ecbd0600691");
+    }
+
+    static void check(String name, byte[] found, String expected) {
+        String hex = HexFormat.of().formatHex(found);
+        System.out.println(name + (hex.equals(expected) ? " agrees: " : " DIFFERS: ")
+                + hex.substring(0, 32));
+    }
+
+    static byte[] hex(String text) {
+        return HexFormat.of().parseHex(text);
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of TestVectors (Java 25.0.5.1, BC 1.87)}
+\label{lst:ch12-vectors-output}
+\begin{minted}[linenos=false]{text}
+X25519 agrees: 4a5d9d5ba4ce2de1728e3bf480350f25
+HKDF agrees: 3cb25f25faacd57a90434f64d0362f2a
+Poly1305 tag agrees: 1ae10b594f09e26a7e902ecbd0600691
+\end{minted}
+\end{listing}
+
+These examples are useful even for small mistakes. While this chapter was written, the first line said \texttt{DIFFERS}. The code was right, but the key had been copied with two wrong bytes.
+
+\textbf{A second library.} \gls{mlkem} is random inside, and its official test files are too large to print here. But the \gls{jdk} and \gls{bc} were written by different people. If they understand each other, both follow the standard. Listing~\ref{lst:ch12-bcx25519} is X25519 with \gls{bc}, and Listing~\ref{lst:ch12-crosscheck} lets the two libraries talk.
+
+\Needspace{12\baselineskip}
+\captionof{listing}{X25519 with Bouncy Castle}
+\label{lst:ch12-bcx25519}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.security.SecureRandom;
+import org.bouncycastle.crypto.agreement.X25519Agreement;
+import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
+import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
+
+/** X25519 with Bouncy Castle. The keys are raw bytes from the start. */
+final class BcX25519Exchange implements KeyExchange {
+
+    private final X25519PrivateKeyParameters key =
+            new X25519PrivateKeyParameters(new SecureRandom());
+
+    @Override
+    public byte[] offer() {
+        return key.generatePublicKey().getEncoded();
+    }
+
+    @Override
+    public Answer accept(byte[] offer) {
+        return new Answer(offer(), finish(offer));
+    }
+
+    @Override
+    public byte[] finish(byte[] reply) {
+        X25519Agreement agreement = new X25519Agreement();
+        agreement.init(key);
+        byte[] secret = new byte[agreement.getAgreementSize()];
+        agreement.calculateAgreement(new X25519PublicKeyParameters(reply), secret, 0);
+        return secret;
+    }
+}
+\end{minted}
+
+\Needspace{12\baselineskip}
+\captionof{listing}{The JDK on one side, Bouncy Castle on the other}
+\label{lst:ch12-crosscheck}
+\begin{minted}{java}
+package com.net.ch12;
+
+import java.security.GeneralSecurityException;
+import java.security.KeyFactory;
+import java.security.PublicKey;
+import java.security.Signature;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.Arrays;
+import org.bouncycastle.jce.provider.BouncyCastleProvider;
+
+/** The JDK on one side, Bouncy Castle on the other. Do they agree? */
+public class CrossCheck {
+
+    public static void main(String[] args) throws GeneralSecurityException {
+        exchange("X25519, JDK to BC", new X25519Exchange(), new BcX25519Exchange());
+        exchange("X25519, BC to JDK", new BcX25519Exchange(), new X25519Exchange());
+        exchange("ML-KEM, JDK to BC", new MlKemExchange(), new BcMlKemExchange());
+        exchange("ML-KEM, BC to JDK", new BcMlKemExchange(), new MlKemExchange());
+        exchange("hybrid, JDK to BC",
+                new HybridExchange(new MlKemExchange(), new X25519Exchange()),
+                new HybridExchange(new BcMlKemExchange(), new BcX25519Exchange()));
+        signature("Ed25519");
+        signature("ML-DSA-65");
+    }
+
+    static void exchange(String name, KeyExchange client, KeyExchange server)
+            throws GeneralSecurityException {
+        byte[] offer = client.offer();
+        KeyExchange.Answer answer = server.accept(offer);
+        byte[] secret = client.finish(answer.reply());
+        System.out.printf("%s: offer %4d, reply %4d, secret %2d bytes, %s%n", name,
+                offer.length, answer.reply().length, secret.length,
+                Arrays.equals(secret, answer.secret()) ? "the same" : "DIFFERENT");
+    }
+
+    /** The JDK signs, and Bouncy Castle checks. */
+    static void signature(String algorithm) throws GeneralSecurityException {
+        BouncyCastleProvider bc = new BouncyCastleProvider();
+        Identity shop = Identity.create("shop", algorithm);
+        byte[] hash = new byte[32];
+        byte[] signed = shop.sign("server", hash);
+        PublicKey key = KeyFactory.getInstance(algorithm, bc).generatePublic(
+                new X509EncodedKeySpec(shop.keys().getPublic().getEncoded()));
+        Signature check = Signature.getInstance(algorithm, bc);
+        check.initVerify(key);
+        check.update("server".getBytes());
+        check.update(hash);
+        System.out.printf("%s: signature %d bytes, BC says %s%n", algorithm,
+                signed.length, check.verify(signed) ? "valid" : "INVALID");
+    }
+}
+\end{minted}
+
+\begin{listing}[H]
+\caption{Output of CrossCheck (Java 25.0.5.1, BC 1.87)}
+\label{lst:ch12-crosscheck-output}
+\begin{minted}[linenos=false]{text}
+X25519, JDK to BC: offer   32, reply   32, secret 32 bytes, the same
+X25519, BC to JDK: offer   32, reply   32, secret 32 bytes, the same
+ML-KEM, JDK to BC: offer 1184, reply 1088, secret 32 bytes, the same
+ML-KEM, BC to JDK: offer 1184, reply 1088, secret 32 bytes, the same
+hybrid, JDK to BC: offer 1216, reply 1120, secret 64 bytes, the same
+Ed25519: signature 64 bytes, BC says valid
+ML-DSA-65: signature 3309 bytes, BC says valid
+\end{minted}
+\end{listing}
+
+They agree. One difference is important when you put \gls{bc} into the handshake. For a bad public key, the \gls{jdk} throws \texttt{InvalidKeyException}, which our code catches. The lightweight \gls{api} of \gls{bc} throws \texttt{IllegalStateException} or \texttt{IllegalArgumentException}. If nobody catches them, one bad message of a stranger ends a thread of your server.
+
+\textbf{An attack.} The third way is the one of Section~\ref{sec:ch12-wire}: attack your own program. A test that only shows that good messages arrive says nothing about security.
+
+\section{Why It Is Still Not TLS}
+\label{sec:ch12-nottls}
+
+Our channel has the same skeleton as \gls{tls}~1.3: hellos, a transcript, signatures inside the encryption, numbered frames, and a clear end. Table~\ref{tab:ch12-tls} shows what is missing.
+
+The last line of the table is the most important one. We found the mistakes that we looked for. In cryptography, the dangerous mistakes are those that nobody looked for. Terrapin was in SSH for many years, and SSH is read by experts.
+
+\begin{table}[H]
+\caption{Our channel and TLS 1.3 (RFC 9846)}
+\label{tab:ch12-tls}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{2.9cm}>{\raggedright\arraybackslash}p{4.4cm}>{\raggedright\arraybackslash}p{5.4cm}}
+\hline
+\textbf{Subject} & \textbf{Our channel} & \textbf{TLS 1.3} \\ \hline\hline
+Partner & a pinned key & certificates, so also partners that you have never met \\ \hline
+Algorithms & fixed; only the exchange can be chosen & lists for exchange, cipher and signature \\ \hline
+Keys & one set for the whole connection & separate keys for the handshake and the data, and new ones on request \\ \hline
+Proof of the transcript & signature, and the keys & signature, the keys, and a separate \texttt{Finished} message \\ \hline
+Coming back & a full handshake & a shorter one, with a ticket \\ \hline
+Length of messages & visible & visible, with a field for padding \\ \hline
+Errors & the connection just closes & defined alerts \\ \hline
+Other languages & none & everywhere \\ \hline
+Review & the author, and the tests of this chapter & years of public analysis, mathematical proofs, and attacks by many experts \\ \hline
+\end{tabular}
+\end{table}
+
+So build a channel to learn, and use a standard one to work. If you know why each part is there, you also know which part you switch off when somebody suggests to ``trust all certificates'': the signature. Then you have Figure~\ref{fig:ch12-mitm} again.
+
+\section{Choosing}
+
+Figure~\ref{fig:ch12-choose} is the short answer. Table~\ref{tab:ch12-choosing} has the defaults for the pieces.
+
+\begin{figure}[H]
+\caption{Which protection to use in a real program}
+\label{fig:ch12-choose}
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  \node[dkey,minimum width=5.4cm] at (0.00,0.00) {Does a standard protocol fit?};
+  \draw[->,thick] (2.70,0.00) -- (5.00,0.00);
+  \node[] at (3.85,0.18) {yes};
+  \node[ddata,minimum width=6cm] at (8.00,0.00) {use TLS~1.3 (Volume~3, Chapter~\vthreenum{tls})};
+  \draw[->,thick] (0.00,-0.42) -- (0.00,-0.93);
+  \node[anchor=west] at (0.15,-0.67) {no};
+  \node[dkey,minimum width=5.4cm] at (0.00,-1.35) {Must single messages stay safe\\after the connection?};
+  \draw[->,thick] (2.70,-1.35) -- (5.00,-1.35);
+  \node[] at (3.85,-1.17) {yes};
+  \node[ddata,minimum width=6cm] at (8.00,-1.35) {CMS or OpenPGP (Volume~3)};
+  \draw[->,thick] (0.00,-1.77) -- (0.00,-2.28);
+  \node[anchor=west] at (0.15,-2.02) {no};
+  \node[dkey,minimum width=5.4cm] at (0.00,-2.70) {Do you own both ends, and can\\experts check your design?};
+  \draw[->,thick] (2.70,-2.70) -- (5.00,-2.70);
+  \node[] at (3.85,-2.52) {yes};
+  \node[ddata,minimum width=6cm] at (8.00,-2.70) {the Noise framework and its libraries};
+  \draw[->,thick] (0.00,-3.12) -- (0.00,-3.63);
+  \node[anchor=west] at (0.15,-3.37) {no};
+  \node[dout,minimum width=5.4cm] at (0.00,-4.05) {use TLS~1.3 all the same};
+\end{tikzpicture}
+\end{figure}
+
+\begin{table}[H]
+\caption{Good defaults for network security}
+\label{tab:ch12-choosing}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.7cm}>{\raggedright\arraybackslash}p{9.0cm}}
+\hline
+\textbf{Question} & \textbf{Good default} \\ \hline\hline
+Protect a connection & \gls{tls}~1.3; for programs of one company, with certificates on both sides \\ \hline
+Encryption & AES-GCM or ChaCha20-Poly1305, never encryption without a tag \\ \hline
+Nonce & a counter, with new keys for each connection \\ \hline
+Key exchange & X25519 together with ML-KEM-768 \\ \hline
+Signature & Ed25519 now; plan the change to ML-DSA-65 \\ \hline
+Random numbers & \texttt{new SecureRandom()}, without a seed of your own \\ \hline
+Comparing secrets & \texttt{MessageDigest.isEqual}, or \texttt{constantTimeAreEqual} of \gls{bc} \\ \hline
+Strangers & a few seconds and a few kilobytes until the login is complete \\ \hline
+Files & \texttt{.part}, a check of size and hash, then rename \\ \hline
+JDK or \gls{bc} & the \gls{jdk} if it has the algorithm and is fast enough; \gls{bc} for the rest, for older versions of Java, and as a second opinion \\ \hline
+\end{tabular}
+\end{table}
+
+\section{Summary}
+
+\begin{itemize}
+    \item There are three attackers. Encryption stops the listener, authentication stops the changer, and limits stop the exhauster.
+    \item Encrypted traffic still shows who talks, when, and how much. Hide lengths and times where they are secrets.
+    \item A read timeout does not stop a slow attacker. Set an alarm for the whole login.
+    \item A frame needs a tag, and a number that nobody else uses with this key. A repeated nonce opens both texts.
+    \item Say aloud when a message is the last one. Otherwise nobody notices a cut.
+    \item A key exchange without a signature gives you a secret with a stranger.
+    \item Sign the whole conversation, and let it flow into the keys. This stops the man in the middle, the relay, and the downgrade.
+    \item New keys for each connection protect old sessions, also when a signature key is stolen.
+    \item Recordings can be opened later. Use a hybrid key exchange today.
+    \item Check cryptography with test vectors, with a second library, and with attacks.
+    \item In a real program, use \gls{tls}.
+\end{itemize}
+
+\section{Further Reading}
+\label{sec:ch12-reading}
+
+\begingroup\raggedright
+\begin{itemize}
+    \item \href{https://www.rfc-editor.org/rfc/rfc9846}{\gls{rfc}~9846}, The Transport Layer Security (TLS) Protocol Version~1.3, 2026. It replaces \gls{rfc}~8446. Section~5 has the frames and Appendix~F the security properties.
+    \item The parts: \href{https://www.rfc-editor.org/rfc/rfc7748}{\gls{rfc}~7748} (X25519), \href{https://www.rfc-editor.org/rfc/rfc5869}{\gls{rfc}~5869} (HKDF), \href{https://www.rfc-editor.org/rfc/rfc8439}{\gls{rfc}~8439} (ChaCha20-Poly1305), \href{https://www.rfc-editor.org/rfc/rfc8032}{\gls{rfc}~8032} (Ed25519), \href{https://www.rfc-editor.org/rfc/rfc5116}{\gls{rfc}~5116} (what an AEAD is, with advice on nonces).
+    \item Post-quantum: \href{https://csrc.nist.gov/pubs/fips/203/final}{FIPS~203} (ML-KEM), \href{https://csrc.nist.gov/pubs/fips/204/final}{FIPS~204} (ML-DSA), \href{https://www.rfc-editor.org/rfc/rfc9954}{\gls{rfc}~9954} (Hybrid Key Exchange in TLS~1.3) and \href{https://www.rfc-editor.org/rfc/rfc10024}{\gls{rfc}~10024} (X25519MLKEM768), both 2026. OpenSSH explains its own change on \href{https://www.openssh.org/pq.html}{one short page}.
+    \item \href{https://csrc.nist.gov/pubs/sp/800/90/a/r1/final}{NIST SP~800-90A}: random bit generators. \href{https://csrc.nist.gov/pubs/fips/202/final}{FIPS~202}: SHA-3.
+    \item Hugo Krawczyk, \href{https://www.iacr.org/archive/crypto2003/27290399/27290399.pdf}{SIGMA: the ``SIGn-and-MAc'' Approach to Authenticated Diffie-Hellman}, 2003: why a signature alone is not enough. Trevor Perrin, \href{https://noiseprotocol.org/noise.html}{The Noise Protocol Framework}: small handshakes, built from the same parts.
+    \item Shuo Chen and others, \href{https://www.microsoft.com/en-us/research/publication/side-channel-leaks-in-web-applications-a-reality-today-a-challenge-tomorrow/}{Side-Channel Leaks in Web Applications}, 2010: what lengths tell. \href{https://terrapin-attack.com/}{Terrapin Attack}: missing messages in SSH.
+    \item \href{https://tls13.xargs.org/}{The Illustrated TLS~1.3 Connection}: every byte of a real handshake. After this chapter, you will recognise most of them.
+    \item Java: \href{https://openjdk.org/jeps/496}{JEP~496} (ML-KEM), \href{https://openjdk.org/jeps/497}{JEP~497} (ML-DSA), \href{https://openjdk.org/jeps/510}{JEP~510} (the class \texttt{KDF}). \href{https://www.bouncycastle.org/documentation/}{Documentation} of \gls{bc}.
+\end{itemize}
+\endgroup
+
+\subsection{Books}
+
+\begin{itemize}
+    \item David Wong, \href{https://www.manning.com/books/real-world-cryptography}{\emph{Real-World Cryptography}}, Manning, 2021: the best next step after this chapter, with many drawings.
+    \item Jean-Philippe Aumasson, \href{https://nostarch.com/seriouscrypto}{\emph{Serious Cryptography}}, 2nd edition, No Starch Press, 2024.
+    \item Dan Boneh and Victor Shoup, \href{https://toc.cryptobook.us/}{\emph{A Graduate Course in Applied Cryptography}}: free, and for readers who want the proofs.
+\end{itemize}
+
+\subsection{Videos}
+
+\begin{itemize}
+    \item Computerphile, \href{https://www.youtube.com/watch?v=NmM9HA2MQGI}{Secret Key Exchange (Diffie-Hellman)} and \href{https://www.youtube.com/watch?v=86cQJ0MMses}{TLS Handshake Explained}: two short introductions.
+\end{itemize}
+
+\subsection{Online Courses}
+
+\begin{itemize}
+    \item Dan Boneh, \href{https://www.coursera.org/learn/crypto}{Cryptography~I}, Stanford University on Coursera.
+    \item Alfred Menezes, \href{https://cryptography101.ca/}{Cryptography~101}: free lectures with notes and exercises.
+\end{itemize}
+
+\subsection{Practice}
+
+\begin{itemize}
+    \item Attack real mistakes: the \href{https://cryptopals.com/}{Cryptopals} challenges.
+    \item Add padding to \texttt{Channel}, so that \texttt{one} and \texttt{three} have the same length on the wire. How does the receiver find the end of the text?
+    \item Remove the hash from \texttt{KeySchedule}. Which of the attacks in \texttt{ChannelAttacks} are still found, and by what?
+    \item Put \texttt{Handshake.server} into \texttt{GuardedServer}, so that a client that stops after its hello loses its place after one second.
+    \item Give the client two pinned keys, and change the key of the shop without a break.
+    \item Continue a cut file: send the size of the \texttt{.part} file through the channel, and compare the hash of the whole file at the end.
+    \item Use \gls{bc} for Ed25519 in \texttt{Identity}, and run \texttt{HandshakeCost} again.
+\end{itemize}
+
+All links were checked when this chapter was written. The pages of the IACR and of No Starch Press refuse programs, so they were only found through a search. The videos and courses were found and listed, but not watched or done.

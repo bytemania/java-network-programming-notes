@@ -3,8 +3,27 @@
 \addcontentsline{toc}{chapter}{Conclusion}
 \markboth{Conclusion}{Conclusion}
 
-\section*{Status}
-This is a draft of the second volume. Chapters 1 to 11 and the appendices are written; Chapter~\ref{sec:ch12-sec} is empty.
+\section*{What We Built}
+This volume began with one line of text that travelled from a client to a server and back. It ends with a file that travels through a channel that nobody else can read or change. In between, the same small programs grew step by step:
+\begin{itemize}
+    \item Chapters~\ref{sec:ch1-net} to~\ref{sec:ch3-tcp} opened, used and closed a connection, and looked at every packet of it.
+    \item Chapters~\ref{sec:ch4-buffers} and~\ref{sec:ch5-nio} turned a stream of bytes into messages, first with one thread for each connection and then with one thread for all of them.
+    \item Chapters~\ref{sec:ch6-cs} to~\ref{sec:ch8-fair} made a server out of it: with pools, with limits, for many clients, and fair to each of them.
+    \item Chapters~\ref{sec:ch9-debug} to~\ref{sec:ch11-rel} asked what happens when something goes wrong: how to find the reason, how to talk to programs in other languages, and how to ask twice without paying twice.
+    \item Chapter~\ref{sec:ch12-sec} protected all of it against people who \emph{want} something to go wrong.
+\end{itemize}
+
+\section*{Five Ideas to Keep}
+Classes and options change. These ideas came back in almost every chapter:
+\begin{enumerate}
+    \item \textbf{TCP carries bytes, not messages.} Where a message ends is the decision of your protocol, and so is what it means when the end is missing.
+    \item \textbf{Everything needs a limit}: each wait, each queue, each length and each number of connections. A program without a limit has one all the same. It only does not know it.
+    \item \textbf{No answer is not a ``no''.} After an error, the other side may have done everything, or nothing. Make it safe to ask again.
+    \item \textbf{Measure, and then believe.} Several measurements in this volume surprised us, up to the last chapter, where the largest handshake was the fastest one.
+    \item \textbf{Do not trust what arrives.} Check a length before you reserve memory, a name before you open a file, and a signature before you use a key.
+\end{enumerate}
 
 \section*{What Comes Next}
-The last chapter, on network security with \gls{bc}, comes next: what an observer still sees when everything is encrypted, how a server is protected, and a secure channel built by hand. Volume~3, \emph{Java Network Protocols}, then builds the protocols on this foundation.
+Volume~3, \emph{Java Network Protocols}, uses this foundation. Its protocols solve the problems of this volume in their own ways: \gls{http} has its own framing, \gls{tls} its own handshake, and AS2 its own answer to the unknown result. If you know the problem, you will recognise the solution. The first thing to read there is \vthree{tls}, because it does properly what Chapter~\ref{sec:ch12-sec} did by hand.
+
+The best exercise before that is to build something small of your own: a chat, a file server, a queue. Then pull out the cable, and look at what your program does.
