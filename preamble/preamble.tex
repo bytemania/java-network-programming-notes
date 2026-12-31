@@ -175,4 +175,8 @@
 \makeatletter
 \renewcommand{\@pnumwidth}{2.6em}
 \renewcommand{\@tocrmarg}{3.4em}
+% Numbers with two digits (10, 10.10, 10.10.1) need more room than LaTeX gives them
+\patchcmd{\l@chapter}{1.5em}{2em}{}{\GenericError{}{Contents: no patch for chapters}{}{}}
+\renewcommand{\l@section}{\@dottedtocline{1}{2em}{3em}}
+\renewcommand{\l@subsection}{\@dottedtocline{2}{5em}{3.9em}}
 \makeatother

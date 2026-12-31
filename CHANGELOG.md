@@ -4,6 +4,10 @@ Every commit adds one entry here, newest first: a heading with the subject of th
 
 ## 2026-12-31
 
+### Give two-digit numbers room in the table of contents
+
+- In the PDF, the numbers of chapters 10-12 and of sections such as 10.10 no longer touch their titles.
+
 ### Publish the book as PDF, EPUB and MOBI, and start this changelog
 
 - GitHub builds the book on each push to `main` and publishes the three files as a release. The version is the date and the build number, such as `2026-12-31b122`.
