@@ -11,9 +11,9 @@
   dgray/.style={dbox,fill=gray!15},
 }
 
-Two people agree on the telephone: ``We meet at seven, at the station.'' One of them waits in the evening, and the other one waited in the morning. Nobody lied, and the line was good. They only had a different idea of what ``seven'' means.
+A Java program sends the number 5. A C program on another computer receives it as 83\,886\,080. The arithmetic is right on both sides, and the network delivered every byte. The two programs only had a different idea of which of the four bytes comes first.
 
-Programs do this too. So far, both ends of our connections were written in Java, mostly by the same person. Then many things agree by accident. This chapter puts a program in another language at the other end. It shows where the two misunderstand each other, and how to prevent it. The shop of this chapter sells tea, and its customers use Python, C, JavaScript and \texttt{nc}.
+Most misunderstandings between two programs are of this kind. So far, both ends of our connections were written in Java, mostly by the same person. Then many things agree by accident. This chapter puts a program in another language at the other end. It shows where the two misunderstand each other, and how to prevent it. The shop of this chapter sells tea, and its customers use Python, C, JavaScript and \texttt{nc}.
 
 The chapter covers:
 \begin{itemize}
@@ -78,7 +78,7 @@ The last point is the most useful one. An example cannot be misunderstood.
 \section{Numbers}
 \label{sec:ch10-numbers}
 
-The order of the bytes was the subject of Section~\ref{sec:ch5-order}. It is only the first of several questions. Listing~\ref{lst:ch10-numbers} asks the others.
+The order of the bytes was the subject of Section~\ref{sec:ch5-order}. It is only the first of several questions. Listing~\ref{lst:ch10-numbers} asks the others, and Listing~\ref{lst:ch10-numbers-output} gives the answers.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{One value, several ideas of what it is}
@@ -302,7 +302,7 @@ long has 8 bytes, char is signed
 \end{tikzpicture}
 \end{figure}
 
-The three fields have 7~bytes, but the \texttt{struct} has 12 (Figure~\ref{fig:ch10-padding}). The compiler leaves gaps, so that each number begins at a good address. The size of the gaps, the order of the bytes, and even the size of \texttt{long} (8~bytes here, 4 on Windows) depend on the compiler and the processor. The gaps have one more problem. Without the \texttt{memset}, they contain old memory, perhaps a part of a password. So write each field by hand, as in the last lines of the program.
+The three fields have 7~bytes, but the \texttt{struct} has 12 (Listing~\ref{lst:ch10-padding-output} and Figure~\ref{fig:ch10-padding}). The compiler leaves gaps, so that each number begins at a good address. The size of the gaps, the order of the bytes, and even the size of \texttt{long} (8~bytes here, 4 on Windows) depend on the compiler and the processor. The gaps have one more problem. Without the \texttt{memset}, they contain old memory, perhaps a part of a password. So write each field by hand, as in the last lines of the program.
 
 Python has the same trap. \texttt{struct.calcsize("BIH")} is 10, with gaps. With the sign \texttt{>} in front, it is 7: big-endian, and no gaps. Java programs do not have this problem, but they often talk to programs that do.
 
@@ -441,7 +441,7 @@ tea cup: length() 2, code points 1
 \end{minted}
 \end{listing}
 
-Look at two things. The byte \texttt{3f} at the end is a question mark: Latin-1 has no Chinese signs, and \texttt{getBytes} replaces them without any warning. And the tea cup has a \texttt{length()} of~2, because Java counts \texttt{char} values of 16~bits, and this sign needs two of them. Figure~\ref{fig:ch10-lengths} compares four ways to count.
+Look at two things in Listing~\ref{lst:ch10-textbytes-output}. The byte \texttt{3f} at the end is a question mark: Latin-1 has no Chinese signs, and \texttt{getBytes} replaces them without any warning. And the tea cup has a \texttt{length()} of~2, because Java counts \texttt{char} values of 16~bits, and this sign needs two of them. Figure~\ref{fig:ch10-lengths} compares four ways to count.
 
 \begin{figure}[H]
 \caption{How long is a text? Orange: not the number of signs that you see}
@@ -570,10 +570,10 @@ strict decoder:  java.nio.charset.MalformedInputException: Input length = 1
 \end{tikzpicture}
 \end{figure}
 
-There are two kinds of damage:
+You see two kinds of damage in Listing~\ref{lst:ch10-wrongcharset-output}:
 \begin{itemize}
     \item \textbf{The text looks strange, but nothing is lost.} UTF-8 was read as windows-1252 (Figure~\ref{fig:ch10-charset}). Each byte became one sign. If you see an A~with a tilde where an accent should be, this is the reason. But if the program sends the strange text on, it becomes longer: 8~bytes became 13. After three programs with this mistake, nobody can read it.
-    \item \textbf{Something is lost forever.} A question mark, or the sign \texttt{<FFFD>}, stands where a letter was. Java's \texttt{new String} and \texttt{getBytes} do this silently.
+    \item \textbf{Something is lost for ever.} A question mark, or the sign \texttt{<FFFD>}, stands where a letter was. Java's \texttt{new String} and \texttt{getBytes} do this silently.
 \end{itemize}
 
 For a protocol, silence is bad. The last lines of the program use a decoder instead. \texttt{newDecoder} is strict, and it throws an exception at the first wrong byte. Then the sender learns about the mistake, and your database stays clean.
@@ -684,7 +684,7 @@ one decoder for all:  th<00E9> <8336>
 \end{tikzpicture}
 \end{figure}
 
-The first loop makes a \texttt{String} of each part. Two signs lie across a border (Figure~\ref{fig:ch10-split}), and both are destroyed. The second way uses one \texttt{InputStreamReader} for the whole stream. It keeps an unfinished sign until the rest arrives. With frames there is an even simpler way: collect the whole message first, and decode it once.
+The first loop makes a \texttt{String} of each part. Two signs lie across a border (Figure~\ref{fig:ch10-split}), and both are destroyed (Listing~\ref{lst:ch10-splittext-output}). The second way uses one \texttt{InputStreamReader} for the whole stream. It keeps an unfinished sign until the rest arrives. With frames there is an even simpler way: collect the whole message first, and decode it once.
 
 This mistake is hard to find. With English texts it never happens, and on the loopback interface almost never.
 
@@ -735,7 +735,7 @@ At the border, where text becomes bytes or bytes become text & \texttt{getBytes(
 \end{tikzpicture}
 \end{figure}
 
-Listing~\ref{lst:ch10-insideoutside} looks at the cup from both sides.
+Listing~\ref{lst:ch10-insideoutside} looks at the cup from both sides, and Listing~\ref{lst:ch10-insideoutside-output} is what it sees.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{One tea cup, inside a String and as bytes}
@@ -856,7 +856,7 @@ a<0000>b
 \end{minted}
 \end{listing}
 
-First comes a length of two bytes, so a text can have at most 65\,535~bytes. Then come bytes that only look like UTF-8. The character~0 has two bytes instead of one, and the tea cup has six instead of four. The documentation calls this \emph{modified UTF-8}. A strict reader in another language refuses both, and it is right:
+The bytes are in Listing~\ref{lst:ch10-modifiedutf8-output}. First comes a length of two bytes, so a text can have at most 65\,535~bytes. Then come bytes that only look like UTF-8. The character~0 has two bytes instead of one, and the tea cup has six instead of four. The documentation calls this \emph{modified UTF-8}. A strict reader in another language refuses both, and it is right:
 
 \begin{listing}[H]
 \caption{Python does not accept the bytes of writeUTF}
@@ -876,7 +876,7 @@ With ``tea'' it works, so Listing~\ref{lst:ch10-pyutf} comes as a surprise only 
 \subsection{The Same Text?}
 \label{sec:ch10-sametext}
 
-Listing~\ref{lst:ch10-sametext} has two more surprises. Both have nothing to do with the charset.
+Listing~\ref{lst:ch10-sametext} has two more surprises. Both have nothing to do with the charset. You find them in Listing~\ref{lst:ch10-sametext-output}.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{Equal to the eye, and different for the program}
@@ -1778,7 +1778,7 @@ public class Sizes {
 \end{tikzpicture}
 \end{figure}
 
-\gls{json} needs more than twice as many bytes as the binary format, because each order carries the names of its fields. But after compression the difference is only 16\,\% (Figure~\ref{fig:ch10-sizes}), because repeated names cost almost nothing then. So the size is seldom the reason for a binary format. (Compression has its own problem when secrets and foreign text are mixed; see Volume~1.) One order alone gets larger, not smaller.
+\gls{json} needs more than twice as many bytes as the binary format (Listing~\ref{lst:ch10-sizes-output}), because each order carries the names of its fields. But after compression the difference is only 16\,\% (Figure~\ref{fig:ch10-sizes}), because repeated names cost almost nothing then. So the size is seldom the reason for a binary format. (Compression has its own problem when secrets and foreign text are mixed; see Volume~1.) One order alone gets larger, not smaller.
 
 Protocol Buffers is the smallest here, although it also sends a number for each field. The reason is that small values take fewer bytes: a price of 320~cents needs two, and not four.
 
@@ -2068,7 +2068,7 @@ order       08 e9 07 10 c0 02 18 02 22 09 45 61 72 6c 20 47 72 65 79
 \end{tikzpicture}
 \end{figure}
 
-The order needs 19~bytes (Figure~\ref{fig:ch10-protobytes}). Because of the type, a reader can jump over a field that it does not know. Section~\ref{sec:ch10-versions} builds the same thing step by step.
+The order needs 19~bytes (Listing~\ref{lst:ch10-protobytes-output} and Figure~\ref{fig:ch10-protobytes}). Because of the type, a reader can jump over a field that it does not know. Section~\ref{sec:ch10-versions} builds the same thing step by step.
 
 Is our result correct? Listing~\ref{lst:ch10-protosession} asks the official tools. \texttt{protoc} can print a message even without the schema, but then it knows only the numbers of the fields. The names are not in the bytes. With the schema, it prints them too. Then Python reads the same file with the class that \texttt{protoc} made (Listing~\ref{lst:ch10-readorder}).
 
@@ -2109,7 +2109,7 @@ order.ParseFromString(sys.stdin.buffer.read())
 print(order.id, order.cents, order.quantity, order.tea)
 \end{minted}
 
-\paragraph{The library, and its surprises.} In a real program, use the classes from \texttt{protoc}. Listing~\ref{lst:ch10-protoorder} writes an order with them. Then it reads five messages that are a little strange.
+\paragraph{The library, and its surprises.} In a real program, use the classes from \texttt{protoc}. Listing~\ref{lst:ch10-protoorder} writes an order with them. Then it reads five messages that are a little strange (Listing~\ref{lst:ch10-protoorder-output}).
 
 \Needspace{12\baselineskip}
 \captionof{listing}{The generated classes in Java}
@@ -2485,7 +2485,7 @@ old reader: id 1627389955, cents -369098751, tea "??Assam"
 \end{tikzpicture}
 \end{figure}
 
-There is no exception. The old reader takes the priority~3 for the length of the name (Figure~\ref{fig:ch10-silent}). It then stops three bytes later, in the middle of the name, and takes the rest for the next order. This one has an order number of 1.6~billion and a negative price. All later messages are lost too, until somebody closes the connection.
+There is no exception in Listing~\ref{lst:ch10-silentchange-output}. The old reader takes the priority~3 for the length of the name (Figure~\ref{fig:ch10-silent}). It then stops three bytes later, in the middle of the name, and takes the rest for the next order. This one has an order number of 1.6~billion and a negative price. All later messages are lost too, until somebody closes the connection.
 
 Our format from Section~\ref{sec:ch10-binary} has two protections against this. The version says ``I am different'', and the length in front keeps an error inside one message. It is still not enough: each small change would need a new version, and an old reader could then read nothing at all.
 
@@ -3173,7 +3173,7 @@ maxdepth=10: filter status: REJECTED
 \end{tikzpicture}
 \end{figure}
 
-A message of 1.5~KB keeps one processor busy for almost four seconds (Figure~\ref{fig:ch10-bombtime}). Two more levels need four times as long. With depth~50, it would take about two years. A limit on the size of the message does not help here at all.
+A message of 1.5~KB keeps one processor busy for almost four seconds (Listing~\ref{lst:ch10-serialbomb-output} and Figure~\ref{fig:ch10-bombtime}). Two more levels need four times as long. With depth~50, it would take about two years. A limit on the size of the message does not help here at all.
 
 \subsection{The Filter}
 
@@ -3293,7 +3293,7 @@ to=anna;amount=50;amount=5000
 \end{tikzpicture}
 \end{figure}
 
-Neither program has a bug that a normal test would find. One takes the first \texttt{amount}, and the other takes the last (Figure~\ref{fig:ch10-readers}). An attacker looks for exactly such differences. This is a real case: Apache CouchDB read \gls{json} with two parsers, one in JavaScript and one in Erlang. A user could send the key \texttt{roles} twice. One parser saw a harmless role, and the other made the user an administrator (CVE-2017-12635). The standard had warned about it: with two equal names, the behaviour is ``unpredictable'' (\gls{rfc}~8259, Section~4).
+Listing~\ref{lst:ch10-tworeaders-output} shows the damage. Neither program has a bug that a normal test would find. One takes the first \texttt{amount}, and the other takes the last (Figure~\ref{fig:ch10-readers}). An attacker looks for exactly such differences. This is a real case: Apache CouchDB read \gls{json} with two parsers, one in JavaScript and one in Erlang. A user could send the key \texttt{roles} twice. One parser saw a harmless role, and the other made the user an administrator (CVE-2017-12635). The standard had warned about it: with two equal names, the behaviour is ``unpredictable'' (\gls{rfc}~8259, Section~4).
 
 Table~\ref{tab:ch10-security} collects the places where readers disagree. Most of them are old friends from this chapter.
 
@@ -3433,4 +3433,4 @@ Tests & a second language, test vectors, values at the borders \\ \hline
     \item Add a test to \texttt{Fields} that sends an unknown field with each message, as GREASE does.
 \end{itemize}
 
-All links were checked when this chapter was written. The videos and the course were found and listed, but not watched or done.
+The videos and the course were found and listed, but not watched or done.

@@ -11,9 +11,9 @@
   dgray/.style={dbox,fill=gray!15},
 }
 
-You write a letter, and no answer comes. Perhaps the address is wrong. Perhaps nobody lives there. Perhaps the letter was read, and the answer got lost on the way back. From your desk, all three look the same: nothing happens.
+\texttt{Connection reset}. That is all the log says. Who reset the connection? After how many bytes? Did the server do the work before it happened, or did the request never arrive? The exception does not tell you, and both programs look innocent.
 
-A network program has the same problem. The error is often on another machine, or between two machines, and your program sees only a small part of it. This chapter shows how to see more. It does not need luck or long experience, but a few tools and a fixed order of questions.
+This is normal for a network program. The error is often on another machine, or between two machines, and your program sees only a small part of it. This chapter shows how to see more. It does not need luck or long experience, but a few tools and a fixed order of questions.
 
 The chapter covers:
 \begin{itemize}
@@ -154,7 +154,7 @@ Before there is a connection, three things can go wrong on the way (Figure~\ref{
 \end{tikzpicture}
 \end{figure}
 
-Listing~\ref{lst:ch9-noconnection} causes these three failures, and two more that a server can have when it starts.
+Listing~\ref{lst:ch9-noconnection} causes these three failures, and two more that a server can have when it starts. The messages are in Listing~\ref{lst:ch9-noconnection-output}.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{Five ways to fail before there is a connection}
@@ -466,9 +466,9 @@ cause:  Connection refused (connect failed)
 \end{minted}
 \end{listing}
 
-The better message has four parts: \emph{what} we wanted, \emph{where} it is, \emph{how long} we waited, and how long we \emph{would have} waited. The original exception is kept as the cause, so nothing is lost.
+The better message in Listing~\ref{lst:ch9-errortext-output} has four parts: \emph{what} we wanted, \emph{where} it is, \emph{how long} we waited, and how long we \emph{would have} waited. The original exception is kept as the cause, so nothing is lost.
 
-Java can add the address by itself. The security property \texttt{jdk.includeInExceptions} decides this. In Java~25 its default value is \texttt{hostInfoExclSocket}: exceptions may contain names and addresses, except those of sockets. With \texttt{-Djdk.includeInExceptions=hostInfo}, the same program prints more:
+Java can add the address by itself. The security property \texttt{jdk.includeInExceptions} decides this. In Java~25 its default value is \texttt{hostInfoExclSocket}: exceptions may contain names and addresses, except those of sockets. With \texttt{-Djdk.includeInExceptions=hostInfo}, the same program prints more (Listing~\ref{lst:ch9-errortext-host}):
 
 \begin{listing}[H]
 \caption{The same program with jdk.includeInExceptions=hostInfo}
@@ -623,7 +623,7 @@ the server has port 65493
 \end{minted}
 \end{listing}
 
-Each connection has two lines, because both ends are on this machine. The columns after \texttt{tcp4} are \texttt{Recv-Q} and \texttt{Send-Q}, then our address, the peer's address and the state.
+In Listing~\ref{lst:ch9-kernelview-output}, each connection has two lines, because both ends are on this machine. The columns after \texttt{tcp4} are \texttt{Recv-Q} and \texttt{Send-Q}, then our address, the peer's address and the state.
 
 \begin{enumerate}
     \item The client has closed, but the server has not. Its side is in the state \texttt{CLOSE\_WAIT}.
@@ -1206,7 +1206,7 @@ client: price of coffee = java.net.SocketTimeoutException: Read timed out
 \end{minted}
 \end{listing}
 
-The client got an empty text for the tea, and a timeout for the coffee. Neither of them points to the mistake. A timeout even looks like a slow server.
+The client got an empty text for the tea, and a timeout for the coffee (Listing~\ref{lst:ch9-wiretapdemo-output}). Neither of them points to the mistake. A timeout even looks like a slow server.
 
 The wiretap tells another story. The server answered both questions, each time with four bytes. The first answer is \texttt{00 00 00 fa}, which is the number 250. So the server is fine. The client reads the answer in the wrong way: the server uses \texttt{writeInt}, but the client uses \texttt{readUTF}, which expects a length of two bytes and then a text (Figure~\ref{fig:ch9-bytes}).
 
@@ -1249,7 +1249,7 @@ This is typical for mistakes in a message format. \textbf{The error appears late
 
 \subsection{Messages with a Structure}
 
-A hex dump of a short text is easy to read. For a binary format it is hard work. The format \gls{der}, for example, is used for certificates and keys, and in several protocols of Volume~3. \gls{bc} has a tool that shows its structure: \texttt{ASN1Dump}. The \gls{jdk} has nothing like it in its public \gls{api}.
+A hex dump of a short text is easy to read. For a binary format it is hard work. The format \gls{der}, for example, is used for certificates and keys, and in several protocols of Volume~3. \gls{bc} has a tool that shows its structure: \texttt{ASN1Dump}. The \gls{jdk} has nothing like it in its public \gls{api}. Listing~\ref{lst:ch9-derview} prints an order in both ways.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{The same message as bytes and with its structure (Bouncy Castle)}
@@ -1306,7 +1306,7 @@ Sequence
 \end{minted}
 \end{listing}
 
-In the hex dump you can guess the word ``tea''. In the second part of the output you see everything: an order with the number 17, the article, a price of 250 with a date, and four more bytes. If your own protocol is binary, write such a printer for it on the first day. You will need it.
+In the hex dump of Listing~\ref{lst:ch9-derview-output} you can guess the word ``tea''. In the second part of the output you see everything: an order with the number 17, the article, a price of 250 with a date, and four more bytes. If your own protocol is binary, write such a printer for it on the first day. You will need it.
 
 \subsection{Capturing Packets}
 \label{sec:ch9-capture}
@@ -2002,7 +2002,7 @@ RESET       1 ms  java.net.SocketException: Connection reset
 \end{tikzpicture}
 \end{figure}
 
-Figure~\ref{fig:ch9-faulttest} shows the surprise. With \texttt{DRIP}, the client was busy for four seconds, although its timeout is one second. The timeout starts again with every byte, and a byte came every 200~ms. With a longer answer it could go on for hours. A read timeout limits the \emph{pause}, not the whole answer. For that you need a deadline (Section~\ref{sec:ch3-timeouts}).
+Listing~\ref{lst:ch9-faulttest-output} contains a surprise, which Figure~\ref{fig:ch9-faulttest} explains. With \texttt{DRIP}, the client was busy for four seconds, although its timeout is one second. The timeout starts again with every byte, and a byte came every 200~ms. With a longer answer it could go on for hours. A read timeout limits the \emph{pause}, not the whole answer. For that you need a deadline (Section~\ref{sec:ch3-timeouts}).
 
 \texttt{CUT} is also worth a look. The client got 10~bytes and then the end of the stream. It noticed this only because \texttt{readFully} knows how many bytes must come. A program that reads ``until the end'' would take the half answer for a whole one. This is one more reason for a length in front of every message (Section~\ref{sec:ch4-framing}).
 
@@ -2111,7 +2111,7 @@ How it works:
 \end{minted}
 \end{listing}
 
-A stack trace is read from top to bottom, from the newest call to the oldest (Figure~\ref{fig:ch9-trace}). The lines at the top belong to the \gls{jdk}. Go down until you find the first line of your own code. There you see \emph{where} your program waits, and the line above says \emph{for what}.
+A stack trace like those in Listing~\ref{lst:ch9-whowaits-output} is read from top to bottom, from the newest call to the oldest (Figure~\ref{fig:ch9-trace}). The lines at the top belong to the \gls{jdk}. Go down until you find the first line of your own code. There you see \emph{where} your program waits, and the line above says \emph{for what}.
 
 \begin{figure}[H]
 \caption{How to read a stack trace: from the first line of your own code}
@@ -2245,7 +2245,7 @@ public class SlowReads {
 \end{minted}
 \end{listing}
 
-The client made 100~requests, and four of them were slow (Figure~\ref{fig:ch9-slow}). The \gls{jvm} found exactly these four, and it also says where: in \texttt{main}, line 35. That is the line with \texttt{read}. Nothing was changed in the code that is measured.
+The client made 100~requests, and four of them were slow (Listing~\ref{lst:ch9-slowreads-output} and Figure~\ref{fig:ch9-slow}). The \gls{jvm} found exactly these four, and it also says where: in \texttt{main}, line 35. That is the line with \texttt{read}. Nothing was changed in the code that is measured.
 
 \begin{figure}[H]
 \caption{One hundred reads, and the four that the JVM reported (measured)}
@@ -2466,7 +2466,7 @@ public class RequestEvent extends Event {
 \end{minted}
 \end{listing}
 
-The methods \texttt{begin} and \texttt{commit} in Listing~\ref{lst:ch9-requestevent} measure the time in between. If no recording is running, an event costs almost nothing. In the file, your requests are now next to the events of the \gls{jvm}. So you can see that the slow request and a long garbage collection happened in the same second.
+The methods \texttt{begin} and \texttt{commit} in Listing~\ref{lst:ch9-requestevent} measure the time in between. If no recording is running, an event costs almost nothing. In the file, your requests (Listing~\ref{lst:ch9-requestevent-output}) are now next to the events of the \gls{jvm}. So you can see that the slow request and a long garbage collection happened in the same second.
 
 \section{Reading a Thread Dump}
 \label{sec:ch9-dump}
@@ -2573,7 +2573,7 @@ These are its threads:
     \item \texttt{order-1} takes the lock of the stock and asks another server for a price. That server never answers.
     \item \texttt{order-2} and \texttt{order-3} want the same lock.
     \item \texttt{refund} and \texttt{invoice} need two locks each, and take them in opposite order.
-    \item \texttt{report} counts forever.
+    \item \texttt{report} counts for ever.
     \item \texttt{mailer} waits for a mail to send. That is its job.
     \item \texttt{order-4} is a virtual thread that also asks for a price.
 \end{itemize}
@@ -3053,7 +3053,7 @@ The 516~lines of two files have become eight. Read the arrows: \texttt{order-2} 
 
 \subsection{Do Not Forget the Virtual Threads}
 
-One thread is missing. \texttt{order-4} is in none of the three files, because \texttt{Thread.print} shows only platform threads. The other command knows it:
+One thread is missing. \texttt{order-4} is in none of the three files, because \texttt{Thread.print} shows only platform threads. The other command knows it (Listing~\ref{lst:ch9-dumpvirtual}):
 
 \begin{listing}[H]
 \caption{A virtual thread is only in the other kind of dump}
@@ -3136,7 +3136,7 @@ There are also programs that read dumps for you. Appendix~\ref{app:tda} shows on
 
 The tools so far help while the problem is there. But most complaints come later: ``yesterday at four it did not work''. Then you have only what was written down yesterday.
 
-For a network program, one line for each connection is a good start, written at its \emph{end}. Only then all the facts are known.
+For a network program, one line for each connection is a good start, written at its \emph{end}. Only then all the facts are known. Listing~\ref{lst:ch9-connectionlog} is a server that writes it.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{An echo server with one log line for each connection}
@@ -3215,7 +3215,7 @@ conn=2 peer=127.0.0.1:65422 ms=1006 in=5 out=5 end="Read timed out"
 \end{minted}
 \end{listing}
 
-Three clients, three stories. The first one finished normally. The third one, which ended before the second, broke off. The second one said 5~bytes and then nothing more, so the server gave up after one second.
+Three clients, three stories (Listing~\ref{lst:ch9-connectionlog-output}). The first one finished normally. The third one, which ended before the second, broke off. The second one said 5~bytes and then nothing more, so the server gave up after one second.
 
 Every line answers the same questions: who, how long, how much, and \emph{why did it end}. The last one is the most valuable and the one that is forgotten most often. The form \texttt{name=value} is easy to read for people and easy to search for programs. The port of the peer is there for a reason too. With it, the line can be matched to a packet capture, or to the log of the other side.
 
@@ -3447,7 +3447,7 @@ Follow the first half of Listing~\ref{lst:ch9-investigation-output} like a detec
   \node[draw,fill=yellow!30,minimum width=2.6cm,minimum height=.45cm] (q) at (7.6,-1.75) {accept queue};
   \draw[->,thick] (p) -- (q);
   \node[anchor=west,text=red!70!black] at (9.10,-1.75) {nobody is free to accept};
-  \node[anchor=west,text=red!70!black] at (9.10,0.30) {forever};
+  \node[anchor=west,text=red!70!black] at (9.10,0.30) {for ever};
 \end{tikzpicture}
 \end{figure}
 
@@ -3481,7 +3481,7 @@ The remote debugger is the worst of them, because it has no password at all. The
 
 \subsection{A Name that Writes Its Own Line}
 
-A log is read by people who believe it. But a part of it comes from strangers: names, addresses, messages. What if a name contains a line break?
+A log is read by people who believe it. But a part of it comes from strangers: names, addresses, messages. What if a name contains a line break? Listing~\ref{lst:ch9-safelog} tries it.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{A forged log line, and the remedy}
@@ -3558,7 +3558,7 @@ The solution is a lock that everybody can close but only you can open (Figure~\r
 \end{tikzpicture}
 \end{figure}
 
-The standard for this is \gls{hpke}, defined in \gls{rfc}~9180. Volume~1 explains how it works inside. In short, it agrees on a fresh key with the public key of the reader, and then encrypts each record with a fast cipher. The \gls{jdk}~25 does not offer it, and \gls{bc} does.
+The standard for this is \gls{hpke}, defined in \gls{rfc}~9180. Volume~1 explains how it works inside. In short, it agrees on a fresh key with the public key of the reader, and then encrypts each record with a fast cipher. The \gls{jdk}~25 does not offer it, and \gls{bc} does. Listing~\ref{lst:ch9-sealedcapture} seals a capture with it, and Listing~\ref{lst:ch9-sealedcapture-output} is the result.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{A capture sealed with HPKE (Bouncy Castle)}
@@ -3728,4 +3728,4 @@ It happened yesterday & Logs with identifiers & A better log for next time \\ \h
     \item Capture one connection with \texttt{tcpdump} and find the three packets of the handshake.
 \end{itemize}
 
-All links were checked when this chapter was written. The videos and the labs were found and listed, but not watched or done. The programs were run on macOS. The Linux examples of Section~\ref{sec:ch9-commands} and the captures of Section~\ref{sec:ch9-capture} were made in a Linux container.
+The videos and the labs were found and listed, but not watched or done. The programs were run on macOS. The Linux examples of Section~\ref{sec:ch9-commands} and the captures of Section~\ref{sec:ch9-capture} were made in a Linux container.

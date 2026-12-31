@@ -1,9 +1,10 @@
 % Back cover: the last page of the document. On a printed book it is a left
-% (even) page, so an empty page is added when the next page would be a right
-% (odd) one. Not a titlepage environment: that resets the page number and
+% (even) page. One empty page always stands before it, and a second one is
+% added when the cover would otherwise be a right (odd) page. Not a titlepage environment: that resets the page number and
 % would give two pages the same name. The colours, fonts and drawings are in
 % preamble/covers.tex.
 \clearpage
+\null\thispagestyle{empty}\clearpage
 \ifodd\value{page}
   \null\thispagestyle{empty}\clearpage
 \fi

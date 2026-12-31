@@ -43,7 +43,7 @@ TDA reads a file with thread dumps and sorts what is in it. You can use it in tw
 
 \section{Installing TDA}
 
-TDA is one jar file and needs Java~11 or later. Download it from the page of the project, and check that the file is the right one. GitHub shows the SHA-256 value next to each file of a release:
+TDA is one jar file and needs Java~11 or later. Download it from the page of the project, and check that the file is the right one. GitHub shows the SHA-256 value next to each file of a release. Listing~\ref{lst:apptda-start} does both:
 
 \begin{listing}[H]
 \caption{Checking and starting TDA 3.2}
@@ -181,7 +181,7 @@ Read the right column again. The tools give a quick overview, but no tool return
 
 \section{Connecting Claude Code}
 
-One command in the folder of your project is enough. Use the whole path of the jar file:
+One command in the folder of your project is enough. Use the whole path of the jar file (Listing~\ref{lst:apptda-add}):
 
 \begin{listing}[H]
 \caption{Telling Claude Code about TDA}
@@ -347,7 +347,7 @@ All five are correct. The program \texttt{DumpReader} (Listing~\ref{lst:ch9-dump
 \section{Rules for the Project}
 \label{sec:apptda-rules}
 
-Claude Code reads the file \texttt{CLAUDE.md} in your project at the start of a session. A few lines there save you from writing the same hints again and again.
+Claude Code reads the file \texttt{CLAUDE.md} in your project at the start of a session. A few lines there save you from writing the same hints again and again. Listing~\ref{lst:apptda-rules} is an example.
 
 \begin{listing}[H]
 \caption{Rules for thread dumps in \texttt{CLAUDE.md}}
@@ -365,7 +365,7 @@ Claude Code reads the file \texttt{CLAUDE.md} in your project at the start of a 
 \end{minted}
 \end{listing}
 
-Do such rules help? We tried it with the hardest file: a dump of \texttt{Thread.dump\_to\_file} in the \gls{json} format. TDA reads this file, and answers: ``No deadlocks found in 1 dumps.'' That is wrong. With the rules, Claude Code did not stop there. It looked into the file itself:
+Do such rules help? We tried it with the hardest file: a dump of \texttt{Thread.dump\_to\_file} in the \gls{json} format. TDA reads this file, and answers: ``No deadlocks found in 1 dumps.'' That is wrong. With the rules, Claude Code did not stop there. It looked into the file itself (Listing~\ref{lst:apptda-f}):
 
 \begin{listing}[H]
 \caption{With the rules, the deadlock is found although TDA reports none}
@@ -380,7 +380,7 @@ order-3 are stuck behind order-1, which holds the Stock lock during a socket rea
 \end{minted}
 \end{listing}
 
-TDA also has a ready-made \emph{skill}, a folder with instructions for assistants. Its documentation describes how to install it. It was not tried for this book. Read such files before you use them, like any other code from the network.
+TDA also has a ready-made \emph{skill}, a folder with instructions for assistants. Its documentation describes how to install it. It was not tried for this volume. Read such files before you use them, like any other code from the network.
 
 \section{Traps}
 \label{sec:apptda-traps}
@@ -510,4 +510,4 @@ The hang is already over & a recording, Appendix~\ref{app:jfr} \\ \hline
     \item Send \texttt{tools/list} to TDA by hand, and compare the answer with Table~\ref{tab:apptda-tools}.
 \end{itemize}
 
-All links were checked when this appendix was written. The pictures of TDA were made in a Linux container. In the listings, the paths are shortened and the answers of Claude Code are printed without bold type and with new line breaks. The words are unchanged.
+The pictures of TDA were made in a Linux container. In the listings, the paths are shortened and the answers of Claude Code are printed without bold type and with new line breaks. The words are unchanged.

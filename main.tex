@@ -12,10 +12,14 @@
 \frontmatter
 \pagestyle{plain}
 \import{sections/front}{cover}
+% The title page, the acronyms and the table of contents start on a right page,
+% like the chapters; the pages left empty for that show nothing
+{\pagestyle{empty}\cleardoublepage}
 \maketitle
+{\pagestyle{empty}\cleardoublepage}
 \import{sections/front}{acronyms}
+{\pagestyle{empty}\cleardoublepage}
 \import{sections/front}{toc}
-\import{sections/front}{lists}
 
 \mainmatter
 \pagestyle{main}

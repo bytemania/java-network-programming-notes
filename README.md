@@ -1,6 +1,6 @@
 # Java Network Programming: Study Notes (Volume 2)
 
-Personal study notes on network programming in Java, written in LaTeX: sockets, TCP in depth, buffers and framing, NIO, servers and pools, scalability, debugging, interoperability, and a secure channel built by hand with Bouncy Castle. **Status: draft**, with chapters 1 to 3 written (Getting Started, Network Addressing, TCP Sockets in Depth).
+Personal study notes on network programming in Java, written in LaTeX: sockets, TCP in depth, buffers and framing, NIO, servers and pools, scalability, fairness, debugging, interoperability, reliable requests, and a secure channel built by hand with Bouncy Castle. **Status: draft**: all 12 chapters and the four appendices are written, and the volume has not been reviewed as a whole.
 
 This is volume 2 of three:
 
@@ -27,7 +27,7 @@ This is volume 2 of three:
 main.tex        Entry point: selects which sections are included
 preamble/       Packages, acronyms, title, covers, DRAFT watermark
 sections/
-  front/        Cover, introduction, acronyms, contents, lists
+  front/        Cover, introduction, acronyms, contents
   main/         Chapters
   back/         Appendices
   end/          Conclusion and back cover
@@ -36,4 +36,4 @@ CLAUDE.md       Conventions for writing with Claude Code
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE). Please do not sell this content.
+[Creative Commons Attribution-NonCommercial 4.0 International](https://creativecommons.org/licenses/by-nc/4.0/) (CC BY-NC 4.0). You may copy and change these notes with credit, but not use them for commercial purposes. See [LICENSE](LICENSE).

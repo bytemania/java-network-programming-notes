@@ -13,7 +13,7 @@ LaTeX study notes: **Java Network Programming**, volume 2 of a series of three. 
 - `main.tex`: entry point; document class `book` (`twoside,openright`), so a chapter is `\chapter` (this volume has no parts), and headings go `\chapter` > `\section` > `\subsection`. This differs from volume 1 (`article`, chapter = `\section`): shift the levels by one when importing text from volume 1 or from `../book2_protocols_drafts`. Appendices are `\chapter`s after `\appendix` and `\appendixmatter` (pages A-1, B-1, ...). Introduction and Conclusion use `\chapter*`. Do not use `\backmatter` (it removes the appendix letters), and do not remove the `titlepage` redefinition in `preamble/preamble.tex`.
 - `main.tex` (cont.): Chapters are switched on and off with `\import` lines. The DRAFT watermark (`preamble/draft.tex`) and the DRAFT tag on the front cover are **on** while the book is a draft. To remove them, comment out the `draft.tex` line in `main.tex` and the DRAFT node in `sections/front/cover.tex`.
 - `preamble/`: packages, styles, title and watermark. `covers.tex` holds what the two covers share (colours, Fira fonts, background, lattice, padlock). Copied from volume 1: keep the three volumes in step when one changes. `series.tex` maps the chapters and parts of volume 3 for cross-references (see Cross-references).
-- `sections/front/`: cover, introduction, acronyms, table of contents and the lists of figures, tables and listings (in that order).
+- `sections/front/`: cover, introduction, acronyms and table of contents (in that order). The lists of figures, tables and listings were removed at the user's request. The title page, the acronyms, the table of contents and every chapter start on a right page; keep an empty page only where one of them needs it. One or two empty pages stand before the back cover, so that it is the last page and an even one.
 - `sections/main/`: chapters (see Chapter order).
 - `sections/back/`: appendices (`installation.tex`, `app:installation`: Java, the Bouncy Castle modules with Gradle, Maven and the class path, and the tools; `httpserver.tex`, `app:http`: a small HTTP/1.1 server built twice, with `Socket` and virtual threads and with a `Selector`, package `com.net.appb`; `threaddumps.tex`, `app:tda`: reading thread dumps with TDA (Thread Dump Analyzer) 3.2, its window and its MCP server, and with Claude Code, at the user's request; `flightrecorder.tex`, `app:jfr`: Java Flight Recorder for applications that hang, package `com.net.appd`, at the user's request).
 - `sections/end/`: `conclusion.tex` and `backcover.tex`.
@@ -95,16 +95,33 @@ This book follows the conventions of volume 1. Read `../java_security/CLAUDE.md`
 - **Diagrams** are in TikZ. Take bytes and message orders from a real run, introduce each figure in the text before it, and render each page with a figure and look at it: no label may touch a line or another label. The `fit` library is not loaded.
 - **Facts**: check versions, RFC numbers and sizes against the primary source or by running code. Prefer current standards, and mark what is deprecated.
 - **Post-quantum**: only chapter 12 gets a `Post-Quantum ...` subsection (`sec:ch12-pq`), before "Choosing", as in volume 1. Background lives in volume 1 (Overview chapter); refer to it instead of repeating it.
-- **Chapter endings**, in this order: Choosing, Summary, Further Reading, then Books, Videos, Online Courses (and Practice if useful). Check every link; never invent a title, author or URL; say which links could not be checked. Videos and courses are not yet in chapter 1.
+- **Chapter endings**, in this order: Choosing, Summary, Further Reading, then Books, Videos, Online Courses (and Practice if useful). Check every link; never invent a title, author or URL; say which links could not be checked. The Introduction says once that the links were checked, so do not repeat it at the end of a chapter. Videos and courses are not yet in chapter 1.
 - The reference PDF of volume 1 is copyrighted and ignored by git. Summarise sources in your own words. Do not name a reference book in chapters; the Introduction credits sources.
+
+## Editorial rules (from the audit of December 2026)
+
+- **One voice.** Short sentences (about 15 words on average, rarely over 35) and "you", in every chapter. Chapters 1-6 are still longer and more formal than 7-12: move towards the later ones when you edit them.
+- **When a chapter is added, removed or moved**, update everything that `\ref` does not reach: the outline and the written-out count in the Introduction, Figure `fig:ch1-map`, the count in `network.tex`, the back cover, `README.md`, this file, and sentences such as "outside the scope".
+- **This volume or Volume 3?** The protocols (TLS, HTTP, SMTP, FTP, ...) belong to Volume 3. Never write "the protocols of this volume". Call this text "this volume", not "this book".
+- **Mention every figure, table and listing in the text**, output listings too, and vary the wording.
+- **Vary the chapter openings**: not the same kind of opening (a story from daily life) more than two or three times in a row.
+- **Claims:** do not say that programs use only the loopback interface or print the same everywhere (`FailureDemo` does not, and times and ports differ). Check "added in Java X" in the documentation of X and of the version before it.
+- **Spelling and words:** British spelling; "for ever" and not "forever"; "at once" only for "immediately", otherwise "at the same time".
+- **Audit status:** the Introduction, chapters 1-3 and the Conclusion were read in full; the other chapters and the appendices only with scripts. Next: chapters 4-6. To check there: the blocked writer and the maximum frame size (4), prompt accept, idle expiry and connection limits (6), the full list of exceptions (9), slowloris from the server's side (12).
+- **Skills:** `write-book-chapter` for new text, `book-editorial-audit` for the audit and its scripts (`check_latex.py`, `check_pdf.py`, `apply_edits.py`), `create-technical-book` for a new volume. They are installed for Claude Code and for Gemini.
 
 ## Gotchas
 
+- The editor (VS Code) builds `main.pdf` after every save. A second build at the same time damages `main.aux` and `main.toc` and stops with errors that have nothing to do with the text. Build in a copy (`build_copy.sh` of the skill `write-book-chapter`), or wait until `latexmk` has finished.
 - Chapters are loaded with `\import`, so paths in `\inputminted` are relative to the chapter folder.
 - Never commit local comments that switch chapters off in `main.tex`.
 - Do not name a TikZ style `in`, `cap` or `step`.
 - Cover text with `\coverspaced` must be plain letters and spaces.
 - Shell heredocs: end them with a bare `EOF` on its own line (a stray `\EOF` swallows the rest of the script).
+
+## Licence
+
+CC BY-NC 4.0 (the user's choice of a non-commercial licence, December 2026; it was MIT before). It is stated in `LICENSE`, `README.md` and `sections/front/introduction.tex`: change the three together. Volumes 1 and 3 are still MIT.
 
 ## Git
 

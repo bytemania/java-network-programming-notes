@@ -636,7 +636,7 @@ Event loops and workers & requests in progress, not connections & Many mostly id
 
 \subsection{How a Pool Grows and Refuses}
 
-A \texttt{ThreadPoolExecutor} has two sizes and a queue, and the order in which it uses them surprises most people (Figure~\ref{fig:ch6-executor}). It fills the core threads first, then the \emph{queue}, and starts more threads only when the queue is full.
+A \texttt{ThreadPoolExecutor} has two sizes and a queue, and the order in which it uses them surprises most people (Figure~\ref{fig:ch6-executor}). It fills the core threads first, then the \emph{queue}, and starts more threads only when the queue is full. Listing~\ref{lst:ch6-growth} makes this visible.
 
 \begin{figure}[H]
 \caption{What ThreadPoolExecutor does with a new task}
@@ -928,7 +928,7 @@ virtual, no limit         139 ms         15 ms        141 ms
 
 The estimate holds (Listing~\ref{lst:ch6-sizing-output}). Computing tasks gained nothing beyond 8 threads. Waiting tasks went on improving with every thread. The mixed ones gained a lot up to 40, and nothing from there to 100. The differences between similar times in the first column are noise, and two of the eight cores are slower.
 
-The formula finds the largest size that can be useful \emph{here}. It knows nothing about the server that the tasks wait for. If the tasks wait for a database that handles 20 queries at once, 100 threads only move the queue into the database.
+The formula finds the largest size that can be useful \emph{here}. It knows nothing about the server that the tasks wait for. If the tasks wait for a database that handles 20 queries at a time, 100 threads only move the queue into the database.
 
 \subsection{Virtual Threads Are Not Pooled}
 
@@ -1404,7 +1404,7 @@ one pool per user: alice, bob
 \end{minted}
 \end{listing}
 
-The third borrower got an exception after 200~ms (Listing~\ref{lst:ch6-syncpooldemo-output}). A pool that lets borrowers wait without limit turns one slow server into a program in which all threads stand still. The report of a possible leak names the thread that did not give its connection back.
+The third borrower of Listing~\ref{lst:ch6-syncpooldemo} got an exception after 200~ms (Listing~\ref{lst:ch6-syncpooldemo-output}). A pool that lets borrowers wait without limit turns one slow server into a program in which all threads stand still. The report of a possible leak names the thread that did not give its connection back.
 
 \subsection{Settings, Keep-Alive and NAT}
 \label{sec:ch6-settings}
@@ -1624,7 +1624,7 @@ given back twice: not lent, or given back twice
 \end{minted}
 \end{listing}
 
-Taking a buffer from the pool cost 47~ns, creating one of 64~KiB about 15~$\mu$s (Listing~\ref{lst:ch6-bufferdemo-output}). Most of that is the clearing of the memory, which is why the heap buffer is expensive as well. The other number is more alarming: after the loop, 34\,469 direct buffers with 2~GiB were still allocated, although only one was in use.
+Listing~\ref{lst:ch6-bufferdemo} measures what the pool saves. Taking a buffer from it cost 47~ns, creating one of 64~KiB about 15~$\mu$s (Listing~\ref{lst:ch6-bufferdemo-output}). Most of that is the clearing of the memory, which is why the heap buffer is expensive as well. The other number is more alarming: after the loop, 34\,469 direct buffers with 2~GiB were still allocated, although only one was in use.
 
 Figure~\ref{fig:ch6-directmem} shows how that happens. The buffer objects are tiny, so the heap does not fill and the collector has no reason to run, while the memory behind them grows. At the limit, here 4~GiB, the \gls{jdk} calls \texttt{System.gc()} itself (\texttt{java.nio.Bits}), and the memory of all unused buffers is freed. Then it starts again. If the buffers had still been in use, the result would have been an \texttt{OutOfMemoryError}. The limit is as large as the maximum heap unless \texttt{-XX:MaxDirectMemorySize} sets it, so a server can take twice the memory that \texttt{-Xmx} suggests.
 
@@ -2882,7 +2882,7 @@ waiting in a callback: TimeoutException
 \end{minted}
 \end{listing}
 
-All 400 calls were started within 3~ms by a single thread, and eight connections worked them off in 673~ms (Listing~\ref{lst:ch6-asyncpooldemo-output}). After the server had closed the idle connections, the next call simply opened a new one; no ping was needed. In the small pool, the second borrower had given up, so the connection went to the third, and the fourth found the queue full.
+In Listing~\ref{lst:ch6-asyncpooldemo}, all 400 calls were started within 3~ms by a single thread, and eight connections worked them off in 673~ms (Listing~\ref{lst:ch6-asyncpooldemo-output}). After the server had closed the idle connections, the next call simply opened a new one; no ping was needed. In the small pool, the second borrower had given up, so the connection went to the third, and the fourth found the queue full.
 
 \subsection{Which Thread Runs the Callback?}
 \label{sec:ch6-callbacks}
@@ -3049,7 +3049,7 @@ public class Clients {
 Listing~\ref{lst:ch6-clients-output} has two columns with two different messages:
 \begin{itemize}
     \item \textbf{When the server answers at once, the cost of the connection counts.} A pool was three to five times as fast as a new connection with login for each call, on the loopback interface, where a handshake costs almost nothing. Over a real network each new connection adds at least two round trips.
-    \item \textbf{When the server needs time, the number of calls in progress counts.} With 10~ms per call, both pools were \emph{slower} than new connections, because eight connections carry only eight calls at once, while 64 were allowed to run. By Little's law, 1000 calls of about 12.7~ms on eight connections take 1.6 seconds, and that is what both pools needed. The style of the pool made no difference.
+    \item \textbf{When the server needs time, the number of calls in progress counts.} With 10~ms per call, both pools were \emph{slower} than new connections, because eight connections carry only eight calls at a time, while 64 were allowed to run. By Little's law, 1000 calls of about 12.7~ms on eight connections take 1.6 seconds, and that is what both pools needed. The style of the pool made no difference.
 \end{itemize}
 
 So the limit of a pool must fit the duration of the calls, and a pool that is too small is a brake that is hard to find: the server is idle, the network is idle, and the calls are slow. Measure the time that borrowers spend waiting.
@@ -3288,4 +3288,4 @@ Wave of logins & After a failure, all clients connect at once, and the server ve
     \item Let \texttt{Clients} use pools of 16, 32 and 64 connections, and compare the times with Little's law.
 \end{itemize}
 
-All links were checked when this chapter was written. The page of the course and the videos were opened, but not watched in full. Nothing in this chapter was run on Linux.
+The page of the course and the videos were opened, but not watched in full. Nothing in this chapter was run on Linux.

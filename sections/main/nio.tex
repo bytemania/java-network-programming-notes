@@ -1667,7 +1667,7 @@ A gathering write can also be partial. The loop in the listing handles that: eac
 \section{Asynchronous Channels}
 \label{sec:ch5-async}
 
-Java~7 added a second model. A selector reports that an operation \emph{can} be done, and the program then does it: this is \textbf{readiness}, also called the reactor pattern. With an \texttt{AsynchronousSocketChannel}, the program starts the operation, and is told when it \emph{has been} done: this is \textbf{completion}, the proactor pattern (Table~\ref{tab:ch5-models}). The result arrives in a \texttt{CompletionHandler} or in a \texttt{Future}.
+Java~7 added a second model. A selector reports that an operation \emph{can} be done, and the program then does it: this is \textbf{readiness}, also called the reactor pattern. With an \texttt{AsynchronousSocketChannel}, the program starts the operation, and is told when it \emph{has been} done: this is \textbf{completion}, the proactor pattern (Table~\ref{tab:ch5-models}). The result arrives in a \texttt{CompletionHandler} or in a \texttt{Future}. Listing~\ref{lst:ch5-async} tries this model.
 
 \begin{table}[H]
 \caption{Readiness and completion}
@@ -2284,7 +2284,7 @@ The two can be mixed. A \texttt{SocketChannel} in blocking mode works on a virtu
 
 \begin{itemize}
     \item \textbf{Start with blocking code and virtual threads.} Since Java~21 (\gls{jep}~444), the \gls{jdk} runs the event loop for you, and the state stays on the stack (Section~\ref{sec:ch5-versus}). Chapter~\ref{sec:ch7-scale} measures the two designs against each other.
-    \item \textbf{Use a selector} when one thread must watch several things at once, when memory per connection must be very small, when deadlines apply to many connects together, or when a library such as Netty already provides the loop. For a production server, prefer such a library to a loop of your own.
+    \item \textbf{Use a selector} when one thread must watch several things at the same time, when memory per connection must be very small, when deadlines apply to many connects together, or when a library such as Netty already provides the loop. For a production server, prefer such a library to a loop of your own.
     \item \textbf{Avoid asynchronous channels} in new code, unless an existing design is built on completion handlers.
     \item \textbf{Use \texttt{select(Consumer)}}, not the selected-key set.
     \item \textbf{One thread per selector.} Other threads use a queue and \texttt{wakeup}.
@@ -2311,7 +2311,7 @@ The two can be mixed. A \texttt{SocketChannel} in blocking mode works on a virtu
     \item A gathering write sends several buffers with one system call, at most 1024 of them here, and can be partial.
     \item Asynchronous channels report completion instead of readiness. After a timeout, the channel can no longer be read.
     \item Network byte order is big-endian. A length read in the wrong order is a valid but wrong number, often huge or negative. The order belongs to the buffer object, and \texttt{duplicate}, \texttt{slice} and \texttt{asReadOnlyBuffer} reset it to big-endian.
-    \item With virtual threads, the \gls{jdk} runs the event loop and the stack keeps the state: shorter code and back-pressure by default, but no write timeout and no waiting for several things at once. A selector gives control over memory, deadlines and many connections together, at the price of a state machine.
+    \item With virtual threads, the \gls{jdk} runs the event loop and the stack keeps the state: shorter code and back-pressure by default, but no write timeout and no waiting for several things at the same time. A selector gives control over memory, deadlines and many connections together, at the price of a state machine.
 \end{itemize}
 
 \section{Further Reading}
@@ -2357,4 +2357,4 @@ The two can be mixed. A \texttt{SocketChannel} in blocking mode works on a virtu
     \item Send a frame whose length is little-endian to both frame servers. Then remove the check of the length, and watch what the client sees.
 \end{itemize}
 
-All links were checked when this chapter was written. The behaviour of the selector on Linux was read in the \gls{jdk}~25 sources and in the manual pages, not observed in a run; that of macOS was observed with the programs above.
+The behaviour of the selector on Linux was read in the \gls{jdk}~25 sources and in the manual pages, not observed in a run; that of macOS was observed with the programs above.

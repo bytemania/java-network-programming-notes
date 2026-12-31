@@ -13,7 +13,7 @@
   grp/.style={draw,minimum height=0.6cm,inner sep=1pt,font=\scriptsize\ttfamily},
 }
 
-Every connection in this volume starts with two addresses and two ports. Chapter~\ref{sec:ch1-net} used them without looking at them: the server bound to \texttt{127.0.0.1}, the client got port 49194 from the operating system, and \texttt{InetAddress.getLoopbackAddress} hid the rest. This chapter looks at them closely. It reads the address formats from their specifications, writes the prefix arithmetic and the IPv6 text rules by hand, and shows what the Java classes do with addresses, including the places where they surprise. It then follows a name on its way to an address inside the \gls{jvm}, looks at ports and at \gls{nat}, which sits between most clients and their servers, and ends with the security side: an address is not an identity, a check on an address is easy to get wrong, and an address in a log file is personal data that \gls{bc} can help to protect.
+Every connection in this volume starts with two addresses and two ports. Chapter~\ref{sec:ch1-net} used them without looking at them: the server bound to \texttt{127.0.0.1}, the client got port 49194 from the operating system, and \texttt{InetAddress.getLoopbackAddress} hid the rest. This chapter looks at them closely. It reads the address formats from their specifications, writes the prefix arithmetic and the IPv6 text rules by hand, and shows what the Java classes do with addresses, including the places where they surprise. It then follows a name on its way to an address inside the \gls{jvm}, and looks at ports and at \gls{nat}, which sits between most clients and their servers. It ends with the security side. An address is not an identity, and a check on an address is easy to get wrong. An address in a log file is also personal data, which \gls{bc} can help to protect.
 
 Only Java name resolution is covered here. How the \gls{dns} protocol itself works, with its messages, records and caches, is not needed by the protocols of Volume~3 and stays out of these notes.
 
@@ -28,14 +28,14 @@ The chapter covers:
     \item addresses and security: server-side request forgery, \gls{dns} rebinding, and pseudonymous addresses in logs with \gls{bc} (Section~\ref{sec:ch2-security}).
 \end{itemize}
 
-The programs are in package \texttt{com.net.ch2}. They use only the loopback interface and the address blocks reserved for documentation, so their output is the same on every machine. Only the last one needs \gls{bc} (\texttt{bcprov-jdk18on} 1.87).
+The programs are in package \texttt{com.net.ch2}. They use only the loopback interface and the address blocks reserved for documentation. Programs that only calculate print the same on every machine. Those that ask the system for its interfaces, ports or names print what they find there. Only the last one needs \gls{bc} (\texttt{bcprov-jdk18on} 1.87).
 
 \section{IPv4 Addresses and Prefixes}
 \label{sec:ch2-ipv4}
 
 \subsection{The 32-Bit Address}
 
-An IPv4 address is a 32-bit number, defined in \gls{rfc}~791 (1981). It is written in dotted-decimal form: four bytes, each in decimal, separated by dots. The address \texttt{198.51.100.37} is the number $198 \cdot 2^{24} + 51 \cdot 2^{16} + 100 \cdot 2^{8} + 37$. The four bytes travel in the \gls{ip} header in this order, most significant first, which is the network byte order that Chapter~\ref{sec:ch10-interop} returns to.
+An IPv4 address is a 32-bit number, defined in \gls{rfc}~791 (1981). It is written in dotted-decimal form: four bytes, each in decimal, separated by dots. The address \texttt{198.51.100.37} is the number $198 \cdot 2^{24} + 51 \cdot 2^{16} + 100 \cdot 2^{8} + 37$. The four bytes travel in the \gls{ip} header in this order, most significant first, which is the network byte order that Section~\ref{sec:ch5-order} returns to.
 
 An address has two parts. The \emph{prefix} (or network part) names a network, and routers forward packets by it. The rest, the \emph{host part}, names one interface on that network. The original \gls{rfc}~791 fixed the boundary by the first bits of the address: class~A networks had an 8-bit prefix, class~B 16 bits and class~C 24 bits. Classes wasted addresses (an organisation with 300 hosts needed a class~B network of 65\,534) and filled the routing tables, so in 1993 they were replaced by \gls{cidr}, now specified in \gls{rfc}~4632. With \gls{cidr}, the prefix can have any length from 0 to 32 bits, written after a slash: \texttt{198.51.100.0/22} is the network whose first 22 bits are those of \texttt{198.51.100.0}. The classes survive only in old documentation and in a few \gls{api} names.
 
@@ -71,7 +71,7 @@ An address has two parts. The \emph{prefix} (or network part) names a network, a
 
 Figure~\ref{fig:ch2-prefix} shows the arithmetic that every router, firewall and allow-list performs. The \emph{mask} has ones in the prefix bits and zeros in the host bits; for \texttt{/22} it is \texttt{255.255.252.0}. An \texttt{AND} of the address and the mask gives the network address, the first address of the block. An \texttt{OR} of the network and the inverted mask gives the last address, the broadcast address of the block. A block of length $n$ holds $2^{32-n}$ addresses, and on an ordinary network the first and the last are not given to hosts, which leaves $2^{32-n}-2$. Two lengths are exceptions: a \texttt{/32} names a single host, and a \texttt{/31} is allowed on point-to-point links, where both addresses are usable (\gls{rfc}~3021).
 
-Listing~\ref{lst:ch2-cidr} does this arithmetic by hand. \texttt{describe} holds the address in an \texttt{int}. The mask is \texttt{-1 << (32 - length)}, all ones shifted left; the special case for length 0 is needed because Java takes the shift count modulo 32, so \texttt{-1 << 32} is \texttt{-1}, not 0. The method \texttt{contains} checks whether an address is inside a prefix by comparing the first bits of the two byte arrays, so it works for IPv4 and IPv6 alike; this is the check that Section~\ref{sec:ch2-security} builds on.
+Listing~\ref{lst:ch2-cidr} does this arithmetic by hand. \texttt{describe} holds the address in an \texttt{int}. The mask is \texttt{-1 << (32 - length)}, all ones shifted left. The special case for length 0 is needed because Java takes the shift count modulo 32, so \texttt{-1 << 32} is \texttt{-1}, not 0. The method \texttt{contains} checks whether an address is inside a prefix by comparing the first bits of the two byte arrays, so it works for IPv4 and IPv6 alike. This is the check that Section~\ref{sec:ch2-security} builds on.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{Prefix arithmetic by hand: mask, network, broadcast and membership}
@@ -195,7 +195,7 @@ The private ranges matter twice in this volume. A host with a private address re
 
 \subsection{128 Bits and Their Structure}
 
-IPv6, specified in \gls{rfc}~8200 (2017), widens the address to 128 bits. Its addressing architecture is in \gls{rfc}~4291. An address is written as eight groups of 16 bits in hexadecimal, separated by colons, and a prefix uses the same slash notation as IPv4. A global unicast address (the block \texttt{2000::/3}) usually has the three parts of Figure~\ref{fig:ch2-v6}: a routing prefix that a provider assigns to a site, often 48 bits long; a subnet identifier that the site chooses, which gives a site 65\,536 subnets; and a 64-bit interface identifier. Every ordinary IPv6 subnet is a \texttt{/64}, so a single subnet holds $2^{64}$ addresses, and nobody scans an IPv6 subnet address by address as one scans a \texttt{/24}.
+IPv6, specified in \gls{rfc}~8200 (2017), widens the address to 128 bits. Its addressing architecture is in \gls{rfc}~4291. An address is written as eight groups of 16 bits in hexadecimal, separated by colons, and a prefix uses the same slash notation as IPv4. A global unicast address (the block \texttt{2000::/3}) usually has the three parts of Figure~\ref{fig:ch2-v6}. The first is a routing prefix that a provider assigns to a site, often 48 bits long. The second is a subnet identifier that the site chooses, which gives a site 65\,536 subnets. The third is a 64-bit interface identifier. Every ordinary IPv6 subnet is a \texttt{/64}, so a single subnet holds $2^{64}$ addresses, and nobody scans an IPv6 subnet address by address as one scans a \texttt{/24}.
 
 \begin{figure}[H]
 \caption{The parts of the global unicast address 2001:db8:abcd:12::5}
@@ -257,7 +257,7 @@ The IPv4-mapped block deserves attention. A dual-stack server (Section~\ref{sec:
     \item with a port, the address goes in square brackets: \texttt{[2001:db8::1]:443} (Section~6).
 \end{itemize}
 
-Java does not produce this form. \texttt{Inet6Address.getHostAddress} prints all eight groups without leading zeros and never uses \texttt{::}. Listing~\ref{lst:ch2-v6text} implements the rules of \gls{rfc}~5952 next to Java's output. \texttt{rfc5952} first turns the 16 bytes into eight groups, then looks for the first longest run of at least two zero groups, then prints the groups in lower-case hexadecimal (which \texttt{Integer.toHexString} does without leading zeros) with \texttt{::} in place of the run. The last lines of \texttt{main} show two more behaviours of Java: an IPv4-mapped address becomes an \texttt{Inet4Address}, and a zone index after \texttt{\%} becomes a scope identifier.
+Java does not produce this form. \texttt{Inet6Address.getHostAddress} prints all eight groups without leading zeros and never uses \texttt{::}. Listing~\ref{lst:ch2-v6text} implements the rules of \gls{rfc}~5952 next to Java's output. \texttt{rfc5952} first turns the 16 bytes into eight groups, and then looks for the first longest run of at least two zero groups. After that, it prints the groups in lower-case hexadecimal (which \texttt{Integer.toHexString} does without leading zeros) with \texttt{::} in place of the run. The last lines of \texttt{main} show two more behaviours of Java: an IPv4-mapped address becomes an \texttt{Inet4Address}, and a zone index after \texttt{\%} becomes a scope identifier.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{Java's IPv6 text compared with the canonical form of RFC 5952}
@@ -372,7 +372,7 @@ The class \texttt{InetAddress} holds an address and, optionally, the host name i
 \end{tabular}
 \end{table}
 
-When the input must be an address, \texttt{ofLiteral} is the right choice: it never touches the network, and it rejects a name instead of resolving it. \texttt{getByName} is convenient but mixes two jobs, so a typing error in an address becomes a \gls{dns} query. Two other methods have hidden costs. \texttt{getHostName} on an address without a name performs a reverse lookup, which can take seconds and returns a name chosen by whoever controls the reverse zone of that address; never use it in a log line on a busy path, and never use its result for an access decision. \texttt{getHostAddress} only formats the bytes and is always safe.
+When the input must be an address, \texttt{ofLiteral} is the right choice: it never touches the network, and it rejects a name instead of resolving it. \texttt{getByName} is convenient but mixes two jobs, so a typing error in an address becomes a \gls{dns} query. Two other methods have hidden costs. \texttt{getHostName} on an address without a name performs a reverse lookup, which can take seconds and returns a name chosen by whoever controls the reverse zone of that address. Never use it in a log line on a busy path, and never use its result for an access decision. \texttt{getHostAddress} only formats the bytes and is always safe.
 
 \subsection{What the Predicates Say}
 
@@ -493,7 +493,7 @@ text               ofLiteral        ofPosixLiteral
 \end{minted}
 \end{listing}
 
-Most rows agree. \texttt{127.1} is two parts, and the last part fills the remaining three bytes; \texttt{2130706433} is the whole address as one decimal number. The row \texttt{0177.0.0.1} is the dangerous one: Java reads \texttt{177.0.0.1}, a public address, while the C library, and every tool built on it, reads \texttt{127.0.0.1}. Hexadecimal is rejected by Java and accepted by \gls{posix}. A short test run before this listing also showed that \texttt{getByName} parses literals exactly as \texttt{ofLiteral} does, and treats \texttt{0x7f.0.0.1} as a host name, which then fails to resolve.
+Most rows of Listing~\ref{lst:ch2-literals-output} agree. \texttt{127.1} is two parts, and the last part fills the remaining three bytes; \texttt{2130706433} is the whole address as one decimal number. The row \texttt{0177.0.0.1} is the dangerous one: Java reads \texttt{177.0.0.1}, a public address, while the C library, and every tool built on it, reads \texttt{127.0.0.1}. Hexadecimal is rejected by Java and accepted by \gls{posix}. A short test run before this listing also showed that \texttt{getByName} parses literals exactly as \texttt{ofLiteral} does, and treats \texttt{0x7f.0.0.1} as a host name, which then fails to resolve.
 
 Two parsers that disagree are a security problem whenever one program checks a value and another uses it. Section~\ref{sec:ch2-security} shows how this turns into request forgery and how to avoid it.
 
@@ -564,7 +564,7 @@ lo0    index 1  mtu 16384 loopback
 \end{minted}
 \end{listing}
 
-Listing~\ref{lst:ch2-if-output} keeps two of the nine interfaces that the run printed. \texttt{en0} is the Wi-Fi interface of this Mac: a private IPv4 address in a \texttt{/24} network behind a home router, a link-local IPv6 address, and two global IPv6 addresses, the stable one and a temporary one (\gls{rfc}~8981). \texttt{lo0} is the loopback interface, with index 1, an \gls{mtu} of 16\,384 bytes, the two loopback addresses and a link-local address of its own. The full run also listed \texttt{en8}, the Ethernet adapter of a USB dock, with the same four kinds of address, four tunnel interfaces \texttt{utun0} to \texttt{utun3} (used by the system and by \gls{vpn} software), and \texttt{awdl0} and \texttt{llw0}, which Apple uses for direct Wi-Fi links between devices. Each of these has only a link-local IPv6 address, so a server bound to the wildcard address is reachable on all of them. The same information is printed by \texttt{ifconfig} on macOS and by \texttt{ip address} on Linux.
+Listing~\ref{lst:ch2-if-output} keeps two of the nine interfaces that the run printed. \texttt{en0} is the Wi-Fi interface of this Mac. It has a private IPv4 address in a \texttt{/24} network behind a home router, a link-local IPv6 address, and two global IPv6 addresses, the stable one and a temporary one (\gls{rfc}~8981). \texttt{lo0} is the loopback interface, with index 1, an \gls{mtu} of 16\,384 bytes, the two loopback addresses and a link-local address of its own. The full run also listed \texttt{en8}, the Ethernet adapter of a USB dock, with the same four kinds of address. It also listed four tunnel interfaces \texttt{utun0} to \texttt{utun3} (used by the system and by \gls{vpn} software), and \texttt{awdl0} and \texttt{llw0}, which Apple uses for direct Wi-Fi links between devices. Each of these has only a link-local IPv6 address, so a server bound to the wildcard address is reachable on all of them. The same information is printed by \texttt{ifconfig} on macOS and by \texttt{ip address} on Linux.
 
 \section{Loopback, Wildcard and Dual Stack}
 \label{sec:ch2-bind}
@@ -573,7 +573,7 @@ Listing~\ref{lst:ch2-if-output} keeps two of the nine interfaces that the run pr
 
 A server chooses where it can be reached by the address it binds to. The loopback address (\texttt{127.0.0.1} or \texttt{::1}) accepts connections only from the same host. A specific interface address accepts connections that arrive at that address. The wildcard address (\texttt{0.0.0.0} or \texttt{::}) accepts connections on every interface, including interfaces added later, such as a \gls{vpn} tunnel. \texttt{new ServerSocket(port)} binds to the wildcard address; Chapter~\ref{sec:ch1-net} passed the loopback address explicitly to avoid that.
 
-On a system with IPv6, Java opens IPv6 sockets by default, even for IPv4 traffic. An IPv6 socket bound to \texttt{::} with the socket option \texttt{IPV6\_V6ONLY} off (\gls{rfc}~3493, \emph{Basic Socket Interface Extensions for IPv6}) is a \emph{dual-stack} socket: it accepts IPv6 clients and IPv4 clients, which it sees as IPv4-mapped addresses. A socket bound to an IPv4 address accepts only IPv4. Listing~\ref{lst:ch2-bind} tests both cases with a client from each family.
+On a system with IPv6, Java opens IPv6 sockets by default, even for IPv4 traffic. An IPv6 socket bound to \texttt{::} with the socket option \texttt{IPV6\_V6ONLY} off (\gls{rfc}~3493, \emph{Basic Socket Interface Extensions for IPv6}) is a \emph{dual-stack} socket. It accepts IPv6 clients and IPv4 clients, which it sees as IPv4-mapped addresses. A socket bound to an IPv4 address accepts only IPv4. Listing~\ref{lst:ch2-bind} tests both cases with a client from each family.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{Which clients reach a server bound to the wildcard or to the IPv4 loopback}
@@ -667,7 +667,7 @@ The order matters, because two common constructors use only the \emph{first} add
 
 \subsection{From a Name to an Address}
 
-Figure~\ref{fig:ch2-resolve} shows what \texttt{InetAddress.getAllByName} does with its argument. A literal is parsed and returned with no lookup. A name goes first to the cache of the \gls{jvm}. On a miss, the \gls{jvm} asks a resolver: the built-in one, which calls the operating system (on macOS and Linux, the C function \texttt{getaddrinfo}, which reads the hosts file and queries \gls{dns} as the system is configured), or a resolver installed through the \gls{spi} of Section~\ref{sec:ch2-spi}. The answer, an address list or a failure, is stored in the cache.
+Figure~\ref{fig:ch2-resolve} shows what \texttt{InetAddress.getAllByName} does with its argument. A literal is parsed and returned with no lookup. A name goes first to the cache of the \gls{jvm}. On a miss, the \gls{jvm} asks a resolver. The built-in one calls the operating system: on macOS and Linux, the C function \texttt{getaddrinfo}, which reads the hosts file and queries \gls{dns} as the system is configured. A program can also install a resolver of its own through the \gls{spi} of Section~\ref{sec:ch2-spi}. The answer, an address list or a failure, is stored in the cache.
 
 \begin{figure}[H]
 \caption{How InetAddress turns a name into addresses}
@@ -700,9 +700,9 @@ Table~\ref{tab:ch2-cache} lists the three properties of the cache. They are \emp
 \begin{tabular}{>{\raggedright\arraybackslash}p{6.1cm}>{\raggedright\arraybackslash}p{1.5cm}>{\raggedright\arraybackslash}p{5.7cm}}
 \hline
 \textbf{Property} & \textbf{Default} & \textbf{Meaning} \\ \hline\hline
-\texttt{networkaddress.cache.ttl} & 30 s & Seconds to keep a successful lookup; implementation-specific default; \texttt{0} means no caching, \texttt{-1} forever \\ \hline
+\texttt{networkaddress.cache.ttl} & 30 s & Seconds to keep a successful lookup; implementation-specific default; \texttt{0} means no caching, \texttt{-1} for ever \\ \hline
 \texttt{networkaddress.cache.negative.ttl} & 10 s & Seconds to keep a failed lookup; set in \texttt{java.security} \\ \hline
-\texttt{networkaddress.cache.stale.ttl} & 0 (off) & Java~22. Seconds to keep using an expired entry when a new lookup fails; the normal \gls{ttl} then acts as the refresh interval \\ \hline
+\texttt{networkaddress.cache.stale.ttl} & 0 (off) & Java~21. Seconds to keep using an expired entry when a new lookup fails; the normal \gls{ttl} then acts as the refresh interval \\ \hline
 \end{tabular}
 \end{table}
 
@@ -711,7 +711,7 @@ To see the cache, the program must count the lookups that reach the resolver, an
 \subsection{The Resolver SPI}
 \label{sec:ch2-spi}
 
-Since Java~18 (\gls{jep}~418, \emph{Internet-Address Resolution SPI}), a program can replace the built-in resolver. It provides a subclass of \texttt{java.net.spi.InetAddressResolverProvider}, registered with the standard \texttt{ServiceLoader} mechanism. When \texttt{InetAddress} is used for the first time, the \gls{jvm} loads the first provider it finds with the system class loader; its \texttt{get} method receives a \texttt{Configuration} that gives access to the built-in resolver, and returns an \texttt{InetAddressResolver} with two methods, \texttt{lookupByName} and \texttt{lookupByAddress}. The lookup policy passed to \texttt{lookupByName} says which families the caller wants.
+Since Java~18 (\gls{jep}~418, \emph{Internet-Address Resolution SPI}), a program can replace the built-in resolver. It provides a subclass of \texttt{java.net.spi.InetAddressResolverProvider}, registered with the standard \texttt{ServiceLoader} mechanism. When \texttt{InetAddress} is used for the first time, the \gls{jvm} loads the first provider it finds with the system class loader. Its \texttt{get} method receives a \texttt{Configuration} that gives access to the built-in resolver, and returns an \texttt{InetAddressResolver} with two methods, \texttt{lookupByName} and \texttt{lookupByAddress}. The lookup policy passed to \texttt{lookupByName} says which families the caller wants.
 
 Uses of the \gls{spi} include tests that need fixed answers without editing the hosts file, clients that resolve names over an encrypted channel, and service discovery. Listing~\ref{lst:ch2-provider} is a test resolver. It answers names that end in \texttt{.test}, a top-level domain reserved for testing by \gls{rfc}~2606, from a fixed map, and passes all other names to the built-in resolver. It counts its lookups in \texttt{LOOKUPS}. The name \texttt{rebind.test} answers a public address and the loopback address in turn; Section~\ref{sec:ch2-security} uses it to show \gls{dns} rebinding. Listing~\ref{lst:ch2-services} is the registration file, which goes on the class path.
 
@@ -854,7 +854,7 @@ resolver calls: 4
 
 With a \gls{ttl} of 30 seconds, Listing~\ref{lst:ch2-cache-output} shows two calls: one for \texttt{echo.test} and one for \texttt{missing.test}, each served from the cache afterwards. With a \gls{ttl} of 0, every lookup of \texttt{echo.test} reaches the resolver, but \texttt{missing.test} is still asked only once, because the negative \gls{ttl} of 10 seconds is separate.
 
-The choice of \gls{ttl} is a trade-off. A long \gls{ttl}, or caching forever, saves lookups and makes \gls{dns} rebinding harder, but a long-lived server then keeps connecting to an old address after a service moves, a common surprise with cloud load balancers whose addresses change. A short \gls{ttl} follows changes but sends more queries. The stale \gls{ttl} added in Java~22 combines the two: entries are refreshed at the normal interval, but an old answer keeps working while the \gls{dns} is down.
+The choice of \gls{ttl} is a trade-off. A long \gls{ttl}, or caching for ever, saves lookups and makes \gls{dns} rebinding harder, but a long-lived server then keeps connecting to an old address after a service moves. This is a common surprise with cloud load balancers whose addresses change. A short \gls{ttl} follows changes but sends more queries. The stale \gls{ttl} added in Java~21 combines the two: entries are refreshed at the normal interval, but an old answer keeps working while the \gls{dns} is down.
 
 \section{Ports}
 \label{sec:ch2-ports}
@@ -890,9 +890,9 @@ Table~\ref{tab:ch2-ports} lists the registered ports of the protocols of Volume~
 
 \subsection{Ephemeral Ports}
 
-When a client connects without binding, or a server binds to port 0, the operating system chooses a free port from its \emph{ephemeral} range. The range depends on the system. macOS uses the dynamic range of \gls{rfc}~6335, 49\,152 to 65\,535, which gives about 16\,000 ports; Linux uses 32\,768 to 60\,999 by default (the setting \texttt{net.ipv4.ip\_local\_port\_range}), about 28\,000 ports. A client can have that many connections at once to the same server address and port, since every connection needs its own 4-tuple; Chapter~\ref{sec:ch7-scale} runs into this limit.
+When a client connects without binding, or a server binds to port 0, the operating system chooses a free port from its \emph{ephemeral} range. The range depends on the system. macOS uses the dynamic range of \gls{rfc}~6335, 49\,152 to 65\,535, which gives about 16\,000 ports; Linux uses 32\,768 to 60\,999 by default (the setting \texttt{net.ipv4.ip\_local\_port\_range}), about 28\,000 ports. A client can have that many connections at the same time to the same server address and port, since every connection needs its own 4-tuple (Section~\ref{sec:ch1-sockets}); Chapter~\ref{sec:ch7-scale} runs into this limit.
 
-The low ports are \emph{privileged} on Unix systems: binding to a port below 1024 needs root. Linux lets the administrator move this limit (\texttt{net.ipv4.ip\_unprivileged\_port\_start}, default 1024) or give a program the capability \texttt{CAP\_NET\_BIND\_SERVICE} instead of root. macOS relaxed the rule in version 10.14: according to Apple engineers in the developer forums, since then any user can bind a low port on the wildcard address, but binding one on a specific address still needs root. Apple does not document this anywhere else, so Listing~\ref{lst:ch2-ports} tests it, after printing the ephemeral range of this Mac.
+The low ports are \emph{privileged} on Unix systems: binding to a port below 1024 needs root. Linux lets the administrator move this limit (\texttt{net.ipv4.ip\_unprivileged\_port\_start}, default 1024) or give a program the capability \texttt{CAP\_NET\_BIND\_SERVICE} instead of root. macOS relaxed the rule in version 10.14. According to Apple engineers in the developer forums, any user can now bind a low port on the wildcard address, but binding one on a specific address still needs root. Apple does not document this anywhere else, so Listing~\ref{lst:ch2-ports} tests it, after printing the ephemeral range of this Mac.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{The ports that the system picks, and binding a low port}
@@ -943,11 +943,11 @@ port 80 on wildcard: bound
 \end{minted}
 \end{listing}
 
-Listing~\ref{lst:ch2-ports-output} confirms the behaviour: as an ordinary user, port 80 was refused on \texttt{127.0.0.1} and accepted on the wildcard address. It also shows that the five ports came out in sequence. A predictable port helps an attacker who is not on the path and tries to inject packets into a connection, because the attacker must guess the whole 4-tuple; \gls{rfc}~6056 (\emph{Recommendations for Transport-Protocol Port Randomization}) recommends choosing ephemeral ports so that they are hard to guess. For the security of the protocols of Volume~3, a port number proves nothing: a privileged port no longer shows that a trusted program is listening, and an unprivileged port can host anything. Authentication comes from cryptography, as in Chapter~\ref{sec:ch12-sec} and in \vthree{mtls}.
+Listing~\ref{lst:ch2-ports-output} confirms the behaviour: as an ordinary user, port 80 was refused on \texttt{127.0.0.1} and accepted on the wildcard address. It also shows that the five ports came out in sequence. A predictable port helps an attacker who is not on the path and tries to inject packets into a connection, because the attacker must guess the whole 4-tuple. \gls{rfc}~6056 (\emph{Recommendations for Transport-Protocol Port Randomization}) recommends choosing ephemeral ports so that they are hard to guess. For the security of the protocols of Volume~3, a port number proves nothing: a privileged port no longer shows that a trusted program is listening, and an unprivileged port can host anything. Authentication comes from cryptography, as in Chapter~\ref{sec:ch12-sec} and in \vthree{mtls}.
 
 \subsection{Socket Addresses}
 
-The class \texttt{InetSocketAddress} joins an address and a port. Its constructor with a host name resolves the name at once, and \texttt{isUnresolved} tells whether that failed. The factory \texttt{createUnresolved} keeps the name without resolving it, which is what a client wants when a proxy must do the resolution, so that the client neither leaks the name to its local \gls{dns} nor depends on it. \texttt{getHostString} returns the name or the literal without a lookup, while \texttt{getHostName} may trigger a reverse lookup, with the costs described in Section~\ref{sec:ch2-java}.
+The class \texttt{InetSocketAddress} joins an address and a port. Its constructor with a host name resolves the name at once, and \texttt{isUnresolved} tells whether that failed. The factory \texttt{createUnresolved} keeps the name without resolving it, which is what a client wants when a proxy must do the resolution. The client then neither leaks the name to its local \gls{dns} nor depends on it. \texttt{getHostString} returns the name or the literal without a lookup, while \texttt{getHostName} may trigger a reverse lookup, with the costs described in Section~\ref{sec:ch2-java}.
 
 \section{Network Address Translation}
 \label{sec:ch2-nat}
@@ -980,7 +980,7 @@ Address translation has five consequences for the programs of this volume.
 \begin{itemize}
     \item \textbf{The server sees the translator.} \texttt{getRemoteSocketAddress} returns the outside address and port of the router, not the client's. With a \gls{cgn}, one address stands for many unrelated users, so blocking or rate-limiting by address hits innocent users, and an allow-list entry admits strangers.
     \item \textbf{The client cannot be reached.} Nothing can connect to a host behind a translator unless it has opened the connection itself. This is why every protocol of Volume~3 has the client connect to the server, and why FTP, whose classic active mode has the server connect back to the client, needs its passive mode (\vthree{ftp}).
-    \item \textbf{Entries expire.} The router forgets an entry after a period of silence. \gls{rfc}~5382 (\emph{NAT Behavioral Requirements for TCP}) requires at least 2 hours and 4 minutes for an established connection (REQ-5), but real devices often use less: an Amazon \gls{vpc} \gls{nat} gateway, for example, drops a connection after 350 seconds of silence and answers the next packet with a reset. An idle connection then dies without either end knowing. Chapter~\ref{sec:ch3-tcp} shows how keep-alive probes prevent this, and Chapter~\ref{sec:ch6-cs} how connection pools must expire idle connections before the network does.
+    \item \textbf{Entries expire.} The router forgets an entry after a period of silence. \gls{rfc}~5382 (\emph{NAT Behavioral Requirements for TCP}) requires at least 2 hours and 4 minutes for an established connection (REQ-5), but real devices often use less. An Amazon \gls{vpc} \gls{nat} gateway, for example, drops a connection after 350 seconds of silence and answers the next packet with a reset. An idle connection then dies without either end knowing. Chapter~\ref{sec:ch3-tcp} shows how keep-alive probes prevent this, and Chapter~\ref{sec:ch6-cs} how connection pools must expire idle connections before the network does.
     \item \textbf{Addresses inside the payload break.} A protocol that writes an address or port into its messages, as FTP does, sends a private address that the other side cannot use.
     \item \textbf{Ports run out.} One outside address offers about 64\,000 ports per destination, shared by every host behind it.
 \end{itemize}
@@ -992,7 +992,7 @@ IPv6 has enough addresses to make translation unnecessary, but a stateful firewa
 
 \subsection{What an Address Proves}
 
-A server learns the address of a client from the packets it receives. Chapter~\ref{sec:ch3-tcp} shows that the \gls{tcp} handshake makes it hard for an attacker who is not on the path to forge a whole connection from another address, but that is all an address proves: that the replies of the server reached someone at that address. It does not identify a person or a program. Behind a \gls{nat} or a \gls{cgn}, many users share one address; behind a proxy or a \gls{vpn}, the address belongs to the proxy; IPv6 temporary addresses change daily; and the reverse \gls{dns} name of an address is chosen by whoever controls that address block. An address-based allow-list is a useful extra layer that reduces exposure, not authentication. Network protocols authenticate with keys: a hand-built channel in Chapter~\ref{sec:ch12-sec}, \gls{tls} in \vthree{tls}, and client certificates in \vthree{mtls}.
+A server learns the address of a client from the packets it receives. Chapter~\ref{sec:ch3-tcp} shows that the \gls{tcp} handshake makes it hard for an attacker who is not on the path to forge a whole connection from another address. That is all an address proves: the replies of the server reached someone at that address. It does not identify a person or a program. Behind a \gls{nat} or a \gls{cgn}, many users share one address. Behind a proxy or a \gls{vpn}, the address belongs to the proxy. IPv6 temporary addresses change daily. And the reverse \gls{dns} name of an address is chosen by whoever controls that address block. An address-based allow-list is a useful extra layer that reduces exposure, not authentication. Network protocols authenticate with keys: a hand-built channel in Chapter~\ref{sec:ch12-sec}, \gls{tls} in \vthree{tls}, and client certificates in \vthree{mtls}.
 
 \subsection{Server-Side Request Forgery}
 
@@ -1108,11 +1108,11 @@ rebind.test: checked 203.0.113.12, a second lookup gives 127.0.0.1
 
 Listing~\ref{lst:ch2-safe-output} shows each rule at work. The decimal form \texttt{2130706433} is caught because the check runs on the parsed address. The last line shows the rebinding: the check saw a public address, and a second lookup, as \texttt{new Socket("rebind.test", port)} would make, gives the loopback address. Connecting to the returned \texttt{InetAddress} avoids it.
 
-The line for \texttt{0177.0.0.1} needs a closer look. Java reads it as the public address \texttt{177.0.0.1} and allows it, which is correct as long as Java makes the connection. If the program passes the original text to another component, such as a command-line tool, a proxy written in C or a library that uses \texttt{inet\_addr}, that component reads \texttt{127.0.0.1} (Section~\ref{sec:ch2-parsers}). Two rules close this gap: pass on the checked address in its canonical form, never the user's text, and reject IPv4 literals whose canonical form differs from the text, which catches octal, hexadecimal and shortened forms. The same applies to the other layers that a real request crosses, such as \gls{http} redirects, which must be checked again (\vthree{http}). The OWASP \gls{ssrf} prevention cheat sheet in Further Reading lists more cases.
+The line for \texttt{0177.0.0.1} needs a closer look. Java reads it as the public address \texttt{177.0.0.1} and allows it, which is correct as long as Java makes the connection. If the program passes the original text to another component, such as a command-line tool, a proxy written in C or a library that uses \texttt{inet\_addr}, that component reads \texttt{127.0.0.1} (Section~\ref{sec:ch2-parsers}). Two rules close this gap. Pass on the checked address in its canonical form, never the user's text. And reject IPv4 literals whose canonical form differs from the text, which catches octal, hexadecimal and shortened forms. The same applies to the other layers that a real request crosses, such as \gls{http} redirects, which must be checked again (\vthree{http}). The OWASP \gls{ssrf} prevention cheat sheet in Further Reading lists more cases.
 
 \subsection{Addresses in Logs, with Bouncy Castle}
 
-Servers log client addresses for debugging and for abuse detection. Under data-protection law such as the EU General Data Protection Regulation, an address that can be linked to a person is personal data, and logs are often kept longer and shared more widely than the systems they describe. A common answer is to keep only a \emph{pseudonym}: a value that is the same for the same client, so that abuse can still be counted and correlated, but that cannot be turned back into the address without a secret.
+Servers log client addresses for debugging and for abuse detection. Under data-protection law such as the EU General Data Protection Regulation, an address that can be linked to a person is personal data. Logs are often kept longer and shared more widely than the systems they describe. A common answer is to keep only a \emph{pseudonym}. This value is the same for the same client, so that abuse can still be counted and correlated. But it cannot be turned back into the address without a secret.
 
 A plain hash is not enough. There are only $2^{32}$ IPv4 addresses, so an attacker can hash all of them in minutes and reverse any hash. A keyed hash, computed with \gls{hmac}, can be reversed only with the key. Listing~\ref{lst:ch2-pseudo} builds the pseudonyms with the lightweight \gls{api} of \gls{bc} (\texttt{bcprov}), which uses the classes directly, without a provider. It first checks its \gls{hmac}-SHA-256 against test case~2 of \gls{rfc}~4231. It then shortens each address to its network, \texttt{/24} for IPv4 and \texttt{/48} for IPv6, before the \gls{hmac}, which removes the host part entirely, and keeps 64 bits of the result.
 
@@ -1195,7 +1195,7 @@ Listing~\ref{lst:ch2-pseudo-output} shows the properties that a log needs. The t
     \item \textbf{Compare bytes, print canonical text.} Compare addresses with \texttt{equals} or as byte arrays, and write IPv6 in the \gls{rfc}~5952 form in logs and configuration.
     \item \textbf{Bind narrowly.} Use the loopback address for local services and a chosen address in production; remember that the wildcard includes \gls{vpn} and future interfaces, and that a dual-stack socket accepts both families.
     \item \textbf{Try every address.} For clients that must be reliable, iterate over \texttt{getAllByName} with a short connect timeout instead of relying on the first address.
-    \item \textbf{Choose the cache \gls{ttl} on purpose.} Keep the default 30 seconds or set it explicitly; consider \texttt{networkaddress.cache.stale.ttl} for resilience. Never cache forever in a service whose peers move.
+    \item \textbf{Choose the cache \gls{ttl} on purpose.} Keep the default 30 seconds or set it explicitly; consider \texttt{networkaddress.cache.stale.ttl} for resilience. Never cache for ever in a service whose peers move.
     \item \textbf{Treat addresses as untrusted input.} Resolve once, check every address against your own list of ranges, and connect to the checked address. Do not authenticate by address.
     \item \textbf{Expect address translation.} Send traffic or keep-alive probes more often than the shortest idle timeout on the path, and expire pooled connections before the network does.
     \item \textbf{Pseudonymise addresses in logs.} Truncate, then apply a keyed \gls{hmac}; rotate the key.
@@ -1254,4 +1254,4 @@ Listing~\ref{lst:ch2-pseudo-output} shows the properties that a log needs. The t
     \item Write a client that connects to the first address of \texttt{getAllByName} that answers within 250 milliseconds, and test it with a \texttt{.test} name whose first address is a documentation address that never answers.
     \item Add to \texttt{SafeTarget} a rule that rejects IPv4 literals whose canonical form differs from the input, and test it with \texttt{0177.0.0.1}, \texttt{127.1} and \texttt{0x7f.0.0.1}.
 \end{itemize}
-All links were checked when this chapter was written. The macOS rule for low ports comes from Apple engineers' answers in the Apple Developer Forums, not from Apple documentation, and was confirmed by the run in Listing~\ref{lst:ch2-ports-output}.
+The macOS rule for low ports comes from Apple engineers' answers in the Apple Developer Forums, not from Apple documentation, and was confirmed by the run in Listing~\ref{lst:ch2-ports-output}.

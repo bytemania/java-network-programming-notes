@@ -181,7 +181,7 @@ max-min fair         [1.0, 2.0, 4.5, 4.5]   sum 12.0  index 1.00
 \end{minted}
 \end{listing}
 
-The method \texttt{maxMin} starts with the smallest wish. It divides what is left by the number of clients that are still waiting:
+The fair shares are in Listing~\ref{lst:ch8-shares-output}. The method \texttt{maxMin} finds them. It starts with the smallest wish, and divides what is left by the number of clients that are still waiting:
 \begin{enumerate}
     \item A: $12 / 4 = 3$, but A wants only 1. It gets \textbf{1}, and 11 are left.
     \item B: $11 / 3 = 3.67$, but B wants only 2. It gets \textbf{2}, and 9 are left.
@@ -397,7 +397,7 @@ Adding and taking need the same short time, no matter how many clients there are
 
 \subsection{Measured}
 
-In Listing~\ref{lst:ch8-onegreedy}, one client sends 500 requests at once. Immediately after that, nine polite clients send one request each. The program uses \texttt{FairQueue} in both cases. For ``one line for all'', it simply gives all clients the same name.
+In Listing~\ref{lst:ch8-onegreedy}, one client sends 500 requests in one go. Immediately after that, nine polite clients send one request each. The program uses \texttt{FairQueue} in both cases. For ``one line for all'', it simply gives all clients the same name.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{One greedy client and nine polite ones}
@@ -469,7 +469,7 @@ a line has 100 places
 \end{minted}
 \end{listing}
 
-Figure~\ref{fig:ch8-wait} shows the result. With one line, the polite clients waited for all 500 requests of the greedy one. With a line for each client, all nine were served in the first round.
+Listing~\ref{lst:ch8-onegreedy-output} has the numbers, and Figure~\ref{fig:ch8-wait} draws them. With one line, the polite clients waited for all 500 requests of the greedy one. With a line for each client, all nine were served in the first round.
 
 \begin{figure}[H]
 \caption{The same 509 requests, with one line and with a line for each client (measured)}
@@ -646,7 +646,7 @@ C has weight 2          A 25.0 %  B 25.0 %  C 50.0 %
 \end{minted}
 \end{listing}
 
-Figure~\ref{fig:ch8-sizes} shows the shares. Counted by messages, client A gets 71\,\% of the line. Counted by bytes, each client gets a third.
+Figure~\ref{fig:ch8-sizes} shows the shares of Listing~\ref{lst:ch8-deficit-output}. Counted by messages, client A gets 71\,\% of the line. Counted by bytes, each client gets a third.
 
 \begin{figure}[H]
 \caption{Shares of the bytes sent, with messages of 1500 (A), 500 (B) and 100 bytes (C)}
@@ -726,7 +726,7 @@ There is a second way, a \textbf{strict priority}: serve the important clients f
   \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (8.36,-0.85) {P};
   \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=blue!20] at (8.98,-0.85) {P};
   \node[draw,minimum width=0.6cm,minimum height=0.45cm,inner sep=0pt,fill=green!30] at (9.60,-0.85) {F};
-  \node[anchor=west,text=red!70!black] at (10.1,0) {F waits forever};
+  \node[anchor=west,text=red!70!black] at (10.1,0) {F waits for ever};
   \node[anchor=west,text=green!40!black] at (10.1,-0.85) {F gets a quarter};
   \draw[->] (0,-1.4) -- (10,-1.4) node[below left] {time};
 \end{tikzpicture}
@@ -951,7 +951,7 @@ read until empty     median 3.79 ms, slowest 239.45 ms
 \end{minted}
 \end{listing}
 
-With one read per turn, the slowest of the 100 answers needed less than 3~ms. With ``read until empty'', the slowest needed 239~ms, almost a hundred times as long. How long the polite client waits is pure chance: it must hope that the socket of the greedy one is empty for a moment. In three other runs, the slowest answer needed 393 and 652~ms, and once there was no answer within three seconds.
+With one read per turn (Listing~\ref{lst:ch8-turnlooptest-output}), the slowest of the 100 answers needed less than 3~ms. With ``read until empty'', the slowest needed 239~ms, almost a hundred times as long. How long the polite client waits is pure chance: it must hope that the socket of the greedy one is empty for a moment. In three other runs, the slowest answer needed 393 and 652~ms, and once there was no answer within three seconds.
 
 The rule holds for everything that a loop does for one connection: \textbf{limit each turn}. Limit the bytes read, the messages handled and the bytes written. Chapter~\ref{sec:ch5-nio} followed this rule without a measurement. Here is the reason.
 
@@ -1250,7 +1250,7 @@ no limit       3709.6 MB/s       1.0 MB/s
 \end{minted}
 \end{listing}
 
-The method \texttt{receive} is the whole trick. After each \texttt{read}, it takes as many tokens as bytes have arrived. If there were not enough, it sleeps until the debt is paid. The greedy client falls from 3700 to 2~MB per second. The polite one stays below the limit and notices nothing.
+The method \texttt{receive} is the whole trick. After each \texttt{read}, it takes as many tokens as bytes have arrived. If there were not enough, it sleeps until the debt is paid. The greedy client falls from 3700 to 2~MB per second (Listing~\ref{lst:ch8-throttle-output}). The polite one stays below the limit and notices nothing.
 
 \subsection{Fixed Limit or Fair Share?}
 
@@ -1300,7 +1300,7 @@ Figure~\ref{fig:ch8-lock} shows why. A waiting thread is asleep, and waking it u
 \end{tikzpicture}
 \end{figure}
 
-Listing~\ref{lst:ch8-lockturns} measures both. Eight threads take the lock again and again, and hold it for about a microsecond.
+Listing~\ref{lst:ch8-lockturns} measures both. Eight threads take the lock again and again, and hold it for about a microsecond. The result is Listing~\ref{lst:ch8-lockturns-output}.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{A fair and an unfair lock}
@@ -1511,7 +1511,7 @@ client A opens four connections, client B one
 \end{minted}
 \end{listing}
 
-Figure~\ref{fig:ch8-aimd} shows the first case. The grey area is the difference between A and B. It becomes smaller with every tooth, until both lines are the same.
+Figure~\ref{fig:ch8-aimd} shows the first case of Listing~\ref{lst:ch8-tcpshares-output}. The grey area is the difference between A and B. It becomes smaller with every tooth, until both lines are the same.
 
 \begin{figure}[H]
 \caption{Two connections on one line: the difference (grey) is halved with every loss (simulated)}
@@ -1561,7 +1561,7 @@ Why does it shrink? Table~\ref{tab:ch8-aimd} follows the first losses.
 
 So the difference is 89, then 44.5, then about 22, and so on. After five losses it is less than 3. Nobody had to calculate a fair share, and A and B never heard of each other.
 
-There is a second way to draw the same thing, and it is the usual one in books. In Figure~\ref{fig:ch8-phase}, a point shows both speeds at once: A to the right, and B upwards. On the green line both are equal. On the red line the sum is 100, and the line is full. The best place is where the two cross.
+There is a second way to draw the same thing, and it is the usual one in books. In Figure~\ref{fig:ch8-phase}, a point shows both speeds together: A to the right, and B upwards. On the green line both are equal. On the red line the sum is 100, and the line is full. The best place is where the two cross.
 
 \begin{figure}[H]
 \caption{The same two connections: every point shows the speed of A and of B (simulated)}
@@ -1604,7 +1604,7 @@ Follow the arrows from the start at the bottom right:
 Other rules also look reasonable. Why not go down in the same way as up? Figure~\ref{fig:ch8-rules} compares three rules in the same kind of drawing.
 
 \begin{itemize}
-    \item \textbf{Add and subtract.} Both change by the same amount in both directions. The difference always stays the same, and A keeps its lead forever.
+    \item \textbf{Add and subtract.} Both change by the same amount in both directions. The difference always stays the same, and A keeps its lead for ever.
     \item \textbf{Multiply and divide.} If A has five times as much as B, then it still has five times as much after both are doubled or halved. The ratio always stays the same.
     \item \textbf{Add and divide.} Going up keeps the difference, and going down halves it. Only this mixture leads to the fair line.
 \end{itemize}
@@ -1934,7 +1934,7 @@ PER_CLIENT           233/s            80/s      12 ms
 \end{minted}
 \end{listing}
 
-The server answered between 620 and 650 requests per second in all three cases. Figure~\ref{fig:ch8-result} shows who got them.
+The server answered between 620 and 650 requests per second in all three cases (Listing~\ref{lst:ch8-fairservertest-output}). Figure~\ref{fig:ch8-result} shows who got them.
 
 \begin{figure}[H]
 \caption{One greedy client with 20 connections and five polite clients with one each (measured)}
@@ -2112,7 +2112,7 @@ public class ClientKey {
 \end{minted}
 \end{listing}
 
-The first two lines are the same client: Java turns an \gls{ip} version~4 address in version~6 form back into version~4 by itself. Lines three and four are two addresses of the same network, so they share a line.
+The first two lines of Listing~\ref{lst:ch8-clientkey-output} are the same client: Java turns an \gls{ip} version~4 address in version~6 form back into version~4 by itself. Lines three and four are two addresses of the same network, so they share a line.
 
 The opposite mistake is also possible. Behind the \gls{nat} of a company or a mobile provider, thousands of honest people share one address. A hard limit per address locks all of them out as soon as one misbehaves. For them, the next idea is better than refusing.
 
@@ -2290,7 +2290,7 @@ a minute later      false
 \end{minted}
 \end{listing}
 
-With 20~bits, the client works for 123~ms, and the server for less than 0.1~ms. The last three lines show that an answer cannot be passed on: it is valid only for this connection and this minute. A real server also accepts the minute before, because a client may ask at the end of a minute and answer at the beginning of the next.
+Listing~\ref{lst:ch8-puzzledemo} tries the puzzle, and Listing~\ref{lst:ch8-puzzledemo-output} shows who pays. With 20~bits, the client works for 123~ms, and the server for less than 0.1~ms. The last three lines show that an answer cannot be passed on: it is valid only for this connection and this minute. A real server also accepts the minute before, because a client may ask at the end of a minute and answer at the beginning of the next.
 
 A puzzle has limits that should be known before it is used:
 \begin{itemize}
@@ -2397,11 +2397,11 @@ A limit for all clients together remains necessary in any case. A thousand clien
 
 \begin{itemize}
     \item Give \texttt{FairQueue} weights: a client with weight 3 may take three requests in each turn.
-    \item Let one polite client of \texttt{FairServerTest} open four requests at once. How many answers does it get, and who loses them?
+    \item Let one polite client of \texttt{FairServerTest} open four requests at the same time. How many answers does it get, and who loses them?
     \item Let the greedy client of \texttt{FairServerTest} use 20 names instead of one. Which of the three designs still helps?
     \item Change \texttt{TurnLoop} to buffers of 1~KiB and of 1~MiB. How do the slowest answer and the throughput of the greedy client change?
     \item Give each client of \texttt{FairServer} a token bucket for bytes.
     \item In \texttt{TcpShares}, start with 70 and 20, and subtract 10 instead of halving. Which panel of Figure~\ref{fig:ch8-rules} do you get?
 \end{itemize}
 
-All links were checked when this chapter was written. The video and the course were found and listed, but not watched. Nothing in this chapter was run on Linux.
+The video and the course were found and listed, but not watched. Nothing in this chapter was run on Linux.

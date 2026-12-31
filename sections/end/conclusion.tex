@@ -6,7 +6,7 @@
 \section*{What We Built}
 This volume began with one line of text that travelled from a client to a server and back. It ends with a file that travels through a channel that nobody else can read or change. In between, the same small programs grew step by step:
 \begin{itemize}
-    \item Chapters~\ref{sec:ch1-net} to~\ref{sec:ch3-tcp} opened, used and closed a connection, and looked at every packet of it.
+    \item Chapters~\ref{sec:ch1-net} to~\ref{sec:ch3-tcp} opened, used and closed a connection, and took its segments apart byte by byte.
     \item Chapters~\ref{sec:ch4-buffers} and~\ref{sec:ch5-nio} turned a stream of bytes into messages, first with one thread for each connection and then with one thread for all of them.
     \item Chapters~\ref{sec:ch6-cs} to~\ref{sec:ch8-fair} made a server out of it: with pools, with limits, for many clients, and fair to each of them.
     \item Chapters~\ref{sec:ch9-debug} to~\ref{sec:ch11-rel} asked what happens when something goes wrong: how to find the reason, how to talk to programs in other languages, and how to ask twice without paying twice.

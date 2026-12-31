@@ -11,7 +11,7 @@
   dgray/.style={dbox,fill=gray!15},
 }
 
-You send a postcard. Everybody who carries it can read it, can write something else on it, or can throw it away. You will not notice. All programs of this book have sent postcards until now.
+You send a postcard. Everybody who carries it can read it, can write something else on it, or can throw it away. You will not notice. All programs of this volume have sent postcards until now.
 
 In this last chapter we put the message into an envelope that nobody else can open, and whose seal breaks when somebody touches it. We build it by hand, one small piece after the other, and attack each piece. In the end, a tea shop and its customer Anna talk through a \emph{secure channel}, and they send a file through it.
 
@@ -170,7 +170,7 @@ padded
 \end{minted}
 \end{listing}
 
-In the first part, each length belongs to one page. The listener reads nothing, and knows everything. ``Sleep well'' may tell more than the customer wants. The cure is in the method \texttt{page}: it fills each text with zeros, up to the next multiple of 256~bytes. Now all frames have the same length, as Figure~\ref{fig:ch12-lengths} shows.
+In the first part of Listing~\ref{lst:ch12-lengthleak-output}, each length belongs to one page. The listener reads nothing, and knows everything. ``Sleep well'' may tell more than the customer wants. The cure is in the method \texttt{page}: it fills each text with zeros, up to the next multiple of 256~bytes. Now all frames have the same length, as Figure~\ref{fig:ch12-lengths} shows.
 
 \begin{figure}[H]
 \caption{Bytes on the wire for each page (measured)}
@@ -295,7 +295,7 @@ bert: quick no   0.0 ms, slow no  21.9 ms
 \end{minted}
 \end{listing}
 
-The method \texttt{login} is quick when it does not know the user, because it has nothing to compare. So an attacker can try a million names, and learns which ones have an account. The method \texttt{loginSameTime} calculates the hash in both cases. Figure~\ref{fig:ch12-timing} compares the two.
+The method \texttt{login} is quick when it does not know the user, because it has nothing to compare. So an attacker can try a million names, and learns which ones have an account. The method \texttt{loginSameTime} calculates the hash in both cases. Figure~\ref{fig:ch12-timing} compares the two with the times of Listing~\ref{lst:ch12-timingleak-output}.
 
 \begin{figure}[H]
 \caption{The time until the answer ``no'' (measured)}
@@ -592,7 +592,7 @@ an alarm after 1 second: the customer is served after 885 ms
 \end{minted}
 \end{listing}
 
-Without the alarm, twenty connections that send almost nothing close the shop. With it, the attackers are out after one second, and the customer is served. The attacker can come back, of course. So each address or each customer also needs its own limit; Section~\ref{sec:ch8-server} builds it.
+Without the alarm, twenty connections that send almost nothing close the shop (Listing~\ref{lst:ch12-slowattack-output}). With it, the attackers are out after one second, and the customer is served. The attacker can come back, of course. So each address or each customer also needs its own limit; Section~\ref{sec:ch8-server} builds it.
 
 Table~\ref{tab:ch12-limits} collects the limits that a server needs. They must hold together, for the whole connection: a maximum for one frame does not help if a client may send a million of them.
 
@@ -924,7 +924,7 @@ found: the secret PIN is 4711...
 \end{minted}
 \end{listing}
 
-The attacker never had the key, but knew one text, and got the other one for free. It is even worse: a repeated nonce also makes it possible to calculate false tags. The rule that follows is simple: \textbf{a new connection gets new keys}, always. Then the counter may start at zero.
+The attacker never had the key, but knew one text, and got the other one for free (Listing~\ref{lst:ch12-noncereuse-output}). It is even worse: a repeated nonce also makes it possible to calculate false tags. The rule that follows is simple: \textbf{a new connection gets new keys}, always. Then the counter may start at zero.
 
 The \gls{jdk} helps a little. The same \texttt{Cipher} object refuses the same key and nonce twice for encryption. It cannot see a second object, as here, or a second program.
 
@@ -1004,7 +1004,7 @@ end cut off      [one tea] [two teas]
 \end{minted}
 \end{listing}
 
-The counter solves almost all of this without one extra byte on the wire. If a frame was sealed as number~1 and is opened as number~2, the nonces are different, and the tag does not fit (Figure~\ref{fig:ch12-counting}).
+As Listing~\ref{lst:ch12-frameattacks-output} shows, the counter solves almost all of this without one extra byte on the wire. If a frame was sealed as number~1 and is opened as number~2, the nonces are different, and the tag does not fit (Figure~\ref{fig:ch12-counting}).
 
 \begin{figure}[H]
 \caption{The number inside the nonce betrays each change of the order}
@@ -1137,7 +1137,7 @@ shop: 7ddce3ada16c2dedd71a50a3e5f369a5
 \end{minted}
 \end{listing}
 
-Both sides make new pairs for each connection and throw them away afterwards. Such keys are called \emph{ephemeral}. This is the new key for each connection that the last section asked for.
+Now both have the same key (Listing~\ref{lst:ch12-firstkey-output}). Both sides make new pairs for each connection and throw them away afterwards. Such keys are called \emph{ephemeral}. This is the new key for each connection that the last section asked for.
 
 \subsection{The Man in the Middle}
 
@@ -1202,7 +1202,7 @@ key at shop:   ba66ec818e234d56
 \end{minted}
 \end{listing}
 
-There are now two safe channels, and Mallory is the end of both (Figure~\ref{fig:ch12-mitm}). Each tag is correct. The tea goes to Dark Lane~9.
+There are now two safe channels, and Mallory is the end of both (Listing~\ref{lst:ch12-mitm-output} and Figure~\ref{fig:ch12-mitm}). Each tag is correct. The tea goes to Dark Lane~9.
 
 \begin{figure}[H]
 \caption{Mallory has a safe channel with each side}
@@ -1311,7 +1311,7 @@ real seed: 89b349933ad3c8d79401e07d3ced0131
 \end{minted}
 \end{listing}
 
-The two lines with the fixed seed are equal, and they are equal on your computer too. This is useful in a test, and a disaster in a program. The lines look perfectly random in both cases: \emph{you cannot see a bad seed in the output}.
+The two lines with the fixed seed in Listing~\ref{lst:ch12-random-output} are equal, and they are equal on your computer too. This is useful in a test, and a disaster in a program. The lines look perfectly random in both cases: \emph{you cannot see a bad seed in the output}.
 
 In a normal program, write \texttt{new SecureRandom()} and nothing else. It takes its seed from the operating system. Build your own generator only if a rule demands a certain one, and then always with the default source of entropy. Never use \texttt{Random}, and never call \texttt{setSeed} with the time.
 
@@ -2349,7 +2349,7 @@ anna got: thank you
 \end{minted}
 \end{listing}
 
-The first line in each direction is the hello, which can be read: \texttt{68 79 62 72 69 64} is \texttt{hybrid}. After that, everything behind the length looks random. If you run it again, all these bytes are different, also for the same orders.
+In Listing~\ref{lst:ch12-channeldemo-output}, the first line in each direction is the hello, which can be read: \texttt{68 79 62 72 69 64} is \texttt{hybrid}. After that, everything behind the length looks random. If you run it again, all these bytes are different, also for the same orders.
 
 And yet we can count. An empty frame has 21~bytes: 4 for the length, 1 for the type, and 16 for the tag. So \texttt{one} and \texttt{two} are 24~bytes long, and \texttt{three} is 26. The length leaks, as Section~\ref{sec:ch12-leaks} said. A channel does not know what is secret about a length. The program must add the padding.
 
@@ -2463,7 +2463,7 @@ an old session   shop: AEADBadTagException
 \end{minted}
 \end{listing}
 
-Figure~\ref{fig:ch12-attacks} explains the program in its upper part, and the output in its lower part:
+Figure~\ref{fig:ch12-attacks} explains the program in its upper part, and the output (Listing~\ref{lst:ch12-channelattacks-output}) in its lower part:
 \begin{enumerate}
     \item \texttt{run} starts the shop, puts the attacker in front of it, and lets Anna buy. Then it prints how the trade ended for each side.
     \item Each attack is only one small rule. It gets the direction (\texttt{up} means to the shop), the number and the bytes of a frame, and returns the frames to send on.
@@ -2839,7 +2839,7 @@ cut line: EOFException, file none, part 589824 bytes
 \end{minted}
 \end{listing}
 
-After the cut, 589\,824~bytes are there. That is 36~pieces, and each of them is genuine. But there is no file with the real name. The part can be thrown away, or continued as in Section~\ref{sec:ch11-resume}.
+After the cut, 589\,824~bytes are there (Listing~\ref{lst:ch12-filetransfer-output}). That is 36~pieces, and each of them is genuine. But there is no file with the real name. The part can be thrown away, or continued as in Section~\ref{sec:ch11-resume}.
 
 \subsection{What It Costs}
 
@@ -2944,7 +2944,7 @@ plain 2432, classic  595, post-quantum  595 MB/s
 \end{minted}
 \end{listing}
 
-A channel is about five times slower here than the plain socket (Figure~\ref{fig:ch12-speed}). But the loopback has no real line. A network with 1~Gbit/s carries 125~MB per second, and the channel is more than four times faster than that. For most programs, the network is the limit, not the cipher. Our code also copies each piece several times, and works on one core only. It was written to be read.
+A channel is about five times slower here than the plain socket (Listing~\ref{lst:ch12-channelspeed-output} and Figure~\ref{fig:ch12-speed}). But the loopback has no real line. A network with 1~Gbit/s carries 125~MB per second, and the channel is more than four times faster than that. For most programs, the network is the limit, not the cipher. Our code also copies each piece several times, and works on one core only. It was written to be read.
 
 \textbf{The two channels are equally fast.} The small differences change from run to run. The new algorithms work only in the handshake: they make the secret and the signatures. After that, both channels encrypt with the same ChaCha20-Poly1305, and its key of 256~bits is long enough against a quantum computer too. The handshake takes a few milliseconds of 0.7~seconds. So for a large file, post-quantum security costs almost no time. It costs bytes at the beginning of each connection. Section~\ref{sec:ch12-pqcost} counts them, and explains why the classic handshake is the slower one here.
 
@@ -3402,7 +3402,7 @@ ML-DSA-65 with BC   sign 0.16 ms, check 0.10 ms
 \end{minted}
 \end{listing}
 
-Two bars of Figure~\ref{fig:ch12-sigcost} stand out, and both belong to Ed25519 with the \gls{jdk}.
+Figure~\ref{fig:ch12-sigcost} draws the times of Listing~\ref{lst:ch12-sigcost-output}. Two bars stand out, and both belong to Ed25519 with the \gls{jdk}.
 
 \begin{figure}[H]
 \caption{The time of one signature and of one check (measured, shorter is better)}
@@ -3527,7 +3527,7 @@ Poly1305 tag agrees: 1ae10b594f09e26a7e902ecbd0600691
 \end{minted}
 \end{listing}
 
-These examples are useful even for small mistakes. While this chapter was written, the first line said \texttt{DIFFERS}. The code was right, but the key had been copied with two wrong bytes.
+All three results are right (Listing~\ref{lst:ch12-vectors-output}). These examples are useful even for small mistakes. While this chapter was written, the first line said \texttt{DIFFERS}. The code was right, but the key had been copied with two wrong bytes.
 
 \textbf{A second library.} \gls{mlkem} is random inside, and its official test files are too large to print here. But the \gls{jdk} and \gls{bc} were written by different people. If they understand each other, both follow the standard. Listing~\ref{lst:ch12-bcx25519} is X25519 with \gls{bc}, and Listing~\ref{lst:ch12-crosscheck} lets the two libraries talk.
 
@@ -3640,7 +3640,7 @@ ML-DSA-65: signature 3309 bytes, BC says valid
 \end{minted}
 \end{listing}
 
-They agree. One difference is important when you put \gls{bc} into the handshake. For a bad public key, the \gls{jdk} throws \texttt{InvalidKeyException}, which our code catches. The lightweight \gls{api} of \gls{bc} throws \texttt{IllegalStateException} or \texttt{IllegalArgumentException}. If nobody catches them, one bad message of a stranger ends a thread of your server.
+They agree (Listing~\ref{lst:ch12-crosscheck-output}). One difference is important when you put \gls{bc} into the handshake. For a bad public key, the \gls{jdk} throws \texttt{InvalidKeyException}, which our code catches. The lightweight \gls{api} of \gls{bc} throws \texttt{IllegalStateException} or \texttt{IllegalArgumentException}. If nobody catches them, one bad message of a stranger ends a thread of your server.
 
 \textbf{An attack.} The third way is the one of Section~\ref{sec:ch12-wire}: attack your own program. A test that only shows that good messages arrive says nothing about security.
 
@@ -3788,4 +3788,4 @@ JDK or \gls{bc} & the \gls{jdk} if it has the algorithm and is fast enough; \gls
     \item Use \gls{bc} for Ed25519 in \texttt{Identity}, and run \texttt{HandshakeCost} again.
 \end{itemize}
 
-All links were checked when this chapter was written. The pages of the IACR and of No Starch Press refuse programs, so they were only found through a search. The videos and courses were found and listed, but not watched or done.
+The pages of the IACR and of No Starch Press refuse programs, so they were only found through a search. The videos and courses were found and listed, but not watched or done.

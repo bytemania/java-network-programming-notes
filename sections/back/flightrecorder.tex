@@ -289,7 +289,7 @@ Figure~\ref{fig:appjfr-orders} is what the shop printed: the orders of each seco
 
 \subsection{First the Overview}
 
-The tool \texttt{jfr} is a part of the \gls{jdk}. The command \texttt{jfr view} has almost 80 ready-made tables. Two of them are the right start for a hang:
+The tool \texttt{jfr} is a part of the \gls{jdk}. The command \texttt{jfr view} has almost 80 ready-made tables. Two of them are the right start for a hang (Listing~\ref{lst:appjfr-views}):
 
 \begin{listing}[H]
 \caption{Two views of the recording (Java 25.0.5.1)}
@@ -431,7 +431,7 @@ public class HangReport {
 \end{minted}
 \end{listing}
 
-Read the first freeze from the bottom to the top. \texttt{order-4} waited for \texttt{order-1}, \texttt{order-1} for \texttt{order-2}, and \texttt{order-2} for \texttt{order-3}. The chain ends at \texttt{order-3}, and this thread did not wait for a lock. It read from port 7100. That is the price server.
+Read the first freeze in Listing~\ref{lst:appjfr-report} from the bottom to the top. \texttt{order-4} waited for \texttt{order-1}, \texttt{order-1} for \texttt{order-2}, and \texttt{order-2} for \texttt{order-3}. The chain ends at \texttt{order-3}, and this thread did not wait for a lock. It read from port 7100. That is the price server.
 
 Why does \texttt{order-1} name \texttt{order-2}, which waited itself? After the freeze, the threads got the lock one after the other. \texttt{order-2} was the first, for less than a millisecond, and then came \texttt{order-1}. The field says \emph{previous} owner. So always follow the chain to its end.
 
@@ -517,7 +517,7 @@ For a hang, look for \emph{columns}: many threads that change their colour at th
 \section{A Shop that Hangs Forever}
 \label{sec:appjfr-forever}
 
-Now the second kind. The shop of Listing~\ref{lst:ch9-hungshop} never comes back: \texttt{order-1} reads forever, \texttt{order-2} and \texttt{order-3} are blocked forever, and two threads have a deadlock. It ran for 22~seconds with a recording. Then \texttt{jcmd} saved it. That works also when the program hangs. We ask the same questions as before:
+Now the second kind. The shop of Listing~\ref{lst:ch9-hungshop} never comes back: \texttt{order-1} reads for ever, \texttt{order-2} and \texttt{order-3} are blocked for ever, and two threads have a deadlock. It ran for 22~seconds with a recording. Then \texttt{jcmd} saved it. That works also when the program hangs. We ask the same questions as before:
 
 \begin{listing}[H]
 \caption{Four views of a shop that hangs completely}
@@ -599,12 +599,12 @@ The text is the same as from \texttt{jcmd Thread.print}, so everything from Sect
 \begin{tabular}{>{\raggedright\arraybackslash}p{3.3cm}>{\raggedright\arraybackslash}p{4.0cm}>{\raggedright\arraybackslash}p{5.4cm}}
 \hline
 \textbf{Thread} & \textbf{Problem} & \textbf{Where to find it} \\ \hline\hline
-\texttt{order-1} & reads forever & native samples, thread dump \\ \hline
-\texttt{order-2}, \texttt{order-3} & wait for a lock forever & thread dump only \\ \hline
+\texttt{order-1} & reads for ever & native samples, thread dump \\ \hline
+\texttt{order-2}, \texttt{order-3} & wait for a lock for ever & thread dump only \\ \hline
 \texttt{refund}, \texttt{invoice} & deadlock & thread dump only \\ \hline
 \texttt{report} & endless loop & samples of Java code, thread dump \\ \hline
 \texttt{mailer} & none, it is idle & thread dump only \\ \hline
-\texttt{order-4}, virtual & reads forever & \textbf{nowhere} \\ \hline
+\texttt{order-4}, virtual & reads for ever & \textbf{nowhere} \\ \hline
 \end{tabular}
 \end{table}
 
@@ -619,7 +619,7 @@ More dumps make a recording more useful. The option \texttt{thread-dump} can be 
 \section{A Watchdog for Hangs that Never End}
 \label{sec:appjfr-watchdog}
 
-The recorder does not know what a request is, and it does not know how long one may take. Your program knows both. So let the program look after itself (Figure~\ref{fig:appjfr-watchdog}). Each request signs in when it begins and signs out when it ends. A watchdog looks at the list twice per second. If a request is too old, the watchdog writes an event \emph{now}, and saves the recording.
+The recorder does not know what a request is, and it does not know how long one may take. Your program knows both. So let the program look after itself (Figure~\ref{fig:appjfr-watchdog}). Each request signs in when it begins and signs out when it ends. A watchdog looks at the list twice per second. If a request is too old, the watchdog writes an event \emph{now}, and saves the recording. Listing~\ref{lst:appjfr-watchdog} does this.
 
 \begin{figure}[H]
 \caption{The watchdog finds what the recorder cannot see}
@@ -755,7 +755,7 @@ shop.Stuck {
 \end{minted}
 \end{listing}
 
-The name of the request, its age and the line in the code: that is all we need. And the file also has everything else that happened in the last ten minutes. The \texttt{eventThread} is \texttt{main}, because the watchdog wrote the event. That is why the name of the request is in a field of its own.
+The name of the request, its age and the line in the code (Listing~\ref{lst:appjfr-stuck}): that is all we need. And the file also has everything else that happened in the last ten minutes. The \texttt{eventThread} is \texttt{main}, because the watchdog wrote the event. That is why the name of the request is in a field of its own.
 
 A watchdog finds a hang. It does not cure it. The cure is still a timeout for every wait (Chapter~\ref{sec:ch3-tcp}).
 
@@ -785,7 +785,7 @@ Found 1 deadlock.
 \end{minted}
 \end{listing}
 
-The tool \texttt{jfr} refuses the file, because the last part was never finished. The same happened in all six attempts, also after \texttt{jfr assemble}, the command that joins the files of a repository. The class \texttt{EventStream} is more patient, because it was made to read files that somebody is still writing. Listing~\ref{lst:appjfr-rescue} uses it.
+In Listing~\ref{lst:appjfr-rescue-output}, the tool \texttt{jfr} refuses the file, because the last part was never finished. The same happened in all six attempts, also after \texttt{jfr assemble}, the command that joins the files of a repository. The class \texttt{EventStream} is more patient, because it was made to read files that somebody is still writing. Listing~\ref{lst:appjfr-rescue} uses it.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{Reading the repository of a dead program}
@@ -827,7 +827,7 @@ This is the last resort. Two habits are better: save first with \texttt{jcmd JFR
 
 \section{How Long Does This Method Take?}
 
-Sometimes you already have a suspect. Since Java~25, the recorder can measure single methods, without a change in the code (\gls{jep}~520):
+Sometimes you already have a suspect. Since Java~25, the recorder can measure single methods, without a change in the code (\gls{jep}~520). Listing~\ref{lst:appjfr-timing} does it:
 
 \begin{listing}[H]
 \caption{Measuring one method}
@@ -995,7 +995,7 @@ Two decisions in this program are more important than the code:
 
 \subsection{Connecting the Server}
 
-Do this in the folder of your project. Clean the recording first, because what the assistant reads leaves your computer:
+Do this in the folder of your project. Clean the recording first, because what the assistant reads leaves your computer. Listing~\ref{lst:appjfr-connect} has the commands:
 
 \begin{listing}[H]
 \caption{From the recording to the first question}
@@ -1072,7 +1072,7 @@ Separate connections only help if the server doesn't stall them all together.
 Cached prices would cover that case, if slightly old prices are acceptable.
 \end{minted}
 
-Now the shop that hangs forever, with \texttt{hang.jfr} as \texttt{last.jfr}. We asked what is wrong, and which threads are only idle.
+Now the shop that hangs for ever, with \texttt{hang.jfr} as \texttt{last.jfr}. We asked what is wrong, and which threads are only idle.
 
 \begin{listing}[H]
 \caption{The answer for the hang that never ends}
@@ -1102,7 +1102,7 @@ main is just sleeping (line 38).
 \end{minted}
 \end{listing}
 
-Here, \texttt{long\_waits} was empty. The assistant did not say that all is well, because it had the thread dump and the hint. Check such an answer before you act on it. Table~\ref{tab:appjfr-check} does this for the claims that matter.
+In Listing~\ref{lst:appjfr-claudeb}, \texttt{long\_waits} was empty. The assistant did not say that all is well, because it had the thread dump and the hint. Check such an answer before you act on it. Table~\ref{tab:appjfr-check} does this for the claims that matter.
 
 \begin{table}[H]
 \caption{Checking the second answer}
@@ -1141,7 +1141,7 @@ Can Claude Code use the automatic analysis of Figure~\ref{fig:appjfr-analysis}? 
     \item \textbf{\texttt{jmc-jev-mcp}} is a separate project that you can download. It runs the same rules as Mission Control.
 \end{itemize}
 
-The next steps come from the documentation of version~0.1.1. \textbf{They were not tried for this book.} Download the file that ends with \texttt{runner.jar}, and compare its SHA-256 value with the one on the page of the release. Then:
+The next steps come from the documentation of version~0.1.1. \textbf{They were not tried for this volume.} Download the file that ends with \texttt{runner.jar}, and compare its SHA-256 value with the one on the page of the release. Then continue as in Listing~\ref{lst:appjfr-jmcadd}:
 
 \begin{listing}[H]
 \caption{Connecting the rules of Mission Control (from the documentation, not tried)}
@@ -1215,7 +1215,7 @@ The interesting time is already deleted & Set \texttt{maxage} and \texttt{maxsiz
 \section{Security}
 \label{sec:appjfr-security}
 
-A recording knows a lot. It contains the command line, the system properties, the environment variables, the names of servers and files, and parts of your code. Mission Control has already warned us. The shop was started with a password in an environment variable, and here it is:
+A recording knows a lot. It contains the command line, the system properties, the environment variables, the names of servers and files, and parts of your code. Mission Control has already warned us. The shop was started with a password in an environment variable, and here it is (Listing~\ref{lst:appjfr-secret}):
 
 \begin{listing}[H]
 \caption{A password in the recording, and how to remove it (not all rows are shown)}
@@ -1288,7 +1288,7 @@ As Table~\ref{tab:appjfr-choosing} shows, no tool does everything. For a server 
     \item For a hang that is over, sort the long waits by time. Many threads wait for a lock, and one does something else. That one is the cause.
     \item \texttt{previousOwner} is the thread that had the lock directly before. Follow it to the end of the chain.
     \item A wait that never ends writes no event. Then the thread dumps and the samples in the recording help.
-    \item A virtual thread that hangs forever is not in the recording at all. A watchdog can find it.
+    \item A virtual thread that hangs for ever is not in the recording at all. A watchdog can find it.
     \item Save first, restart later. After \texttt{kill~-9}, the repository is still there.
     \item With a small \gls{mcp} server, Claude Code can read a recording. Give it the long waits \emph{and} the thread dump, and check its answer.
     \item Clean a recording before you give it to somebody, also to an assistant.
@@ -1315,4 +1315,4 @@ As Table~\ref{tab:appjfr-choosing} shows, no tool does everything. For a server 
     \item Add the watchdog to one of your own servers, and let it save at most one recording in five minutes.
 \end{itemize}
 
-All links were checked when this appendix was written. In the listings, wide tables were made narrower, and paths and addresses were shortened. The numbers are unchanged. The answers of Claude Code are printed without bold type and with new line breaks. The words are unchanged too, and another run gives other words.
+In the listings, wide tables were made narrower, and paths and addresses were shortened. The numbers are unchanged. The answers of Claude Code are printed without bold type and with new line breaks. The words are unchanged too, and another run gives other words.

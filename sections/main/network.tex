@@ -12,9 +12,9 @@
   hdr/.style={draw,minimum height=0.65cm,align=center,font=\scriptsize,inner sep=1pt},
 }
 
-Every protocol of the next volume of these notes, \emph{Java Network Protocols}, from \gls{smime} to the cloud storage \glspl{api}, ends up as bytes written to a socket and read from another socket on a different machine. Before the protocols can be studied in detail, the reader needs a clear picture of what happens below them: how data crosses a network, what a socket is, which Java classes reach it, and what can go wrong on the first connection. This chapter gives that picture and opens this volume, which goes from the first socket to a channel protected with \gls{bc}.
+Every protocol of the next volume of these notes, \emph{Java Network Protocols}, ends up as bytes written to a socket and read from another socket on a different machine. This is true from \gls{smime} to the cloud storage \glspl{api}. Before you study these protocols in detail, you need a clear picture of what happens below them. How does data cross a network? What is a socket, and which Java classes reach it? What can go wrong on the first connection? This chapter answers these questions. It opens a volume that goes from the first socket to a channel protected with \gls{bc}.
 
-Figure~\ref{fig:ch1-map} shows how this volume prepares the protocols of Volume~3. Its eleven chapters are not a general course in networking: they cover only what those protocols need, and all of them run over \gls{tcp}.
+Figure~\ref{fig:ch1-map} shows how this volume prepares the protocols of Volume~3. Its twelve chapters are not a general course in networking: they cover only what those protocols need, and all of them run over \gls{tcp}.
 
 \begin{figure}[H]
 \caption{The chapters of this volume and the parts of Volume 3 that build on them}
@@ -26,9 +26,9 @@ Figure~\ref{fig:ch1-map} shows how this volume prepares the protocols of Volume~
   \node[font=\small\bfseries] at (6,4.25) {Volume 3, Parts I to VI: the protocols};
   \draw[-{Stealth[length=6pt]}, very thick, gray] (6,1.75) -- (6,2.55)
     node[midway, right, font=\scriptsize, text=black] {build on};
-  \foreach \t [count=\i from 0] in {1 Getting\\started, 2 Network\\addressing, 3 TCP sockets\\in depth, 4 Buffers\\and framing, 5 NIO}
-    \node[ddata, minimum width=2.15cm, minimum height=1.05cm, font=\scriptsize] at (\i*2.4+1.2,0.95) {\t};
-  \foreach \t [count=\i from 0] in {6 Client/server\\and pools, 7 Network\\scalability, 8 Fairness, 9 Debugging, 10 Interop-\\erability, 11 Security\\with BC}
+  \foreach \t [count=\i from 0] in {1 Getting\\started, 2 Network\\addressing, 3 TCP sockets\\in depth, 4 Buffers\\and framing, 5 NIO, 6 Client/server\\and pools}
+    \node[ddata, minimum width=2.15cm, minimum height=1.05cm, font=\scriptsize] at (\i*2.4,0.95) {\t};
+  \foreach \t [count=\i from 0] in {7 Network\\scalability, 8 Fairness, 9 Debugging, 10 Interop-\\erability, 11 Reliable\\requests, 12 Security\\with BC}
     \node[ddata, minimum width=2.15cm, minimum height=1.05cm, font=\scriptsize] at (\i*2.4,-0.35) {\t};
   \node[font=\small\bfseries] at (6,-1.3) {Volume 2: Java Network Programming};
 \end{tikzpicture}
@@ -41,7 +41,8 @@ The chapter covers:
     \item the map of the Java networking \glspl{api}, and which chapter covers each class (Section~\ref{sec:ch1-apis});
     \item a first client and server, tested against \texttt{nc} and observed with the tools of the operating system (Sections~\ref{sec:ch1-echo} and~\ref{sec:ch1-watch});
     \item serving more than one client, and the three ways a first connection fails (Sections~\ref{sec:ch1-many} and~\ref{sec:ch1-fail});
-    \item the threats that the rest of the volume answers, the \gls{bc} modules it uses, and the first defensive habits (Section~\ref{sec:ch1-security}).
+    \item the threats that the rest of the volume answers, the \gls{bc} modules it uses, and the first defensive habits (Section~\ref{sec:ch1-security});
+    \item the environment and the command-line tools that the examples need (Section~\ref{sec:ch1-setup}).
 \end{itemize}
 
 \section{How Data Crosses a Network}
@@ -49,7 +50,7 @@ The chapter covers:
 
 \subsection{Layers}
 
-A network is built in layers. Each layer offers a service to the layer above it and uses the service of the layer below, so that a program that sends a message does not need to know whether the bits travel on copper, on fibre or over the air. Two models describe these layers. The \gls{osi} reference model, published by \gls{iso} in 1984, has seven layers and is the vocabulary that most textbooks use. The Internet model, written down in \gls{rfc}~1122 (\emph{Requirements for Internet Hosts}, 1989), has four layers and is the one that the Internet actually implements. Table~\ref{tab:ch1-models} compares them.
+A network is built in layers. Each layer offers a service to the layer above it and uses the service of the layer below. A program that sends a message therefore does not need to know whether the bits travel on copper, on fibre or over the air. Two models describe these layers. The \gls{osi} reference model, published by \gls{iso} in 1984, has seven layers and is the vocabulary that most textbooks use. The Internet model, written down in \gls{rfc}~1122 (\emph{Requirements for Internet Hosts}, 1989), has four layers and is the one that the Internet actually implements. Table~\ref{tab:ch1-models} compares them.
 
 \begin{table}[H]
 \caption{The OSI reference model and the Internet model}
@@ -57,7 +58,7 @@ A network is built in layers. Each layer offers a service to the layer above it 
 \centering
 \begin{tabular}{>{\raggedright\arraybackslash}p{1.0cm}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{6.6cm}}
 \hline
-\textbf{OSI} & \textbf{OSI layer} & \textbf{Internet layer} & \textbf{Examples in this volume} \\ \hline\hline
+\textbf{OSI} & \textbf{OSI layer} & \textbf{Internet layer} & \textbf{Examples in Volumes 2 and 3} \\ \hline\hline
 7 & Application & Application & \gls{smtp}, AS2, FTP, REST, cloud storage \\ \hline
 6 & Presentation & Application & \gls{cms}, OpenPGP, character sets \\ \hline
 5 & Session & Application & \gls{tls} sessions, FTP control and data connections \\ \hline
@@ -111,12 +112,12 @@ The sizes have practical consequences. On an Ethernet link, the \gls{ip} packet 
 
 \gls{tcp} builds a reliable, ordered byte stream on top of these packets. It numbers every byte, acknowledges what arrived, sends again what was lost, puts the bytes back in order, and slows the sender down when the receiver or the network cannot keep up. A program that uses \gls{tcp} sees none of this: it writes bytes at one end and reads the same bytes, in the same order, at the other end. What it does see is that the stream has no message boundaries, that a connection can stall, and that a peer can disappear without notice. These three facts shape most of this volume.
 
-\subsection{Where the Protocols of This Volume Sit}
+\subsection{Where the Protocols of Volume 3 Sit}
 
-Figure~\ref{fig:ch1-stack} places the protocols of this volume on the Internet layers. All of them use \gls{tcp}. Some protect the connection (\gls{tls}, and \gls{ssh} for SFTP), and others protect a message that can travel over any connection (\gls{cms} and OpenPGP).
+Figure~\ref{fig:ch1-stack} places the protocols of Volume~3 on the Internet layers. All of them use \gls{tcp}. Some protect the connection (\gls{tls}, and \gls{ssh} for SFTP), and others protect a message that can travel over any connection (\gls{cms} and OpenPGP).
 
 \begin{figure}[H]
-\caption{The protocols of this volume on the layers of the Internet model}
+\caption{The protocols of Volume 3 on the layers of the Internet model}
 \label{fig:ch1-stack}
 \centering
 \begin{tikzpicture}[node distance=0.32cm]
@@ -136,7 +137,7 @@ Figure~\ref{fig:ch1-stack} places the protocols of this volume on the Internet l
 
 \subsection{Clients and Servers}
 
-Almost every protocol in this volume follows the client/server model. A server is a program that waits at a known address and port for connections. A client is a program that knows that address and starts the connection. After the connection is open, both sides can send and receive, but the roles stay: the server answers many clients, and each client talks to one server at a time. An \gls{smtp} server waits on port 25 or 587, an \gls{http} server on port 80 or 443, an FTP server on port 21; the client finds the address, connects, and speaks the protocol of the port.
+Almost every protocol of Volume~3 follows the client/server model. A server is a program that waits at a known address and port for connections. A client is a program that knows that address and starts the connection. After the connection is open, both sides can send and receive, but the roles stay: the server answers many clients, and each client talks to one server at a time. An \gls{smtp} server waits on port 25 or 587, an \gls{http} server on port 80 or 443, an FTP server on port 21. The client finds the address, connects, and speaks the protocol of the port.
 
 \subsection{Sockets}
 
@@ -197,7 +198,7 @@ Figure~\ref{fig:ch1-calls} shows the order of the calls on both sides. The serve
 
 \subsection{What Identifies a Connection}
 
-A connection is identified by four values: the local address, the local port, the remote address and the remote port. The server's port is fixed and known, and the client's port is chosen by the operating system from the \emph{ephemeral} range when it connects. Because the client ports differ, one server port can hold thousands of connections at once, all from the same client machine if needed. Chapter~\ref{sec:ch2-addr} covers addresses and port ranges, and Section~\ref{sec:ch1-watch} shows these four values on a real connection.
+A connection is identified by four values: the local address, the local port, the remote address and the remote port. Together they are called the \textbf{4-tuple} of the connection. The server's port is fixed and known, and the client's port is chosen by the operating system from the \emph{ephemeral} range when it connects. Because the client ports differ, one server port can hold thousands of connections at the same time, all from the same client machine if needed. Chapter~\ref{sec:ch2-addr} covers addresses and port ranges, and Section~\ref{sec:ch1-watch} shows these four values on a real connection.
 
 \section{The Java Networking APIs}
 \label{sec:ch1-apis}
@@ -308,7 +309,7 @@ public class EchoServer {
 
 \subsection{An Echo Client}
 
-The client in Listing~\ref{lst:ch1-client} takes the host, the port and the lines to send as arguments. Two details matter from the first program on. First, it uses \texttt{connect} with a timeout of two seconds instead of the constructor \texttt{new Socket(host, port)}, which waits as long as the operating system lets it. Second, \texttt{setSoTimeout} limits every \texttt{read} to five seconds, so a server that never answers cannot block the client forever. Section~\ref{sec:ch1-fail} shows what happens without these limits.
+The client in Listing~\ref{lst:ch1-client} takes the host, the port and the lines to send as arguments. Two details matter from the first program on. First, it uses \texttt{connect} with a timeout of two seconds instead of the constructor \texttt{new Socket(host, port)}, which waits as long as the operating system lets it. Second, \texttt{setSoTimeout} limits every \texttt{read} to five seconds, so a server that never answers cannot block the client for ever. Section~\ref{sec:ch1-fail} shows the errors that these limits produce.
 
 \begin{listing}[H]
 \caption{A line-echo client with connect and read timeouts}
@@ -499,7 +500,7 @@ B got 'echo: from B' after about 0 ms
 
 \subsection{One Virtual Thread per Connection}
 
-The fix is to give each connection its own thread, so that the accept loop goes back to \texttt{accept} at once. Listing~\ref{lst:ch1-vt} does it with a virtual thread per connection and reuses \texttt{serve} from Listing~\ref{lst:ch1-server}. With platform threads, this design was limited to a few thousand connections, because each thread reserves its own stack and the operating system schedules it. A virtual thread is scheduled by the \gls{jvm}, and when it blocks on a socket it gives its carrier thread back. A server can hold a million idle connections this way, as long as the descriptors and the memory allow it.
+The fix is to give each connection its own thread, so that the accept loop goes back to \texttt{accept} immediately. Listing~\ref{lst:ch1-vt} does it with a virtual thread per connection and reuses \texttt{serve} from Listing~\ref{lst:ch1-server}. With platform threads, this design was limited to a few thousand connections, because each thread reserves its own stack and the operating system schedules it. A virtual thread is scheduled by the \gls{jvm}, and when it blocks on a socket it gives its carrier thread back. Chapter~\ref{sec:ch7-scale} opens 10\,000 connections to a server of this kind, which needs only 19 threads of the operating system for them.
 
 \begin{listing}[H]
 \caption{The echo server with one virtual thread per connection}
@@ -550,7 +551,7 @@ A network call can fail in ways a local call cannot, and the three most common f
 \begin{enumerate}
     \item \textbf{Connection refused.} The address is reachable but nothing listens on the port. The remote kernel answers the connection request with a reset, and \texttt{connect} fails at once with \texttt{ConnectException}.
     \item \textbf{Connect timeout.} Nothing answers at all, because a firewall drops the packets or the address does not exist. The program connects to \texttt{192.0.2.1}, which belongs to the block TEST-NET-1 that \gls{rfc}~5737 reserves for documentation and is never routed. Without a timeout, \texttt{connect} would wait for the retries of the operating system, which take more than a minute on most systems.
-    \item \textbf{Read timeout.} The connection is open but the server never writes. Without \texttt{setSoTimeout}, \texttt{read} would wait forever, because a silent peer is indistinguishable from a slow one.
+    \item \textbf{Read timeout.} The connection is open but the server never writes. Without \texttt{setSoTimeout}, \texttt{read} would wait for ever, because a silent peer is indistinguishable from a slow one.
 \end{enumerate}
 
 \Needspace{12\baselineskip}
@@ -630,7 +631,7 @@ read timeout:    SocketTimeoutException: Read timed out (500 ms)
 \end{minted}
 \end{listing}
 
-The rule that follows is simple: \textbf{every network call needs a timeout}. A connect timeout, a read timeout on every socket, and a limit on the total time of an exchange where the protocol allows it. The defaults of the \gls{jdk} are to wait without a limit. Chapter~\ref{sec:ch9-debug} gives the full catalogue of network exceptions, with their causes and the tools that find them.
+Listing~\ref{lst:ch1-fail-output} shows the three exceptions. The rule that follows is simple: \textbf{every network call needs a timeout}. A connect timeout, a read timeout on every socket, and a limit on the total time of an exchange where the protocol allows it. The defaults of the \gls{jdk} are to wait without a limit. Chapter~\ref{sec:ch9-debug} gives the full catalogue of network exceptions, with their causes and the tools that find them.
 
 \section{Security from the First Line}
 \label{sec:ch1-security}
@@ -652,7 +653,7 @@ Active attacker (\gls{mitm}) & Change, insert, replay or drop bytes; pretend to 
 \end{tabular}
 \end{table}
 
-Confidentiality and integrity need cryptography, and Chapter~\ref{sec:ch12-sec} builds a protected channel by hand, and \vthreepart{transport} uses the standard one, \gls{tls}. Availability needs limits, and some of them belong in the first program.
+Confidentiality and integrity need cryptography. Chapter~\ref{sec:ch12-sec} builds a protected channel by hand, and \vthreepart{transport} uses the standard one, \gls{tls}. Availability needs limits, and some of them belong in the first program.
 
 \subsection{First Defensive Habits}
 
@@ -762,7 +763,7 @@ The cryptography of this volume comes from the \gls{jdk} and from \gls{bc}. The 
 \begin{tabular}{>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{7.2cm}>{\raggedright\arraybackslash}p{2.8cm}}
 \hline
 \textbf{Artifact} & \textbf{Contents} & \textbf{Chapters} \\ \hline\hline
-\texttt{bcprov-jdk18on} & The \texttt{BC} provider and the lightweight cryptography \gls{api} & \ref{sec:ch12-sec}; Vol.~3 \\ \hline
+\texttt{bcprov-jdk18on} & The \texttt{BC} provider and the lightweight cryptography \gls{api} & All chapters; Vol.~3 \\ \hline
 \texttt{bcutil-jdk18on} & \gls{asn1} utilities shared by the other modules & With the others \\ \hline
 \texttt{bcpkix-jdk18on} & Certificates, certification requests, \gls{cms}, time-stamps & Vol.~3, ch.~\vthreenum{smime}, \vthreenum{mtls}, \vthreenum{as2} \\ \hline
 \texttt{bcjmail-jdk18on} & \gls{smime} with Jakarta Mail (\texttt{bcmail} is the variant for the older \texttt{javax.mail}) & Vol.~3, ch.~\vthreenum{smime}, \vthreenum{smtp}, \vthreenum{as2} \\ \hline
@@ -771,7 +772,7 @@ The cryptography of this volume comes from the \gls{jdk} and from \gls{bc}. The 
 \end{tabular}
 \end{table}
 
-Listing~\ref{lst:ch1-bc} checks that the two providers this volume relies on are installed. It adds them at the end of the provider list, so that the \gls{jdk} providers keep their priority and \gls{bc} is used only when a program asks for it by name. It then computes SHA3-256 of \texttt{abc} with the \texttt{BC} provider and compares it with the example value of FIPS~202, a quick proof that the provider answers and computes correctly. Appendix~\ref{app:installation} explains how to put the modules on the class path.
+Listing~\ref{lst:ch1-bc} checks that two providers are installed: \texttt{BC}, which this volume uses, and \texttt{BCJSSE}, which only Volume~3 needs. It adds them at the end of the provider list, so that the \gls{jdk} providers keep their priority and \gls{bc} is used only when a program asks for it by name. It then computes SHA3-256 of \texttt{abc} with the \texttt{BC} provider and compares it with the example value of FIPS~202, a quick proof that the provider answers and computes correctly (Listing~\ref{lst:ch1-bc-output}). Appendix~\ref{app:installation} explains how to put the modules on the class path.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{Registering the Bouncy Castle providers and checking SHA3-256 against FIPS 202}
@@ -834,16 +835,16 @@ The examples need Java~25 and, for the \gls{bc} examples, the jar files of Table
 \begin{tabular}{>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{3.4cm}}
 \hline
 \textbf{Task} & \textbf{macOS} & \textbf{Linux} & \textbf{Chapter} \\ \hline\hline
-Open a \gls{tcp} connection by hand & \texttt{nc} (installed) & \texttt{nc} (package \texttt{netcat-openbsd}) & \ref{sec:ch1-net}, \ref{sec:ch10-interop} \\ \hline
-List sockets and their states & \texttt{netstat -an -p tcp} & \texttt{ss -tan} & \ref{sec:ch1-net}, \ref{sec:ch3-tcp} \\ \hline
-Sockets of a process & \texttt{lsof -i -n -P} & \texttt{lsof -i -n -P}, \texttt{ss -tanp} & \ref{sec:ch1-net}, \ref{sec:ch3-tcp} \\ \hline
+Open a \gls{tcp} connection by hand & \texttt{nc} (installed) & \texttt{nc} (package \texttt{netcat-openbsd}) & \ref{sec:ch1-net}, \ref{sec:ch2-addr}, \ref{sec:ch9-debug}, \ref{sec:ch10-interop} \\ \hline
+List sockets and their states & \texttt{netstat -an -p tcp} & \texttt{ss -tan} & \ref{sec:ch1-net}, \ref{sec:ch3-tcp}, \ref{sec:ch4-buffers}, \ref{sec:ch9-debug} \\ \hline
+Sockets of a process & \texttt{lsof -i -n -P} & \texttt{lsof -i -n -P}, \texttt{ss -tanp} & \ref{sec:ch1-net} to \ref{sec:ch3-tcp}, \ref{sec:ch5-nio}, \ref{sec:ch9-debug} \\ \hline
 Capture packets & \texttt{tcpdump} (installed, needs \texttt{sudo}) & \texttt{tcpdump} (needs root) & \ref{sec:ch9-debug} \\ \hline
 Read captures & Wireshark, \texttt{tshark} & Wireshark, \texttt{tshark} & \ref{sec:ch9-debug} \\ \hline
-\gls{jvm} diagnostics & \texttt{jcmd}, \texttt{jfr} (in the \gls{jdk}) & \texttt{jcmd}, \texttt{jfr} (in the \gls{jdk}) & \ref{sec:ch9-debug} \\ \hline
+\gls{jvm} diagnostics & \texttt{jcmd}, \texttt{jfr} (in the \gls{jdk}) & \texttt{jcmd}, \texttt{jfr} (in the \gls{jdk}) & \ref{sec:ch4-buffers}, \ref{sec:ch9-debug}, \ref{app:tda}, \ref{app:jfr} \\ \hline
 \end{tabular}
 \end{table}
 
-The programs of this volume use the loopback interface only, so they run on one machine without a network and give the same results every time.
+The programs of this volume run on one machine, and almost all of them use only the loopback interface. One exception is \texttt{FailureDemo} (Listing~\ref{lst:ch1-fail}), which tries to reach an address that is reserved for documentation. Without a network, it may report a different error. Times and port numbers differ from run to run.
 
 \section{Choosing}
 \label{sec:ch1-choosing}
@@ -851,7 +852,7 @@ The programs of this volume use the loopback interface only, so they run on one 
 \begin{itemize}
     \item \textbf{Start with \texttt{Socket} and \texttt{ServerSocket}.} With virtual threads, blocking code is the simplest design that scales. Move to channels and selectors (Chapter~\ref{sec:ch5-nio}) only when a measurement shows a need, or when a library requires them.
     \item \textbf{One virtual thread per connection, with limits.} Do not pool virtual threads; limit connections, frame sizes and idle time instead (Chapter~\ref{sec:ch6-cs}).
-    \item \textbf{Set every timeout.} Use \texttt{connect(address, timeout)} and \texttt{setSoTimeout} on every socket. The defaults wait forever.
+    \item \textbf{Set every timeout.} Use \texttt{connect(address, timeout)} and \texttt{setSoTimeout} on every socket. The defaults wait for ever.
     \item \textbf{Bind narrowly.} Bind to the loopback address until the service is protected, and to a chosen interface rather than to all of them in production.
     \item \textbf{Close everything.} Use try-with-resources for every socket, so that no descriptor leaks on an exception path.
     \item \textbf{Never trust the bytes.} Limit what you read and validate it before use; assume every byte can be read and changed on the way until a later chapter protects it.
@@ -900,8 +901,8 @@ The programs of this volume use the loopback interface only, so they run on one 
 
 \subsection{Practice}
 \begin{itemize}
-    \item Run \texttt{EchoServer} and connect two \texttt{nc} clients at once; watch the second one with \texttt{netstat} while the first is connected.
+    \item Run \texttt{EchoServer} and connect two \texttt{nc} clients at the same time; watch the second one with \texttt{netstat} while the first is connected.
     \item Start \texttt{EchoServer} with a backlog of 1 and connect several clients. How many can connect before \texttt{connect} starts to fail or wait?
     \item Remove \texttt{setSoTimeout} from \texttt{EchoClient}, point it at a server that never answers, and find the stuck thread with \texttt{jcmd <pid> Thread.print}.
 \end{itemize}
-All links were checked when this chapter was written. The O'Reilly page of the Java book refused automated access, so its details were checked with the publisher's listing elsewhere.
+The O'Reilly page of the Java book refused automated access, so its details were checked with the publisher's listing elsewhere.
