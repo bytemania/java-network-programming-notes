@@ -2614,8 +2614,12 @@ public class Fields {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         new TreeMap<>(fields).forEach((number, text) -> {
             byte[] value = text.getBytes(StandardCharsets.UTF_8);
+            if (value.length > 0xff) {                           // one byte for it
+                throw new IllegalArgumentException(
+                        "field " + number + " has " + value.length + " bytes");
+            }
             out.write(number);
-            out.write(value.length);                             // at most 255
+            out.write(value.length);
             out.writeBytes(value);
         });
         return out.toByteArray();

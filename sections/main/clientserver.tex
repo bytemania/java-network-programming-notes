@@ -1580,8 +1580,12 @@ public class BufferPoolDemo {
         }
         CompletableFuture.allOf(clients.toArray(CompletableFuture[]::new)).get();
         BufferPool used = server.loops[0].buffers;
-        System.out.println("1000 connections, all idle: " + used.lent()
-                + " buffers lent, " + used.total() + " ever allocated");
+        // Ask on the loop's own thread: it sends an answer before it gives the buffer
+        // back, so another thread could still count the last one as lent.
+        System.out.println(CompletableFuture.supplyAsync(
+                () -> "1000 connections, all idle: " + used.lent()
+                        + " buffers lent, " + used.total() + " ever allocated",
+                server.loops[0]::execute).get());
         System.exit(0);
     }
 

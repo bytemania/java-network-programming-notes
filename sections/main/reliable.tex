@@ -1016,6 +1016,7 @@ package com.net.ch11;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.channels.ReadableByteChannel;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.LinkedHashMap;
@@ -1034,20 +1035,48 @@ class Journal implements AutoCloseable {
                 StandardOpenOption.READ, StandardOpenOption.WRITE);
     }
 
-    /** Reads the good records, and cuts off a record that is not complete. */
+    /** Reads the good records, and cuts off a record that is not complete at the end. */
     Map<Long, Integer> readAll() throws IOException {
         Map<Long, Integer> payments = new LinkedHashMap<>();
         ByteBuffer b = ByteBuffer.allocate(RECORD);
         long good = 0;
         file.position(0);
-        while (file.read(b.clear()) == RECORD
-                && b.getInt(12) == crc(b)) {
+        while (fill(file, b.clear())) {
+            if (!intact(b)) {
+                if (intactRecordFollows(b)) {    // not the end: cut nothing
+                    throw new IOException("damaged record at byte " + good);
+                }
+                break;
+            }
             payments.put(b.getLong(0), b.getInt(8));
             good += RECORD;
         }
         file.truncate(good);
         file.position(good);
         return payments;
+    }
+
+    private boolean intactRecordFollows(ByteBuffer b) throws IOException {
+        while (fill(file, b.clear())) {
+            if (intact(b)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean intact(ByteBuffer b) {
+        return b.getInt(12) == crc(b);
+    }
+
+    /** A read may give fewer bytes than asked: false only if the file ends first. */
+    static boolean fill(ReadableByteChannel in, ByteBuffer b) throws IOException {
+        while (b.hasRemaining()) {
+            if (in.read(b) < 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** When this method returns, the record is on the disk. */
@@ -1079,7 +1108,7 @@ class Journal implements AutoCloseable {
 
 \begin{itemize}
     \item \textbf{\texttt{force}} waits for the disk. Without it, the operating system keeps the bytes in its memory for some time. They survive a crash of the program, but not a power failure.
-    \item \textbf{\texttt{readAll}} runs once, at the start. The power can fail in the middle of a record. The checksum finds this, and the half record is cut off (Figure~\ref{fig:ch11-journal}). That is allowed: nobody has a receipt for it.
+    \item \textbf{\texttt{readAll}} runs once, at the start. The power can fail in the middle of a record. The checksum finds this, and the half record is cut off (Figure~\ref{fig:ch11-journal}). That is allowed: nobody has a receipt for it. A damaged record with a good one behind it is something else. The records behind it have receipts, so \texttt{readAll} cuts nothing and refuses the journal. A \texttt{read} may give fewer bytes than asked, and therefore \texttt{fill} asks until the record is full.
     \item \textbf{If \texttt{append} throws an exception,} for example because the disk is full, the desk must stop. Otherwise it would write the next record behind a broken one, and \texttt{readAll} would never find it.
 \end{itemize}
 
@@ -1136,17 +1165,26 @@ class JournalDesk extends CashDesk {
     private final String crash;
     private final Journal journal;
     private final Map<Long, Integer> payments;
+    private boolean stopped;                         // a record could not be written
 
     JournalDesk(Path path, String crash) throws IOException {
         super(0);
         this.path = path;
         this.crash = crash;
-        journal = new Journal(path);
-        payments = journal.readAll();
+        try {
+            journal = new Journal(path);
+            payments = journal.readAll();
+        } catch (IOException e) {
+            close();                                 // no desk without its memory
+            throw e;
+        }
     }
 
     @Override
     synchronized long pay(long number, int cents) throws IOException {
+        if (stopped) {
+            throw new IOException("the desk has stopped");
+        }
         crashIf("before");
         if (!payments.containsKey(number)) {
             if (crash.equals("half")) {              // the power fails while writing
@@ -1155,7 +1193,13 @@ class JournalDesk extends CashDesk {
                         StandardOpenOption.APPEND);
             }
             crashIf("half");
-            journal.append(number, cents);           // this is the payment
+            try {
+                journal.append(number, cents);       // this is the payment
+            } catch (IOException e) {
+                stopped = true;                      // never write behind a broken one
+                close();
+                throw e;
+            }
             payments.put(number, cents);
         }
         crashIf("after");
@@ -1964,7 +2008,7 @@ With three layers it is 27~requests for one order (Figure~\ref{fig:ch11-layers})
 
 \subsection{A Budget for Tries}
 
-Even with one layer, three tries mean three times the load, exactly when the server is weak. The idea of a budget: a retry costs a coin, and only normal requests earn coins. Listing~\ref{lst:ch11-budget} gives a tenth of a coin for each request. So over time, at most every tenth request can be a retry. It is the token bucket of Section~\ref{sec:ch8-rate} again, but at the client.
+Even with one layer, three tries mean three times the load, exactly when the server is weak. The idea of a budget: a retry costs a coin, and only normal requests earn coins. Listing~\ref{lst:ch11-budget} gives a tenth of a coin for each request. So over time, at most every tenth request can be a retry. It is the token bucket of Section~\ref{sec:ch8-rate} again, but at the client. The program counts tenths of a coin in an \texttt{int}, because ten times \texttt{0.1} as a \texttt{double} is a little less than~1.
 
 \Needspace{12\baselineskip}
 \captionof{listing}{Coins for retries}
@@ -1979,17 +2023,19 @@ public class RetryBudget {
 
     static final int REQUESTS = 100_000, TRIES = 3;
 
-    private double coins = 10;
+    private static final int COIN = 10, FULL = 10 * COIN;
+
+    private int tenths = FULL;                       // whole numbers, so no rounding
 
     void request() {
-        coins = Math.min(10, coins + 0.1);
+        tenths = Math.min(FULL, tenths + 1);
     }
 
     boolean mayRetry() {
-        if (coins < 1) {
+        if (tenths < COIN) {
             return false;
         }
-        coins--;
+        tenths -= COIN;
         return true;
     }
 
@@ -2327,6 +2373,7 @@ import java.util.function.IntSupplier;
 class FileDesk implements AutoCloseable {
 
     static final int HASH = 32;
+    static final int TIMEOUT = 5_000;                // for one read, in ms
 
     final ServerSocket listener =
             new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
@@ -2344,6 +2391,7 @@ class FileDesk implements AutoCloseable {
     private void serve() {
         while (!listener.isClosed()) {
             try (Socket s = listener.accept()) {
+                s.setSoTimeout(TIMEOUT);             // a silent client blocks all others
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 byte[] wanted = in.readNBytes(HASH);
                 long offset = in.readLong();
@@ -2380,6 +2428,8 @@ class FileDesk implements AutoCloseable {
     }
 }
 \end{minted}
+
+The desk serves one client after the other. Therefore it waits at most five seconds for each read: a client that sends nothing would block all the others.
 
 Listing~\ref{lst:ch11-download} is the client. It runs three times: always from the start, then with continuing, and then with a file that changes after the second try.
 
