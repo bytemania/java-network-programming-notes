@@ -1542,7 +1542,7 @@ keep-alive on: idle 60 s, interval 5 s, count 4; a dead peer is found after 80 s
 The keep-alive settings were accepted as given, and would detect a vanished peer after 80 seconds (Listing~\ref{lst:ch3-keepalive-output}). They would never detect this server: its kernel acknowledges the probes and even the fourth \texttt{PING}. The heartbeat detects it at once, when the fourth answer does not come within one second. The two mechanisms complement each other:
 \begin{itemize}
     \item \textbf{Keep-alive} costs no application code, keeps \gls{nat} mappings alive if the idle time is shorter than their timeout, and detects crashed hosts and broken paths. It cannot detect a hung program, and some systems ignore the per-socket timers.
-    \item \textbf{Heartbeats} need a message in the protocol, but test the whole path up to the peer's program and work through proxies, which answer keep-alive probes themselves. Several protocols of Volume~3 have one: \gls{ssh} has keep-alive requests (\vthree{sftp}) and \gls{smtp} has the \texttt{NOOP} command (\vthree{smtp}).
+    \item \textbf{Heartbeats} need a message in the protocol, but test the whole path up to the peer's program and work through proxies, which answer keep-alive probes themselves. Several protocols of Volume~3 have one: \gls{ssh} has keep-alive requests (\vthree{ssh}) and \gls{smtp} has the \texttt{NOOP} command (\vthree{smtp}).
 \end{itemize}
 
 \subsection{A Client and a Server with Both}

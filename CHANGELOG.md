@@ -2,6 +2,12 @@
 
 Every commit adds one entry here, newest first: a heading with the subject of the commit, and what changed for the reader, in a few words. Several commits of one day share a date. The notes of each release are taken from this file.
 
+## 2027-01-01
+
+### Follow the new SSH chapter of volume 3
+
+- Volume 3 now has a chapter on SSH, before SFTP. The references to SSH point to it, and the numbers of SFTP and the cloud chapters are one higher.
+
 ## 2026-12-31
 
 ### Link to the code of the programs in the Introduction

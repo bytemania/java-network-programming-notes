@@ -48,7 +48,7 @@ All chapters are written. Each depends only on earlier ones.
 
 ## Cross-references to volume 3
 
-Volume 3 is a separate document, so `\ref` cannot reach it. Use the macros of `preamble/series.tex`: `\vthree{tls}` prints "Volume~3, Chapter~3", `\vthreenum{tls}` prints the number alone (for table cells, written as `Vol.~3, ch.~\vthreenum{tls}`), and `\vthreepart{transport}` prints "Part~II of Volume~3". Keys: `smime openpgp tls mtls http https rest smtp as2 ftp ftps sftp s3 gcs drive`; parts: `message transport http mail files cloud`. An unknown key stops the build. When volume 3 renumbers a chapter, change only `series.tex`.
+Volume 3 is a separate document, so `\ref` cannot reach it. Use the macros of `preamble/series.tex`: `\vthree{tls}` prints "Volume~3, Chapter~3", `\vthreenum{tls}` prints the number alone (for table cells, written as `Vol.~3, ch.~\vthreenum{tls}`), and `\vthreepart{transport}` prints "Part~II of Volume~3". Keys: `smime openpgp tls mtls http https rest smtp as2 ftp ftps ssh sftp s3 gcs drive`; parts: `message transport http mail files cloud`. An unknown key stops the build. When volume 3 renumbers a chapter, change only `series.tex`.
 
 ## Content (deep, with security from Bouncy Castle)
 
